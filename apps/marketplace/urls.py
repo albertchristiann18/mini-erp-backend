@@ -14,7 +14,7 @@ router.register(
     views.CompanyMarketplaceViewSet,
     basename="company-marketplace",
 )
-router.register(r"business-entities", views.BusinessEntityViewSet, basename="business-entity")
+router.register(r"business-entities", views.BrandViewSet, basename="business-entity")
 router.register(
     r"product-business-entities",
     views.ProductBusinessEntityViewSet,

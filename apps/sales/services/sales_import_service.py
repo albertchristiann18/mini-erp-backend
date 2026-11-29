@@ -73,6 +73,7 @@ class SalesImportService:
         )
         from apps.sales.models import SalesOrder, SalesOrderItem
         from apps.sales.services.cogs_consumption import CogsConsumptionService
+        from apps.sales.services.sales_service import business_entity_ids_by_variant
 
         # ------------------------------------------------------------------
         # Step 1: Idempotency reset (ORM, no raw SQL)
@@ -176,6 +177,7 @@ class SalesImportService:
         # ------------------------------------------------------------------
         # Step 4: Build SalesOrderItem objects
         # ------------------------------------------------------------------
+        entity_ids = business_entity_ids_by_variant(variant_map.values(), str(company.id))
         item_list: list[SalesOrderItem] = []
         # Track which SO each item belongs to (parallel list with item_list)
         item_order_numbers: list[str] = []
@@ -191,6 +193,7 @@ class SalesImportService:
                 soi = SalesOrderItem(
                     sales_order=so,
                     product_variant_id=variant_id,
+                    business_entity_id=entity_ids.get(str(variant_id)),
                     company=company,
                     quantity=parsed_item.quantity,
                     selling_price=parsed_item.selling_price,
