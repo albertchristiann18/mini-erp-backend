@@ -3,7 +3,7 @@ from typing import Any, Type
 from django.db.models import QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
@@ -25,6 +25,7 @@ from apps.marketplace.serializers import (
     ProductBusinessEntitySerializer,
 )
 from apps.marketplace.services.business_entity_service import BusinessEntityService
+from core.models import UserProfile
 
 
 class MarketplaceViewSet(viewsets.ModelViewSet):
@@ -35,13 +36,20 @@ class MarketplaceViewSet(viewsets.ModelViewSet):
 class MarketplaceConnectionViewSet(viewsets.ModelViewSet):
     serializer_class = MarketplaceConnectionSerializer
 
+    def check_permissions(self, request: Request) -> None:
+        super().check_permissions(request)
+        profile = getattr(request.user, "profile", None)
+        sets_cash_account = request.method not in SAFE_METHODS and "cash_account_id" in request.data
+        if sets_cash_account and (profile is None or profile.role != UserProfile.ROLE_ADMIN):
+            self.permission_denied(
+                request, message="Only an admin can set a channel's cash account"
+            )
+
     def get_queryset(self) -> QuerySet[MarketplaceConnection]:
-        user = self.request.user
-        if user.is_authenticated:
-            profile = getattr(user, "profile", None)
-            if profile:
-                return MarketplaceConnection.objects.filter(company=profile.company)
-        return MarketplaceConnection.objects.all()
+        profile = getattr(self.request.user, "profile", None)
+        if profile is None:
+            return MarketplaceConnection.objects.none()
+        return MarketplaceConnection.objects.filter(company=profile.company)
 
     def perform_create(self, serializer: MarketplaceConnectionSerializer) -> None:
         user = self.request.user

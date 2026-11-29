@@ -1,5 +1,8 @@
+from typing import Any
+
 from rest_framework import serializers
 
+from apps.finance.selectors import get_company_cash_account
 from apps.marketplace.models import (
     Brand,
     BusinessEntity,
@@ -24,11 +27,30 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
         pk_field=serializers.CharField(),
     )
 
+    cash_account_id = serializers.CharField(required=False, allow_null=True)
+
     def validate_business_entity_id(self, value: BusinessEntity) -> BusinessEntity:
         profile = getattr(self.context["request"].user, "profile", None)
         if profile is None or value.company.id != profile.company_id:
             raise serializers.ValidationError("Business entity not found for your company")
         return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        """The channel's cash account (given or already attached) must sit on its entity."""
+        instance = self.instance
+        account_id = attrs.get("cash_account_id", instance.cash_account_id if instance else None)
+        if account_id is None:
+            return attrs
+        entity_id = attrs["business_entity"].id if "business_entity" in attrs else None
+        if entity_id is None and instance is not None:
+            entity_id = instance.business_entity_id
+        company = self.context["request"].user.profile.company
+        account = get_company_cash_account(company, account_id)
+        if account.business_entity.id != entity_id:
+            raise serializers.ValidationError(
+                {"cash_account_id": "Cash account must belong to the channel's business entity"}
+            )
+        return attrs
 
     class Meta:
         model = MarketplaceConnection
@@ -39,6 +61,7 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
             "display_name",
             "is_active",
             "business_entity_id",
+            "cash_account_id",
             "shopee_seller_username",
             "shopee_shop_id",
             "tiktok_shop_id",

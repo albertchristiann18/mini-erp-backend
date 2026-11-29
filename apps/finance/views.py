@@ -2,43 +2,51 @@ from datetime import date
 from typing import Any, Type
 
 from django.core.exceptions import ValidationError
-from django.db.models import QuerySet
+from django.db.models import ProtectedError, QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
+from rest_framework.views import APIView
 
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
+    CashAccount,
     CashTransaction,
     Expense,
     ExpenseCategory,
 )
+from apps.finance.selectors import list_cash_accounts
 from apps.finance.serializers import (
     AccountsPayableSerializer,
     AccountsReceivableSerializer,
     BalanceSheetSerializer,
+    CashAccountSerializer,
     CashFlowSerializer,
     CashTransactionSerializer,
     CogsReportSerializer,
+    CompanyCutoffSerializer,
     DashboardKPISerializer,
     ExpenseCategorySerializer,
     ExpenseListSerializer,
     ExpenseSerializer,
     ExpenseSummarySerializer,
     IncomeStatementSerializer,
+    OpeningsWriteSerializer,
     RecordPaymentSerializer,
     SettleReceivableSerializer,
     StockMovementReportSerializer,
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.expense_service import ExpenseService
+from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.report_service import ReportService
 from apps.finance.services.stock_report_service import StockReportService
-from core.permissions import IsStaffOrReadOnly
+from apps.marketplace.selectors import get_company_entity
+from core.permissions import IsAdminRoleOrReadOnly, IsStaffOrReadOnly
 
 
 class AccountsPayableViewSet(viewsets.ModelViewSet):
@@ -305,3 +313,64 @@ class CashTransactionViewSet(viewsets.ModelViewSet):
         summary = service.get_expense_summary_by_category(company_id, start_date, end_date)
         serializer = ExpenseSummarySerializer(summary, many=True)
         return Response(serializer.data)
+
+
+class CompanyCutoffView(APIView):
+    permission_classes = [IsAdminRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        return Response(CompanyCutoffSerializer(request.user.profile.company).data)
+
+    def put(self, request: Request) -> Response:
+        serializer = CompanyCutoffSerializer(request.user.profile.company, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class CashAccountViewSet(viewsets.ModelViewSet):
+    serializer_class = CashAccountSerializer
+    permission_classes = [IsAdminRoleOrReadOnly]
+
+    def get_queryset(self) -> QuerySet[CashAccount]:
+        return list_cash_accounts(
+            self.request.user.profile.company, self.request.query_params.get("entity")
+        )
+
+    def perform_create(self, serializer: CashAccountSerializer) -> None:
+        serializer.save(company=self.request.user.profile.company)
+
+    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {"error": "Account is in use — archive it instead"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+
+class OpeningsViewSet(viewsets.ViewSet):
+    permission_classes = [IsAdminRoleOrReadOnly]
+
+    def list(self, request: Request) -> Response:
+        """GET /finance/openings/?entity=<id> — has_openings false is the 'Set up openings' gate."""
+        entity = get_company_entity(
+            request.user.profile.company, request.query_params.get("entity")
+        )
+        return Response(get_openings(entity))
+
+    def create(self, request: Request) -> Response:
+        serializer = OpeningsWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        entity = get_company_entity(request.user.profile.company, data["entity"])
+        result, created = save_openings(
+            entity,
+            data["period"],
+            data["fresh_start"],
+            data["accounts"],
+            data["lines"],
+            request.user,
+        )
+        return Response(result, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
