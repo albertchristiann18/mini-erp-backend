@@ -48,6 +48,13 @@ class MarketplaceConnection(TimeStampedModel):
         on_delete=models.PROTECT,
         related_name="sales_channels",
     )
+    cash_account = models.ForeignKey(
+        "finance.CashAccount",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="sales_channels",
+    )
     shopee_seller_username = models.CharField(max_length=255, blank=True, default="")
     shopee_shop = models.OneToOneField(
         "shopee.ShopeeShop",
