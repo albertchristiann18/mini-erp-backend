@@ -91,99 +91,6 @@ class AccountsReceivable(DefaultModel):
         return f"AR-{self.sales_order.pk} ({self.status})"
 
 
-class ExpenseCategory(DefaultModel):
-    id = ULIDField(
-        primary_key=True, default=generate_ulid, editable=False, db_column="expense_category_id"
-    )
-    name = models.CharField(max_length=255)
-    description = models.TextField(blank=True, default="")
-    is_active = models.BooleanField(default=True)
-
-    class Meta:
-        db_table = "expenses_expensecategory"
-        unique_together = ["company", "name"]
-
-    def __str__(self) -> str:
-        return self.name
-
-
-class Expense(DefaultModel):
-    class PaymentMethod(models.TextChoices):
-        CASH = "CASH", "Cash"
-        TRANSFER = "TRANSFER", "Bank Transfer"
-        EWALLET = "EWALLET", "E-Wallet"
-        CREDIT = "CREDIT", "Credit Card"
-
-    id = ULIDField(primary_key=True, default=generate_ulid, editable=False, db_column="expense_id")
-    expense_number = models.CharField(max_length=100, unique=True, editable=False, default="")
-    category = models.ForeignKey(ExpenseCategory, on_delete=models.PROTECT, related_name="expenses")
-    description = models.TextField()
-    amount = models.DecimalField(max_digits=18, decimal_places=2)  # IDR
-    expense_date = models.DateField()
-    payment_method = models.CharField(
-        max_length=20, choices=PaymentMethod.choices, default=PaymentMethod.TRANSFER
-    )
-    receipt_file = models.FileField(upload_to="expenses/receipts/", null=True, blank=True)
-    is_recurring = models.BooleanField(default=False)
-    note = models.TextField(blank=True, default="")
-
-    class Meta:
-        db_table = "expenses_expense"
-        ordering = ["-expense_date"]
-        indexes = [
-            models.Index(fields=["expense_date"]),
-            models.Index(fields=["category"]),
-        ]
-
-    def __str__(self) -> str:
-        return f"{self.expense_number} - {self.description}"
-
-
-class CashTransaction(DefaultModel):
-    """
-    Tracks cash movements not covered by SalesOrder or Expense:
-    equity injections, founder loans, bank interest, supplier refunds,
-    marketplace bulk settlement withdrawals.
-    """
-
-    class TransactionType(models.TextChoices):
-        INFLOW = "INFLOW", "Inflow"
-        OUTFLOW = "OUTFLOW", "Outflow"
-
-    class TransactionCategory(models.TextChoices):
-        SALES_SETTLEMENT = "SALES_SETTLEMENT", "Sales Settlement (Marketplace Withdrawal)"
-        EQUITY_INJECTION = "EQUITY_INJECTION", "Equity Injection"
-        FOUNDER_LOAN = "FOUNDER_LOAN", "Founder Loan"
-        BANK_INTEREST = "BANK_INTEREST", "Bank Interest"
-        SUPPLIER_REFUND = "SUPPLIER_REFUND", "Supplier Refund"
-        OTHER_INCOME = "OTHER_INCOME", "Other Income"
-        OTHER_EXPENSE = "OTHER_EXPENSE", "Other Expense / Miscellaneous"
-
-    id = ULIDField(
-        primary_key=True,
-        default=generate_ulid,
-        editable=False,
-        db_column="cash_transaction_id",
-    )
-    transaction_date = models.DateField()
-    description = models.TextField()
-    amount = models.DecimalField(max_digits=18, decimal_places=2)  # IDR, always positive
-    transaction_type = models.CharField(max_length=10, choices=TransactionType.choices)
-    category = models.CharField(max_length=30, choices=TransactionCategory.choices)
-    reference_number = models.CharField(max_length=255, blank=True, default="")
-    note = models.TextField(blank=True, default="")
-
-    class Meta:
-        ordering = ["-transaction_date", "-cdate"]
-        indexes = [
-            models.Index(fields=["transaction_date"]),
-            models.Index(fields=["transaction_type", "category"]),
-        ]
-
-    def __str__(self) -> str:
-        return f"{self.transaction_type} {self.category} {self.amount} on {self.transaction_date}"
-
-
 class CashAccount(DefaultModel):
     """A bank account or marketplace wallet; owned by exactly one Business Entity."""
 
@@ -259,3 +166,77 @@ class PeriodCloseBalance(DefaultModel):
                 fields=["period_close", "cash_account"], name="uniq_period_balance_account"
             )
         ]
+
+
+class RecapCategory(models.TextChoices):
+    SALES = "SALES", "Sales"
+    OTHERS = "OTHERS", "Others"
+    EQUITY = "EQUITY", "Equity"
+    LOAN = "LOAN", "Loan"
+    ORDER = "ORDER", "Order"
+    SHIPPING = "SHIPPING", "Shipping"
+    OPERATIONAL = "OPERATIONAL", "Operational"
+    MARKETING = "MARKETING", "Marketing"
+    SALARY = "SALARY", "Salary"
+    LOAN_INTEREST = "LOAN_INTEREST", "Loan interest"
+    EQUIPMENT = "EQUIPMENT", "Equipment"
+    TRANSFER = "TRANSFER", "Transfer"
+
+
+class Subcategory(DefaultModel):
+    """A user-defined label under a Recap category; required on every typed row but Transfer."""
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="subcategory_id"
+    )
+    category = models.CharField(max_length=30, choices=RecapCategory.choices)
+    name = models.CharField(max_length=255)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "category", "name"], name="uniq_subcategory_company_cat_name"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.category}/{self.name}"
+
+
+class RecapTransaction(DefaultModel):
+    """One cash movement in or out of one Cash Account; the entity is its account's."""
+
+    class Direction(models.TextChoices):
+        IN = "IN", "In"
+        OUT = "OUT", "Out"
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="recap_transaction_id"
+    )
+    cash_account = models.ForeignKey(
+        CashAccount, on_delete=models.PROTECT, related_name="recap_transactions"
+    )
+    occurred_at = models.DateTimeField()
+    category = models.CharField(max_length=30, choices=RecapCategory.choices)
+    subcategory = models.ForeignKey(
+        Subcategory, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    label = models.CharField(max_length=255, blank=True, default="")
+    direction = models.CharField(max_length=3, choices=Direction.choices)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)  # always positive
+    is_system = models.BooleanField(default=False)
+    transfer_pair = models.OneToOneField(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0), name="recap_transaction_amount_positive"
+            )
+        ]
+        indexes = [models.Index(fields=["cash_account", "occurred_at"])]
+
+    def __str__(self) -> str:
+        return f"{self.direction} {self.category} {self.amount} at {self.occurred_at}"

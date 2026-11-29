@@ -1,17 +1,13 @@
 from datetime import date, timedelta
-from decimal import Decimal
 
 from django.contrib.auth.models import User
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
-from apps.finance.models import AccountsPayable, AccountsReceivable, CashTransaction
+from apps.finance.models import AccountsPayable, AccountsReceivable
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     AccountsReceivableFactory,
-    CashTransactionFactory,
-    ExpenseCategoryFactory,
-    ExpenseFactory,
 )
 from core.factories import CompanyFactory
 from core.models import UserProfile
@@ -137,14 +133,6 @@ class CompanyScopedViewsTest(APITestCase):
         self.ar_a = AccountsReceivableFactory(company=self.company_a)
         self.ar_b = AccountsReceivableFactory(company=self.company_b)
 
-        cat_a = ExpenseCategoryFactory(company=self.company_a)
-        cat_b = ExpenseCategoryFactory(company=self.company_b)
-
-        self.expense_cat_a = cat_a
-        self.expense_cat_b = cat_b
-        self.expense_a = ExpenseFactory(company=self.company_a, category=cat_a)
-        self.expense_b = ExpenseFactory(company=self.company_b, category=cat_b)
-
     def test_accounts_payable_list_scoped_by_company(self):
         self.client.force_authenticate(user=self.user_a)
         response = self.client.get("/accounts-payable/")
@@ -161,17 +149,9 @@ class CompanyScopedViewsTest(APITestCase):
         self.assertIn(str(self.ar_a.id), ids)
         self.assertNotIn(str(self.ar_b.id), ids)
 
-    def test_expense_list_scoped_by_company(self):
-        self.client.force_authenticate(user=self.user_a)
-        response = self.client.get("/expenses/")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        ids = [e["id"] for e in response.data["results"]]
-        self.assertIn(str(self.expense_a.id), ids)
-        self.assertNotIn(str(self.expense_b.id), ids)
-
     def test_report_uses_authenticated_company(self):
         self.client.force_authenticate(user=self.user_a)
-        from datetime import date, timedelta
+        from datetime import date
 
         today = date.today()
         start = today - timedelta(days=30)
@@ -179,108 +159,3 @@ class CompanyScopedViewsTest(APITestCase):
             f"/reports/income-statement/?start_date={start}&end_date={today}"
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-
-
-class CashTransactionAPITest(APITestCase):
-    def setUp(self):
-        self.client = APIClient()
-        self.company = CompanyFactory()
-        user = User.objects.create_user(username="cash-tx-test", password="password", is_staff=True)
-        UserProfile.objects.create(user=user, company=self.company, role="admin")
-        self.client.force_authenticate(user=user)
-
-    def test_create_inflow(self):
-        payload = {
-            "transaction_date": str(date.today()),
-            "description": "Equity injection",
-            "amount": 5000000,
-            "transaction_type": "INFLOW",
-            "category": "EQUITY_INJECTION",
-        }
-        response = self.client.post("/cash-transactions/", payload, format="json")
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(response.data["amount"], "5000000.00")
-        self.assertEqual(response.data["transaction_type"], "INFLOW")
-
-    def test_list_cash_transactions(self):
-        CashTransactionFactory(company=self.company)
-        CashTransactionFactory(company=self.company)
-        CashTransactionFactory(company=self.company)
-        response = self.client.get("/cash-transactions/")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertGreaterEqual(len(response.data["results"]), 3)
-
-    def test_filter_by_transaction_type(self):
-        CashTransactionFactory(
-            company=self.company, transaction_type=CashTransaction.TransactionType.INFLOW
-        )
-        CashTransactionFactory(
-            company=self.company, transaction_type=CashTransaction.TransactionType.OUTFLOW
-        )
-        response = self.client.get("/cash-transactions/?transaction_type=INFLOW")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        for item in response.data["results"]:
-            self.assertEqual(item["transaction_type"], "INFLOW")
-
-    def test_filter_by_date_from(self):
-        CashTransactionFactory(
-            company=self.company,
-            transaction_date=date.today() - timedelta(days=5),
-        )
-        CashTransactionFactory(
-            company=self.company,
-            transaction_date=date.today(),
-        )
-        response = self.client.get(
-            f"/cash-transactions/?date_from={date.today() - timedelta(days=2)}"
-        )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        for item in response.data["results"]:
-            self.assertGreaterEqual(
-                date.fromisoformat(item["transaction_date"]),
-                date.today() - timedelta(days=2),
-            )
-
-    def test_amount_always_positive(self):
-        payload = {
-            "transaction_date": str(date.today()),
-            "description": "Positive amount test",
-            "amount": 1000,
-            "transaction_type": "OUTFLOW",
-            "category": "OTHER_EXPENSE",
-        }
-        response = self.client.post("/cash-transactions/", payload, format="json")
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(response.data["amount"], "1000.00")
-
-    def test_partial_update_of_note_leaves_fractional_amount_unchanged(self):
-        cash_transaction = CashTransactionFactory(
-            company=self.company,
-            amount=Decimal("123456.78"),
-        )
-        response = self.client.patch(
-            f"/cash-transactions/{cash_transaction.id}/",
-            {"note": "Reconciled against bank statement"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["amount"], "123456.78")
-        cash_transaction.refresh_from_db()
-        self.assertEqual(cash_transaction.amount, Decimal("123456.78"))
-
-    def test_cash_transaction_summary_uses_authenticated_company(self):
-        """Verify the summary action returns data for the logged-in company without requiring company_id."""
-        from apps.finance.tests.factories import ExpenseCategoryFactory, ExpenseFactory
-
-        cat = ExpenseCategoryFactory(company=self.company)
-        ExpenseFactory(
-            company=self.company,
-            category=cat,
-            amount=100000,
-            expense_date=date.today(),
-        )
-        start = date.today() - timedelta(days=7)
-        end = date.today() + timedelta(days=1)
-        response = self.client.get(f"/cash-transactions/summary/?start_date={start}&end_date={end}")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertGreaterEqual(len(response.data), 0)
