@@ -68,9 +68,6 @@ class Command(BaseCommand):
         parser.add_argument("--skip-split", action="store_true", help="Skip split deliveries step")
         parser.add_argument("--skip-sales", action="store_true", help="Skip import_sales step")
         parser.add_argument(
-            "--skip-cash", action="store_true", help="Skip import_cash_transactions step"
-        )
-        parser.add_argument(
             "--skip-reconcile", action="store_true", help="Skip reconciliation report"
         )
 
@@ -155,15 +152,6 @@ class Command(BaseCommand):
         if not options["skip_sales"]:
             self.stdout.write("=== Step 6: Sales orders ===\n")
             call_command("import_sales", file=sales_file, company=company_name, stdout=self.stdout)
-
-        if not options["skip_cash"]:
-            self.stdout.write("=== Step 7: Cash transactions ===\n")
-            call_command(
-                "import_cash_transactions",
-                file=finops_file,
-                company=company_name,
-                stdout=self.stdout,
-            )
 
         if not options["skip_files"]:
             self.stdout.write("=== Step 8: File attachments ===\n")

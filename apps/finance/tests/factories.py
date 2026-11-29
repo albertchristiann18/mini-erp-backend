@@ -1,18 +1,21 @@
 # mypy: disable-error-code="no-untyped-call"
 
 from datetime import date
+from decimal import Decimal
 
 import factory
+from django.utils import timezone
 
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
     CashAccount,
-    CashTransaction,
-    Expense,
-    ExpenseCategory,
     PaymentRecord,
     PeriodClose,
+    PeriodCloseBalance,
+    RecapCategory,
+    RecapTransaction,
+    Subcategory,
 )
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from apps.sales.tests.factories import SalesOrderFactory
@@ -52,39 +55,35 @@ class AccountsReceivableFactory(factory.django.DjangoModelFactory):
     status = AccountsReceivable.SettlementStatus.PENDING
 
 
-class ExpenseCategoryFactory(factory.django.DjangoModelFactory):
+class SubcategoryFactory(factory.django.DjangoModelFactory):
     class Meta:
-        model = ExpenseCategory
+        model = Subcategory
 
-    company = factory.SubFactory(CompanyFactory)
-    name = factory.Sequence(lambda n: f"Category {n}")
+    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    category = RecapCategory.OPERATIONAL
+    name = factory.Sequence(lambda n: f"Subcategory {n}")  # type: ignore[no-untyped-call]
     is_active = True
 
 
-class ExpenseFactory(factory.django.DjangoModelFactory):
+class RecapTransactionFactory(factory.django.DjangoModelFactory):
     class Meta:
-        model = Expense
-
-    company = factory.SubFactory(CompanyFactory)
-    category = factory.SubFactory(ExpenseCategoryFactory)
-    description = "Test expense"
-    amount = 100000
-    expense_date = factory.LazyFunction(lambda: date.today())
-    payment_method = Expense.PaymentMethod.TRANSFER
-
-
-class CashTransactionFactory(factory.django.DjangoModelFactory):
-    class Meta:
-        model = CashTransaction
+        model = RecapTransaction
 
     company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
-    transaction_date = factory.LazyFunction(lambda: date.today())  # type: ignore[no-untyped-call]
-    description = factory.Sequence(lambda n: f"Cash transaction {n}")  # type: ignore[no-untyped-call]
-    amount = 1000000
-    transaction_type = CashTransaction.TransactionType.INFLOW
-    category = CashTransaction.TransactionCategory.EQUITY_INJECTION
-    reference_number = ""
-    note = ""
+    cash_account = factory.SubFactory(  # type: ignore[no-untyped-call]
+        "apps.finance.tests.factories.CashAccountFactory",
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+    )
+    occurred_at = factory.LazyFunction(timezone.now)  # type: ignore[no-untyped-call]
+    category = RecapCategory.OPERATIONAL
+    subcategory = factory.SubFactory(  # type: ignore[no-untyped-call]
+        SubcategoryFactory,
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+        category=factory.SelfAttribute("..category"),  # type: ignore[no-untyped-call]
+    )
+    label = ""
+    direction = RecapTransaction.Direction.OUT
+    amount = Decimal("1000.00")
 
 
 class CashAccountFactory(factory.django.DjangoModelFactory):
@@ -112,3 +111,19 @@ class PeriodCloseFactory(factory.django.DjangoModelFactory):
     )
     period = "2026-09"
     is_opening = True
+
+
+class PeriodCloseBalanceFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = PeriodCloseBalance
+
+    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    period_close = factory.SubFactory(  # type: ignore[no-untyped-call]
+        PeriodCloseFactory,
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+    )
+    cash_account = factory.SubFactory(  # type: ignore[no-untyped-call]
+        CashAccountFactory,
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+    )
+    amount = Decimal("0.00")

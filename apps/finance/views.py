@@ -1,52 +1,61 @@
 from datetime import date
-from typing import Any, Type
+from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db.models import ProtectedError, QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.serializers import Serializer
 from rest_framework.views import APIView
 
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
     CashAccount,
-    CashTransaction,
-    Expense,
-    ExpenseCategory,
+    RecapTransaction,
+    Subcategory,
 )
-from apps.finance.selectors import list_cash_accounts
+from apps.finance.selectors import list_cash_accounts, list_subcategories, recap_listing
 from apps.finance.serializers import (
     AccountsPayableSerializer,
     AccountsReceivableSerializer,
     BalanceSheetSerializer,
     CashAccountSerializer,
     CashFlowSerializer,
-    CashTransactionSerializer,
     CogsReportSerializer,
     CompanyCutoffSerializer,
     DashboardKPISerializer,
-    ExpenseCategorySerializer,
-    ExpenseListSerializer,
-    ExpenseSerializer,
-    ExpenseSummarySerializer,
     IncomeStatementSerializer,
     OpeningsWriteSerializer,
+    RecapBalanceRowSerializer,
+    RecapQuerySerializer,
+    RecapRowSerializer,
+    RecapWriteSerializer,
     RecordPaymentSerializer,
     SettleReceivableSerializer,
     StockMovementReportSerializer,
+    SubcategorySerializer,
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
-from apps.finance.services.expense_service import ExpenseService
 from apps.finance.services.openings_service import get_openings, save_openings
+from apps.finance.services.recap_service import create_recap, delete_recap, update_recap
 from apps.finance.services.report_service import ReportService
 from apps.finance.services.stock_report_service import StockReportService
+from apps.finance.services.subcategory_service import (
+    create_subcategory,
+    delete_subcategory,
+    update_subcategory,
+)
 from apps.marketplace.selectors import get_company_entity
-from core.permissions import IsAdminRoleOrReadOnly, IsStaffOrReadOnly
+from core.permissions import (
+    IsAdminRoleOrReadOnly,
+    IsFinanceRoleOrReadOnly,
+    IsStaffOrReadOnly,
+)
+from core.selectors import get_or_not_found
 
 
 class AccountsPayableViewSet(viewsets.ModelViewSet):
@@ -206,115 +215,6 @@ class ReportViewSet(viewsets.ViewSet):
         return Response(CogsReportSerializer(data, many=True).data)
 
 
-class ExpenseCategoryViewSet(viewsets.ModelViewSet):
-    queryset = ExpenseCategory.objects.all()
-    serializer_class = ExpenseCategorySerializer
-    http_method_names = ["get", "post", "patch"]
-    permission_classes = [IsStaffOrReadOnly]
-
-
-class ExpenseViewSet(viewsets.ModelViewSet):
-    queryset = Expense.objects.none()
-    http_method_names = ["get", "post", "patch", "delete"]
-    permission_classes = [IsStaffOrReadOnly]
-
-    def get_serializer_class(self) -> Type[Serializer]:
-        if self.action == "list":
-            return ExpenseListSerializer
-        if self.action == "summary":
-            return ExpenseSummarySerializer
-        return ExpenseSerializer
-
-    def get_queryset(self) -> QuerySet[Expense]:
-        if not self.request.user.is_authenticated:
-            return Expense.objects.none()
-        qs = Expense.objects.filter(company=self.request.user.profile.company).select_related(
-            "category"
-        )
-        category = self.request.query_params.get("category")
-        start_date = self.request.query_params.get("start_date")
-        end_date = self.request.query_params.get("end_date")
-
-        if category:
-            qs = qs.filter(category_id=category)
-        if start_date:
-            qs = qs.filter(expense_date__gte=start_date)
-        if end_date:
-            qs = qs.filter(expense_date__lte=end_date)
-        return qs  # type: ignore[no-any-return]
-
-    def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        service = ExpenseService()
-        expense = service.create_expense(serializer.validated_data)
-        return Response(ExpenseSerializer(expense).data, status=status.HTTP_201_CREATED)
-
-    def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        instance = self.get_object()
-        serializer = self.get_serializer(
-            instance, data=request.data, partial=kwargs.pop("partial", False)
-        )
-        serializer.is_valid(raise_exception=True)
-        service = ExpenseService()
-        expense = service.update_expense(instance, serializer.validated_data)
-        return Response(ExpenseSerializer(expense).data)
-
-    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        instance = self.get_object()
-        service = ExpenseService()
-        service.delete_expense(instance)
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
-class CashTransactionViewSet(viewsets.ModelViewSet):
-    """CRUD for CashTransaction. Supports filtering by transaction_type, category, date range."""
-
-    serializer_class = CashTransactionSerializer
-    permission_classes = [IsStaffOrReadOnly]
-    http_method_names = ["get", "post", "patch", "delete"]
-
-    def get_queryset(self) -> QuerySet:
-        if not self.request.user.is_authenticated:
-            return CashTransaction.objects.none()
-        qs = CashTransaction.objects.filter(company=self.request.user.profile.company)
-        tx_type = self.request.query_params.get("transaction_type")
-        category = self.request.query_params.get("category")
-        date_from = self.request.query_params.get("date_from")
-        date_to = self.request.query_params.get("date_to")
-        if tx_type:
-            qs = qs.filter(transaction_type=tx_type)
-        if category:
-            qs = qs.filter(category=category)
-        if date_from:
-            qs = qs.filter(transaction_date__gte=date_from)
-        if date_to:
-            qs = qs.filter(transaction_date__lte=date_to)
-        return qs
-
-    def perform_create(self, serializer: CashTransactionSerializer) -> None:
-        serializer.save(company=self.request.user.profile.company)
-
-    @action(detail=False, methods=["get"])
-    def summary(self, request: Request) -> Response:
-        """Returns expense summary grouped by category for a date range.
-        Query params: start_date, end_date"""
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-
-        if not all([start_date, end_date]):
-            return Response(
-                {"error": "start_date and end_date are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        company_id = str(request.user.profile.company.id)
-        service = ExpenseService()
-        summary = service.get_expense_summary_by_category(company_id, start_date, end_date)
-        serializer = ExpenseSummarySerializer(summary, many=True)
-        return Response(serializer.data)
-
-
 class CompanyCutoffView(APIView):
     permission_classes = [IsAdminRoleOrReadOnly]
 
@@ -374,3 +274,72 @@ class OpeningsViewSet(viewsets.ViewSet):
             request.user,
         )
         return Response(result, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+class SubcategoryViewSet(viewsets.ModelViewSet):
+    serializer_class = SubcategorySerializer
+    permission_classes = [IsFinanceRoleOrReadOnly]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def get_queryset(self) -> QuerySet[Subcategory]:
+        params = self.request.query_params
+        is_active = params.get("is_active")
+        return list_subcategories(
+            self.request.user.profile.company,
+            params.get("category"),
+            None if is_active is None else is_active.lower() == "true",
+        )
+
+    def perform_create(self, serializer: SubcategorySerializer) -> None:
+        serializer.instance = create_subcategory(
+            self.request.user.profile.company, serializer.validated_data
+        )
+
+    def perform_update(self, serializer: SubcategorySerializer) -> None:
+        serializer.instance = update_subcategory(serializer.instance, serializer.validated_data)
+
+    def perform_destroy(self, instance: Subcategory) -> None:
+        delete_subcategory(instance)
+
+
+class RecapViewSet(viewsets.ViewSet):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def _row(self, request: Request, pk: str) -> RecapTransaction:
+        return get_or_not_found(
+            RecapTransaction.objects.select_related("cash_account__business_entity", "subcategory"),
+            "Recap transaction not found",
+            id=pk,
+            company=request.user.profile.company,
+        )
+
+    def list(self, request: Request) -> Response:
+        """GET /finance/recap/?scope=&period=[&date_from&date_to&account&category&subcategory&direction]"""
+        query = RecapQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        listing = recap_listing(request.user.profile.company, query.validated_data)
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(listing.pop("rows"), request)
+        row_serializer = (
+            RecapRowSerializer if listing["opening"] is None else RecapBalanceRowSerializer
+        )
+        serializer = row_serializer(page, many=True)
+        response = paginator.get_paginated_response(serializer.data)
+        response.data.update(listing)
+        return response
+
+    def create(self, request: Request) -> Response:
+        serializer = RecapWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        row = create_recap(request.user.profile.company, serializer.validated_data)
+        return Response(RecapRowSerializer(row).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request: Request, pk: str) -> Response:
+        serializer = RecapWriteSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        row = update_recap(self._row(request, pk), serializer.validated_data)
+        return Response(RecapRowSerializer(row).data)
+
+    def destroy(self, request: Request, pk: str) -> Response:
+        delete_recap(self._row(request, pk))
+        return Response(status=status.HTTP_204_NO_CONTENT)
