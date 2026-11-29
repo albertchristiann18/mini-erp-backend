@@ -256,6 +256,22 @@ class ProductService:
                     exc_info=True,
                 )
 
+    def move_to_business_entity(
+        self, product_id: str, business_entity_id: str, company_id: str
+    ) -> Product:
+        from apps.marketplace.models import BusinessEntity
+
+        try:
+            product = Product.objects.get(id=product_id, company_id=company_id)
+            business_entity = BusinessEntity.objects.get(
+                id=business_entity_id, company_id=company_id
+            )
+        except (Product.DoesNotExist, BusinessEntity.DoesNotExist):
+            raise ValueError("Product or business entity not found for this company")
+        product.business_entity = business_entity
+        product.save(update_fields=["business_entity", "udate"])
+        return product
+
     def update_variant_base_price(
         self, variant_id: str, base_price: Decimal
     ) -> dict[str, str | Decimal]:

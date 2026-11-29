@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from apps.marketplace.models import (
+    Brand,
     BusinessEntity,
     CompanyMarketplace,
     Marketplace,
@@ -16,6 +17,19 @@ class MarketplaceSerializer(serializers.ModelSerializer):
 
 
 class MarketplaceConnectionSerializer(serializers.ModelSerializer):
+    company = serializers.CharField(source="company_id", read_only=True)
+    business_entity_id = serializers.PrimaryKeyRelatedField(
+        source="business_entity",
+        queryset=BusinessEntity.objects.all(),
+        pk_field=serializers.CharField(),
+    )
+
+    def validate_business_entity_id(self, value: BusinessEntity) -> BusinessEntity:
+        profile = getattr(self.context["request"].user, "profile", None)
+        if profile is None or value.company.id != profile.company_id:
+            raise serializers.ValidationError("Business entity not found for your company")
+        return value
+
     class Meta:
         model = MarketplaceConnection
         fields = [
@@ -24,12 +38,13 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
             "platform",
             "display_name",
             "is_active",
+            "business_entity_id",
+            "shopee_seller_username",
             "shopee_shop_id",
             "tiktok_shop_id",
             "cdate",
             "udate",
         ]
-        read_only_fields = ["company"]
 
 
 class CompanyMarketplaceSerializer(serializers.ModelSerializer):
@@ -46,13 +61,13 @@ class CompanyMarketplaceWriteSerializer(serializers.Serializer):
     is_active = serializers.BooleanField(default=True)
 
 
-class BusinessEntitySerializer(serializers.ModelSerializer):
+class BrandSerializer(serializers.ModelSerializer):
     company_id = serializers.CharField(source="company.id", read_only=True)
     marketplace_id = serializers.CharField(source="marketplace.id", read_only=True)
     marketplace_name = serializers.CharField(source="marketplace.name", read_only=True)
 
     class Meta:
-        model = BusinessEntity
+        model = Brand
         fields = [
             "id",
             "company_id",
@@ -66,11 +81,11 @@ class BusinessEntitySerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "company_id", "cdate", "udate"]
 
 
-class BusinessEntityWriteSerializer(serializers.ModelSerializer):
+class BrandWriteSerializer(serializers.ModelSerializer):
     marketplace_id = serializers.CharField(write_only=True)
 
     class Meta:
-        model = BusinessEntity
+        model = Brand
         fields = ["name", "marketplace_id", "is_active"]
 
     def validate_marketplace_id(self, value: str) -> str:

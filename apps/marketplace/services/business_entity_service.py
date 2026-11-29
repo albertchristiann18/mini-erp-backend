@@ -27,10 +27,10 @@ class BusinessEntityService:
     @transaction.atomic
     def attach_product(self, product_id: str, business_entity_id: str, company_id: str) -> dict:
         from apps.catalog.models import Product
-        from apps.marketplace.models import BusinessEntity, ProductBusinessEntity
+        from apps.marketplace.models import Brand, ProductBusinessEntity
 
         product = Product.objects.get(id=product_id, company_id=company_id)
-        business_entity = BusinessEntity.objects.select_related("marketplace").get(
+        business_entity = Brand.objects.select_related("marketplace").get(
             id=business_entity_id, company_id=company_id
         )
 

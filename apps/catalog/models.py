@@ -33,6 +33,13 @@ class Product(DefaultModel):
 
     id = ULIDField(primary_key=True, default=generate_ulid, editable=False, db_column="product_id")
     category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="products")
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="products",
+    )
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
     sku_code = models.CharField(
