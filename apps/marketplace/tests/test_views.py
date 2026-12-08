@@ -4,7 +4,7 @@ from rest_framework.test import APITestCase
 
 from apps.catalog.tests.factories import ProductFactory
 from apps.marketplace.tests.factories import (
-    BusinessEntityFactory,
+    BrandFactory,
     CompanyMarketplaceFactory,
     ProductBusinessEntityFactory,
 )
@@ -81,15 +81,15 @@ class TestCompanyMarketplaceAPI(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
 
     def test_delete_blocked_by_business_entity(self):
-        """DELETE when BusinessEntity references it — 409."""
+        """DELETE when Brand references it — 409."""
         cm = CompanyMarketplaceFactory(company=self.company, name="Shopee")
-        BusinessEntityFactory(company=self.company, marketplace=cm)
+        BrandFactory(company=self.company, marketplace=cm)
         response = self.client.delete(f"/company-marketplaces/{cm.id}/")
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
 
 
 class TestBusinessEntityAPI(APITestCase):
-    """Tests for BusinessEntity and ProductBusinessEntity API endpoints."""
+    """Tests for Brand and ProductBusinessEntity API endpoints."""
 
     def setUp(self):
         self.company = CompanyFactory()
@@ -110,9 +110,9 @@ class TestBusinessEntityAPI(APITestCase):
 
     def test_list_business_entities(self):
         """GET /business-entities/ returns only the company's BEs."""
-        BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
-        BusinessEntityFactory(company=self.company, marketplace=self.marketplace_tiktok)
-        BusinessEntityFactory(company=self.other_company, marketplace=self.marketplace_shopee)
+        BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
+        BrandFactory(company=self.company, marketplace=self.marketplace_tiktok)
+        BrandFactory(company=self.other_company, marketplace=self.marketplace_shopee)
 
         response = self.client.get("/business-entities/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -144,7 +144,7 @@ class TestBusinessEntityAPI(APITestCase):
 
     def test_update_business_entity(self):
         """PATCH /business-entities/{id}/ — updates name."""
-        be = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
         response = self.client.patch(
             f"/business-entities/{be.id}/",
             {"name": "Updated Name"},
@@ -157,7 +157,7 @@ class TestBusinessEntityAPI(APITestCase):
         """GET /product-business-entities/?product_id=X — filtered."""
         product_a = ProductFactory(company=self.company, category__company=self.company)
         product_b = ProductFactory(company=self.company, category__company=self.company)
-        be = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
 
         ProductBusinessEntityFactory(product=product_a, business_entity=be, company=self.company)
         ProductBusinessEntityFactory(product=product_b, business_entity=be, company=self.company)
@@ -170,7 +170,7 @@ class TestBusinessEntityAPI(APITestCase):
     def test_attach_success(self):
         """POST /product-business-entities/ — 201."""
         product = ProductFactory(company=self.company, category__company=self.company)
-        be = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
 
         response = self.client.post(
             "/product-business-entities/",
@@ -183,8 +183,8 @@ class TestBusinessEntityAPI(APITestCase):
     def test_attach_conflict_returns_400(self):
         """Attach product to two BEs with same marketplace — 400."""
         product = ProductFactory(company=self.company, category__company=self.company)
-        be_a = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
-        be_b = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be_a = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be_b = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
 
         self.client.post(
             "/product-business-entities/",
@@ -202,7 +202,7 @@ class TestBusinessEntityAPI(APITestCase):
     def test_detach_success(self):
         """DELETE /product-business-entities/{id}/ — 204."""
         product = ProductFactory(company=self.company, category__company=self.company)
-        be = BusinessEntityFactory(company=self.company, marketplace=self.marketplace_shopee)
+        be = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
         assignment = ProductBusinessEntityFactory(
             product=product, business_entity=be, company=self.company
         )

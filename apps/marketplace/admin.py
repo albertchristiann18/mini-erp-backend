@@ -1,7 +1,7 @@
 from django.contrib import admin
 
 from apps.marketplace.models import (
-    BusinessEntity,
+    Brand,
     CompanyMarketplace,
     Marketplace,
     MarketplaceConnection,
@@ -26,8 +26,8 @@ class CompanyMarketplaceAdmin(admin.ModelAdmin):
     list_filter = ["is_active"]
 
 
-@admin.register(BusinessEntity)
-class BusinessEntityAdmin(admin.ModelAdmin):
+@admin.register(Brand)
+class BrandAdmin(admin.ModelAdmin):
     list_display = ["name", "company", "marketplace", "is_active"]
     list_filter = ["marketplace", "is_active"]
 

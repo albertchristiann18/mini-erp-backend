@@ -9,15 +9,15 @@ from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
 from apps.marketplace.models import (
-    BusinessEntity,
+    Brand,
     CompanyMarketplace,
     Marketplace,
     MarketplaceConnection,
     ProductBusinessEntity,
 )
 from apps.marketplace.serializers import (
-    BusinessEntitySerializer,
-    BusinessEntityWriteSerializer,
+    BrandSerializer,
+    BrandWriteSerializer,
     CompanyMarketplaceSerializer,
     CompanyMarketplaceWriteSerializer,
     MarketplaceConnectionSerializer,
@@ -115,19 +115,19 @@ class CompanyMarketplaceViewSet(viewsets.ViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class BusinessEntityViewSet(viewsets.ModelViewSet):
+class BrandViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_serializer_class(self) -> Type[Serializer]:
         if self.action in ("create", "update", "partial_update"):
-            return BusinessEntityWriteSerializer
-        return BusinessEntitySerializer
+            return BrandWriteSerializer
+        return BrandSerializer
 
-    def get_queryset(self) -> QuerySet[BusinessEntity]:
+    def get_queryset(self) -> QuerySet[Brand]:
         if not self.request.user.is_authenticated:
-            return BusinessEntity.objects.none()
+            return Brand.objects.none()
         qs = (
-            BusinessEntity.objects.filter(company=self.request.user.profile.company)
+            Brand.objects.filter(company=self.request.user.profile.company)
             .select_related("marketplace")
             .order_by("name")
         )
@@ -136,7 +136,7 @@ class BusinessEntityViewSet(viewsets.ModelViewSet):
             qs = qs.filter(name__icontains=search)
         return qs
 
-    def perform_create(self, serializer: BusinessEntityWriteSerializer) -> None:
+    def perform_create(self, serializer: BrandWriteSerializer) -> None:
         company = self.request.user.profile.company
         marketplace_id = serializer.validated_data.pop("marketplace_id")
         try:
@@ -149,7 +149,7 @@ class BusinessEntityViewSet(viewsets.ModelViewSet):
             )
         serializer.save(company=company, marketplace=marketplace)
 
-    def perform_update(self, serializer: BusinessEntityWriteSerializer) -> None:
+    def perform_update(self, serializer: BrandWriteSerializer) -> None:
         company = self.request.user.profile.company
         marketplace_id = serializer.validated_data.pop("marketplace_id", None)
         if marketplace_id:
@@ -175,7 +175,7 @@ class BusinessEntityViewSet(viewsets.ModelViewSet):
                 {"error": "Business entity with this name already exists for this company"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        read_serializer = BusinessEntitySerializer(serializer.instance)
+        read_serializer = BrandSerializer(serializer.instance)
         return Response(read_serializer.data, status=status.HTTP_201_CREATED)
 
     def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
@@ -192,7 +192,7 @@ class BusinessEntityViewSet(viewsets.ModelViewSet):
                 {"error": "Business entity with this name already exists for this company"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        read_serializer = BusinessEntitySerializer(serializer.instance)
+        read_serializer = BrandSerializer(serializer.instance)
         return Response(read_serializer.data)
 
 

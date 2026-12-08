@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import Dict, List
 
@@ -14,6 +15,16 @@ from apps.sales.models import (
     SalesReturnItem,
 )
 from apps.sales.services.cogs_consumption import CogsConsumptionService
+
+
+def business_entity_ids_by_variant(
+    variant_ids: Iterable[str], company_id: str
+) -> dict[str, str | None]:
+    """One query: variant id -> id of its product's business entity (snapshot source)."""
+    rows = ProductVariant.objects.filter(
+        id__in=list(variant_ids), company_id=company_id
+    ).values_list("id", "product__business_entity_id")
+    return {str(v): str(e) if e else None for v, e in rows}
 
 
 class SalesOrderService:
@@ -43,6 +54,9 @@ class SalesOrderService:
         )
 
         if items_data:
+            entity_ids = business_entity_ids_by_variant(
+                (i["product_variant_id"] for i in items_data), company_id
+            )
             order_items = []
             for item_data in items_data:
                 if item_data.get("quantity", 0) <= 0:
@@ -64,6 +78,7 @@ class SalesOrderService:
                     SalesOrderItem(
                         sales_order=so,
                         product_variant_id=product_variant_id,
+                        business_entity_id=entity_ids.get(str(product_variant_id)),
                         company_id=company_id,
                         **item_data,
                     )

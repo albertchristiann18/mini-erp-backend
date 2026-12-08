@@ -29,6 +29,13 @@ class SalesOrder(DefaultModel):
     )
     marketplace_order_id = models.CharField(max_length=255, db_index=True, blank=True, default="")
     marketplace_order_number = models.CharField(max_length=255, blank=True, default="")
+    sales_channel = models.ForeignKey(
+        "marketplace.MarketplaceConnection",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="sales_orders",
+    )
     status = models.CharField(
         max_length=20, choices=OrderStatus.choices, default=OrderStatus.PENDING
     )
@@ -70,6 +77,14 @@ class SalesOrderItem(DefaultModel):
     )
     sales_order = models.ForeignKey(SalesOrder, on_delete=models.CASCADE, related_name="items")
     product_variant = models.ForeignKey("catalog.ProductVariant", on_delete=models.PROTECT)
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="sales_order_items",
+        help_text="Snapshot of the product's entity when the line was created",
+    )
     quantity = models.IntegerField()
     selling_price = models.DecimalField(max_digits=18, decimal_places=2)
     discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)

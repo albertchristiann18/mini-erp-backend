@@ -4,7 +4,7 @@ from apps.catalog.tests.factories import ProductFactory
 from apps.marketplace.models import ProductBusinessEntity
 from apps.marketplace.services.business_entity_service import BusinessEntityService
 from apps.marketplace.tests.factories import (
-    BusinessEntityFactory,
+    BrandFactory,
     CompanyMarketplaceFactory,
     ProductBusinessEntityFactory,
 )
@@ -23,15 +23,9 @@ class TestBusinessEntityService(TestCase):
 
         self.product = ProductFactory(company=self.company, category__company=self.company)
 
-        self.be_shopee_a = BusinessEntityFactory(
-            company=self.company, marketplace=self.marketplace_shopee
-        )
-        self.be_shopee_b = BusinessEntityFactory(
-            company=self.company, marketplace=self.marketplace_shopee
-        )
-        self.be_tiktok = BusinessEntityFactory(
-            company=self.company, marketplace=self.marketplace_tiktok
-        )
+        self.be_shopee_a = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
+        self.be_shopee_b = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
+        self.be_tiktok = BrandFactory(company=self.company, marketplace=self.marketplace_tiktok)
 
     def test_attach_product_success(self):
         """Attach product to two BEs with DIFFERENT marketplaces — both succeed."""

@@ -30,6 +30,7 @@ class MarketplaceConnection(TimeStampedModel):
     PLATFORM_CHOICES = [
         ("SHOPEE", "Shopee"),
         ("TIKTOK", "TikTok Shop"),
+        ("MANUAL", "Manual"),
     ]
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="connection_id"
@@ -42,6 +43,12 @@ class MarketplaceConnection(TimeStampedModel):
         max_length=255, blank=True, help_text="e.g. 'Brand A Shopee Official'"
     )
     is_active = models.BooleanField(default=True)
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        related_name="sales_channels",
+    )
+    shopee_seller_username = models.CharField(max_length=255, blank=True, default="")
     shopee_shop = models.OneToOneField(
         "shopee.ShopeeShop",
         on_delete=models.SET_NULL,
@@ -82,7 +89,7 @@ class CompanyMarketplace(DefaultModel):
         return f"{self.name} ({self.company.name})"
 
 
-class BusinessEntity(DefaultModel):
+class Brand(DefaultModel):
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="business_entity_id"
     )
@@ -102,6 +109,24 @@ class BusinessEntity(DefaultModel):
         return f"{self.name} ({self.marketplace.name})"
 
 
+class BusinessEntity(DefaultModel):
+    """Legal seller (PT or CV) that sells for exactly one Brand."""
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="business_entity_id"
+    )
+    name = models.CharField(max_length=255)
+    brand = models.ForeignKey(Brand, on_delete=models.PROTECT, related_name="business_entities")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = "marketplace_business_entity"
+        unique_together = [("company", "name")]
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.brand.name})"
+
+
 class ProductBusinessEntity(DefaultModel):
     id = ULIDField(
         primary_key=True,
@@ -115,7 +140,7 @@ class ProductBusinessEntity(DefaultModel):
         related_name="business_entities",
     )
     business_entity = models.ForeignKey(
-        BusinessEntity,
+        Brand,
         on_delete=models.CASCADE,
         related_name="product_assignments",
     )
