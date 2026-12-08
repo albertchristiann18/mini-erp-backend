@@ -15,8 +15,10 @@ class IsStaffOrReadOnly(BasePermission):
         return bool(request.user and request.user.is_staff)
 
 
-class IsAdminRoleOrReadOnly(BasePermission):
-    """Users with a company profile read; only company admins (profile role) write."""
+class RoleOrReadOnly(BasePermission):
+    """Users with a company profile read; only the `write_roles` write."""
+
+    write_roles: tuple[str, ...] = ()
 
     def has_permission(self, request: Request, view: Any) -> bool:
         if not (request.user and request.user.is_authenticated):
@@ -24,4 +26,12 @@ class IsAdminRoleOrReadOnly(BasePermission):
         profile = getattr(request.user, "profile", None)
         if profile is None:
             return False
-        return request.method in SAFE_METHODS or profile.role == UserProfile.ROLE_ADMIN
+        return request.method in SAFE_METHODS or profile.role in self.write_roles
+
+
+class IsAdminRoleOrReadOnly(RoleOrReadOnly):
+    write_roles = (UserProfile.ROLE_ADMIN,)
+
+
+class IsFinanceRoleOrReadOnly(RoleOrReadOnly):
+    write_roles = (UserProfile.ROLE_ADMIN, UserProfile.ROLE_FINANCE)
