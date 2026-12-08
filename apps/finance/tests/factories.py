@@ -7,10 +7,12 @@ import factory
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
+    CashAccount,
     CashTransaction,
     Expense,
     ExpenseCategory,
     PaymentRecord,
+    PeriodClose,
 )
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from apps.sales.tests.factories import SalesOrderFactory
@@ -83,3 +85,30 @@ class CashTransactionFactory(factory.django.DjangoModelFactory):
     category = CashTransaction.TransactionCategory.EQUITY_INJECTION
     reference_number = ""
     note = ""
+
+
+class CashAccountFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = CashAccount
+
+    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    business_entity = factory.SubFactory(  # type: ignore[no-untyped-call]
+        "apps.marketplace.tests.factories.BusinessEntityFactory",
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+    )
+    name = factory.Sequence(lambda n: f"Cash Account {n}")  # type: ignore[no-untyped-call]
+    account_number = ""
+    is_active = True
+
+
+class PeriodCloseFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = PeriodClose
+
+    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    business_entity = factory.SubFactory(  # type: ignore[no-untyped-call]
+        "apps.marketplace.tests.factories.BusinessEntityFactory",
+        company=factory.SelfAttribute("..company"),  # type: ignore[no-untyped-call]
+    )
+    period = "2026-09"
+    is_opening = True

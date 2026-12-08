@@ -1,15 +1,19 @@
 from decimal import Decimal
+from typing import Any
 
 from rest_framework import serializers
 
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
+    CashAccount,
     CashTransaction,
     Expense,
     ExpenseCategory,
     PaymentRecord,
 )
+from apps.finance.services.openings_service import SCALAR_LINES
+from apps.marketplace.selectors import get_company_entity
 from core.models import Company
 from core.serializers import RoundedMoneyField
 
@@ -320,3 +324,54 @@ class CashTransactionSerializer(serializers.ModelSerializer):
             "udate",
         ]
         read_only_fields = ["id", "cdate", "udate"]
+
+
+class CompanyCutoffSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Company
+        fields = ["cutoff_day", "cutoff_time", "accounting_basis"]
+
+
+class CashAccountSerializer(serializers.ModelSerializer):
+    business_entity_id = serializers.CharField()
+
+    def validate_business_entity_id(self, value: str) -> str:
+        company = self.context["request"].user.profile.company
+        entity = get_company_entity(company, value)
+        if self.instance is not None and entity.id != self.instance.business_entity_id:
+            raise serializers.ValidationError("An account cannot move to another entity")
+        return str(entity.id)
+
+    class Meta:
+        model = CashAccount
+        fields = ["id", "business_entity_id", "name", "account_number", "is_active"]
+        read_only_fields = ["id"]
+
+
+class NamedAmountSerializer(serializers.Serializer):
+    who = serializers.CharField(max_length=255)
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+
+
+class _OpeningAccountSerializer(serializers.Serializer):
+    account = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+
+
+class _OpeningLinesSerializer(serializers.Serializer):
+    loans = NamedAmountSerializer(many=True, required=False)
+    capital = NamedAmountSerializer(many=True, required=False)
+
+    def get_fields(self) -> dict[str, Any]:
+        fields: dict[str, Any] = super().get_fields()
+        for code in SCALAR_LINES:
+            fields[code] = serializers.DecimalField(max_digits=18, decimal_places=2, required=False)
+        return fields
+
+
+class OpeningsWriteSerializer(serializers.Serializer):
+    entity = serializers.CharField()
+    period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+    fresh_start = serializers.BooleanField(default=False)
+    accounts = _OpeningAccountSerializer(many=True, required=False, default=list)
+    lines = _OpeningLinesSerializer(required=False, default=dict)

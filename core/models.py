@@ -1,4 +1,7 @@
+from datetime import time
+
 from django.contrib.auth import get_user_model
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django_ulid.models import ULIDField
 
@@ -23,6 +26,14 @@ class Company(TimeStampedModel):
     email = models.EmailField(blank=True, null=True)
     tax_id = models.CharField(max_length=100, unique=True, blank=True, null=True)
     is_active = models.BooleanField(default=True)
+    # Day 1-28 so the cutoff exists in every month.
+    cutoff_day = models.PositiveSmallIntegerField(
+        default=25, validators=[MinValueValidator(1), MaxValueValidator(28)]
+    )
+    cutoff_time = models.TimeField(default=time(22, 0))
+    accounting_basis = models.CharField(
+        max_length=16, choices=[("ACCRUAL", "Accrual")], default="ACCRUAL"
+    )
 
     def __str__(self) -> str:
         return f"{self.name}"
@@ -36,8 +47,9 @@ class DefaultModel(TimeStampedModel):
 
 
 class UserProfile(TimeStampedModel):
+    ROLE_ADMIN = "admin"
     ROLE_CHOICES = [
-        ("admin", "Admin"),
+        (ROLE_ADMIN, "Admin"),
         ("cs", "Customer Service"),
         ("warehouse", "Warehouse"),
         ("finance", "Finance"),

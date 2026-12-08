@@ -182,3 +182,80 @@ class CashTransaction(DefaultModel):
 
     def __str__(self) -> str:
         return f"{self.transaction_type} {self.category} {self.amount} on {self.transaction_date}"
+
+
+class CashAccount(DefaultModel):
+    """A bank account or marketplace wallet; owned by exactly one Business Entity."""
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="cash_account_id"
+    )
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, related_name="cash_accounts"
+    )
+    name = models.CharField(max_length=255)
+    account_number = models.CharField(max_length=100, blank=True, default="")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class PeriodClose(DefaultModel):
+    """An entity's closed period; the opening is the close of the period before go-live."""
+
+    class Status(models.TextChoices):
+        CLOSED = "CLOSED", "Closed"
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="period_close_id"
+    )
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, related_name="period_closes"
+    )
+    period = models.CharField(max_length=7)  # "YYYY-MM"
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.CLOSED)
+    closed_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    closed_at = models.DateTimeField(null=True, blank=True)
+    snapshot = models.JSONField(default=dict, blank=True)
+    is_opening = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["business_entity", "period"], name="uniq_period_close_entity_period"
+            ),
+            models.UniqueConstraint(
+                fields=["business_entity"],
+                condition=models.Q(is_opening=True),
+                name="uniq_period_close_one_opening_per_entity",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"PeriodClose {self.period}"
+
+
+class PeriodCloseBalance(DefaultModel):
+    """Per-account Statement Balance kept with a period close."""
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="period_close_balance_id"
+    )
+    period_close = models.ForeignKey(PeriodClose, on_delete=models.CASCADE, related_name="balances")
+    cash_account = models.ForeignKey(
+        CashAccount, on_delete=models.PROTECT, related_name="period_balances"
+    )
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["period_close", "cash_account"], name="uniq_period_balance_account"
+            )
+        ]
