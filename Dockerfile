@@ -12,6 +12,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
+# Build the virtual environment against the Python shared by both stages.
+ENV UV_PYTHON=/usr/local/bin/python
+
 # Copy dependency files first to leverage Docker caching
 COPY pyproject.toml uv.lock* ./
 
@@ -29,7 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # -----------------------------------------------------
 # STAGE 2: RUNTIME (Production-ready image)
 # -----------------------------------------------------
-FROM python:3.12-slim
+FROM python:3.12-slim AS runtime
 
 # Install system dependencies (e.g., PostgreSQL client libraries)
 # Uncomment the line below if you use psycopg2 (NOT psycopg2-binary)
@@ -58,11 +61,11 @@ ENV PATH="/app/.venv/bin:$PATH" \
 # # Fix the line endings and make executable
 # RUN dos2unix /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
-# Make entrypoint scripts executable
+CMD ["gunicorn", "core.wsgi:application", "--bind", "0.0.0.0:8000"]
+
+# Keep the existing entrypoint for default builds used by development and Kubernetes.
+FROM runtime AS legacy
+
 RUN chmod +x /app/entrypoint.sh /app/entrypoint-k8s.sh
-
-# Default ENTRYPOINT for Kubernetes deployment (Uses the script tailored for K8s)
-ENTRYPOINT [ "/app/entrypoint.sh"]
-
-# Default CMD (Used if no custom command is passed, but entrypoint-k8s.sh takes over)
+ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["gunicorn", "core.wsgi:application", "--bind", "0.0.0.0:8000"]
