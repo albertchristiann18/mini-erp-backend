@@ -11,6 +11,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.catalog.models import Product, ProductPhoto, ProductVariant
+from apps.catalog.photos import catalog_photo_url
+from apps.catalog.services.product_service import PhotoSource
 from apps.inventory.models import (
     StockMovement,
     Warehouse,
@@ -233,16 +235,19 @@ class InventorySummaryView(APIView):
             primary_photo = cast(
                 ProductPhoto | None, product.primary_photos[0] if product.primary_photos else None
             )
+            photo_url = (
+                catalog_photo_url(
+                    primary_photo.image, str(product.id), PhotoSource.GALLERY, str(primary_photo.id)
+                )
+                if primary_photo
+                else None
+            )
             product_list.append(
                 {
                     "product_id": str(product.id),
                     "product_name": product.name,
                     "sku_code": product.sku_code,
-                    "photo_url": (
-                        request.build_absolute_uri(primary_photo.image.url)
-                        if primary_photo
-                        else None
-                    ),
+                    "photo_url": request.build_absolute_uri(photo_url) if photo_url else None,
                     "variants": variant_list,
                 }
             )

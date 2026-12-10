@@ -4,6 +4,8 @@ from typing import Any
 from rest_framework import serializers
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
+from apps.catalog.services.product_service import PhotoSource
 from apps.inventory.models import Warehouse
 from apps.purchasing.models import (
     ProductSupplier,
@@ -165,35 +167,23 @@ class PurchaseOrderDetailSerializer(serializers.ModelSerializer):
         return obj.product_variant.variant_values if obj.product_variant_id else None  # type: ignore[union-attr, attr-defined]
 
     def get_product_photo_url(self, obj: "PurchaseOrderDetail") -> str | None:
-        if not obj.product_variant_id:  # type: ignore[attr-defined]
-            return None
         variant = obj.product_variant
-        product = variant.product  # type: ignore[union-attr]
+        if variant is None:
+            return None
+        product = variant.product
 
-        # 1. Per-dimension-value image (highest priority)
-        dim1_key = product.dim1_key  # type: ignore[union-attr]
+        dim1_key = product.dim1_key
         if dim1_key:
-            dim1_value = (variant.variant_values or {}).get(dim1_key)  # type: ignore[union-attr]
+            dim1_value = (variant.variant_values or {}).get(dim1_key)
             if dim1_value:
                 # Iterate the prefetch cache — do NOT call .filter() or .order_by()
-                for dim_img in product.dimension_images.all():  # type: ignore[union-attr]
+                for dim_img in product.dimension_images.all():
                     if dim_img.dim_key == dim1_key and dim_img.dim_value == dim1_value:
-                        return dim_img.photo.url  # type: ignore[no-any-return]
+                        return catalog_photo_url(
+                            dim_img.photo, str(product.id), PhotoSource.DIMENSION, str(dim_img.id)
+                        )
 
-        # 2. Variant-level photo
-        if variant.photo:  # type: ignore[union-attr]
-            return variant.photo.url  # type: ignore[union-attr, no-any-return]
-
-        # 3. Product gallery — use prefetch cache, sort in Python (avoids bypassing prefetch)
-        gallery = sorted(product.photos.all(), key=lambda p: p.order)  # type: ignore[union-attr]
-        if gallery:
-            return gallery[0].image.url  # type: ignore[no-any-return]
-
-        # 4. Product-level photo field
-        if variant.product.product_photo:  # type: ignore[union-attr]
-            return variant.product.product_photo.url  # type: ignore[union-attr, no-any-return]
-
-        return None
+        return variant_catalog_photo_url(variant)
 
     def get_last_unit_price_foreign(self, obj: PurchaseOrderDetail) -> str | None:
         if not obj.product_variant_id:  # type: ignore[attr-defined]

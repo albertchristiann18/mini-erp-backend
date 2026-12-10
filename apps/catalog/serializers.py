@@ -2,6 +2,7 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import quote
 
+from django.conf import settings
 from rest_framework import serializers
 
 from apps.catalog.models import (
@@ -11,6 +12,8 @@ from apps.catalog.models import (
     ProductVariant,
     ProductVariantMarketplace,
 )
+from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
+from apps.catalog.services.product_service import PhotoSource
 from core.models import Company
 
 
@@ -30,10 +33,10 @@ class ProductPhotoSerializer(serializers.ModelSerializer):
         model = ProductPhoto
         fields = ["id", "image_url", "order", "is_primary"]
 
-    def get_image_url(self, obj: ProductPhoto) -> Any:
-        if obj.image:
-            return obj.image.url
-        return None
+    def get_image_url(self, obj: ProductPhoto) -> str | None:
+        return catalog_photo_url(
+            obj.image, str(getattr(obj, "product_id")), PhotoSource.GALLERY, str(obj.id)
+        )
 
 
 class VariantMarketplaceSerializer(serializers.ModelSerializer):
@@ -66,9 +69,9 @@ class VariantSerializer(serializers.ModelSerializer):
         ]
 
     def get_photo_url(self, obj: ProductVariant) -> str | None:
-        if obj.photo:
-            return obj.photo.url  # type: ignore[no-any-return]
-        return None
+        return catalog_photo_url(
+            obj.photo, str(getattr(obj, "product_id")), PhotoSource.VARIANT, str(obj.id)
+        )
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -92,7 +95,13 @@ class ProductSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         results = []
         for di in obj.dimension_images.all():
-            if request is not None:
+            if settings.MEDIA_STORAGE == "local":
+                proxy_url = catalog_photo_url(
+                    di.photo, str(obj.id), PhotoSource.DIMENSION, str(di.id)
+                )
+                if proxy_url and request is not None:
+                    proxy_url = request.build_absolute_uri(proxy_url)
+            elif request is not None:
                 proxy_url = request.build_absolute_uri(
                     f"/product/{obj.id}/photo-proxy/"
                     f"?dim_key={quote(di.dim_key)}&dim_value={quote(di.dim_value)}"
@@ -269,14 +278,7 @@ class ProductVariantStockSerializer(serializers.ModelSerializer):
         return ps.supplier_link if ps else None
 
     def get_product_photo_url(self, obj: ProductVariant) -> str | None:
-        if obj.photo:
-            return obj.photo.url  # type: ignore[no-any-return]
-        gallery = sorted(obj.product.photos.all(), key=lambda p: p.order)
-        if gallery:
-            return gallery[0].image.url  # type: ignore[no-any-return]
-        if obj.product.product_photo:
-            return obj.product.product_photo.url  # type: ignore[no-any-return]
-        return None
+        return variant_catalog_photo_url(obj)
 
     def get_physical_qty(self, obj: ProductVariant) -> int:
         req = self.context.get("request")
