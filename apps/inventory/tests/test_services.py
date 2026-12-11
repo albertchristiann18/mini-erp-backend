@@ -1702,6 +1702,33 @@ class AdjustStockBatchServiceTest(TestCase):
         )
         self.assertEqual(len(result["errors"]), 1)
 
+    def test_add_rejects_adjustment_that_would_make_stock_negative(self) -> None:
+        variant_id = str(self.product_variant.id)
+        warehouse_id = str(self.warehouse.id)
+        result = self.service.adjust_stock_batch(
+            [{"variant_id": variant_id, "warehouse_id": warehouse_id, "type": "add", "qty": -11}],
+            company_id=str(self.company.id),
+        )
+
+        self.assertEqual(result["results"], [])
+        self.assertEqual(
+            result["errors"],
+            [
+                {
+                    "variant_id": variant_id,
+                    "warehouse_id": warehouse_id,
+                    "error": "Result would be negative stock (-1). Operation rejected.",
+                }
+            ],
+        )
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 10)
+        self.assertFalse(
+            StockMovement.objects.filter(
+                product_variant=self.product_variant, warehouse=self.warehouse
+            ).exists()
+        )
+
     def test_warehouse_ulid_id_no_crash(self):
         result = self.service.adjust_stock_batch(
             [

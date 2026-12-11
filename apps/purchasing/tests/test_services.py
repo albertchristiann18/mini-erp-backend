@@ -2406,6 +2406,23 @@ class TestStatelessSourcingService(TestCase):
         detail = PurchaseOrderDetail.objects.get(purchase_order=self.po)
         self.assertEqual(detail.discounted_unit_price_foreign, detail.unit_price_foreign)
 
+    def test_import_and_add_rejects_zero_discounted_price(self) -> None:
+        rows = [
+            {
+                "product_name": "Test",
+                "variant_name": "Red",
+                "variant_id": str(self.variant.id),
+                "category_id": str(self.category.id),
+                "unit_price": "25.000",
+                "discounted_price": "0.000",
+            }
+        ]
+        with self.assertRaises(ValidationError) as ctx:
+            self.service.import_and_add(po=self.po, supplier_id=str(self.supplier.id), rows=rows)
+
+        self.assertIn("Row 0: discounted_price must be > 0.", str(ctx.exception))
+        self.assertFalse(PurchaseOrderDetail.objects.filter(purchase_order=self.po).exists())
+
     def test_import_and_add_rejects_negative_qty_suggested(self):
         rows = [
             {
