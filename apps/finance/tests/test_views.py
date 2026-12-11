@@ -1,16 +1,25 @@
 from datetime import date, timedelta
+from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
 
 from django.contrib.auth.models import User
+from django.core.files.storage import default_storage
+from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
 
 from apps.finance.models import AccountsPayable, AccountsReceivable
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     AccountsReceivableFactory,
+    PaymentRecordFactory,
 )
-from core.factories import CompanyFactory
+from apps.finance.views import AccountsPayableViewSet
+from apps.purchasing.tests.factories import PurchaseOrderFactory
+from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 from core.models import UserProfile
+from core.test_helpers import local_media_api
 
 
 class AccountsPayableAPITest(APITestCase):
@@ -50,6 +59,112 @@ class AccountsPayableAPITest(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         ap.refresh_from_db()
         self.assertEqual(ap.status, AccountsPayable.PaymentStatus.PARTIAL)
+
+    def test_payment_proof_download_uses_private_local_route(self) -> None:
+        payable = AccountsPayableFactory(company=self.company)
+        other_payable = AccountsPayableFactory(company=self.company)
+        empty_payment = PaymentRecordFactory(accounts_payable=payable)
+        other_profile = UserProfileFactory()
+        detail_url = f"/accounts-payable/{payable.id}/"
+        download_client = APIClient()
+        bearer = {"HTTP_AUTHORIZATION": f"Bearer {AccessToken.for_user(self.user)}"}
+        other_bearer = {"HTTP_AUTHORIZATION": f"Bearer {AccessToken.for_user(other_profile.user)}"}
+        proof = b"payment proof bytes"
+
+        with local_media_api(AccountsPayableViewSet):
+            response = self.client.post(
+                f"{detail_url}record-payment/",
+                {
+                    "amount": Decimal("100.00"),
+                    "payment_date": date.today().isoformat(),
+                    "payment_method": "TRANSFER",
+                    "proof_file": SimpleUploadedFile("proof.pdf", proof, "application/pdf"),
+                },
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+            payment_id = response.data["id"]
+            payment_path = f"payments/{payment_id}/proof-file/"
+            proof_url = f"{detail_url}{payment_path}"
+            detail = self.client.get(detail_url)
+            self.assertEqual(detail.status_code, status.HTTP_200_OK)
+            proofs = {payment["id"]: payment["proof_file"] for payment in detail.data["payments"]}
+            self.assertIsNone(proofs[str(empty_payment.id)])
+            self.assertEqual(proofs[payment_id], proof_url)
+
+            download = download_client.get(proof_url, **bearer)
+            self.assertEqual(download.status_code, status.HTTP_200_OK)
+            self.assertEqual(b"".join(download.streaming_content), proof)
+            self.assertEqual(download["Content-Type"], "application/pdf")
+            self.assertEqual(download["Content-Disposition"], 'attachment; filename="proof.pdf"')
+            self.assertEqual(download["Cache-Control"], "private, no-store")
+            self.assertEqual(
+                download_client.get(proof_url).status_code, status.HTTP_401_UNAUTHORIZED
+            )
+            invalid_auth = download_client.get(proof_url, HTTP_AUTHORIZATION="Bearer invalid")
+            self.assertEqual(invalid_auth.status_code, status.HTTP_401_UNAUTHORIZED)
+            foreign_company = download_client.get(proof_url, **other_bearer)
+            self.assertEqual(foreign_company.status_code, status.HTTP_404_NOT_FOUND)
+
+            missing_proof = f"{detail_url}payments/{empty_payment.id}/proof-file/"
+            wrong_payable = f"/accounts-payable/{other_payable.id}/{payment_path}"
+            malformed_payment = f"{detail_url}payments/invalid/proof-file/"
+            for unavailable_url in (missing_proof, wrong_payable, malformed_payment):
+                with self.subTest(url=unavailable_url):
+                    result = download_client.get(unavailable_url, **bearer)
+                    self.assertEqual(result.status_code, status.HTTP_404_NOT_FOUND)
+
+            profileless = AccessToken.for_user(UserFactory())
+            no_company = download_client.get(proof_url, HTTP_AUTHORIZATION=f"Bearer {profileless}")
+            self.assertEqual(no_company.status_code, status.HTTP_404_NOT_FOUND)
+
+            stored_name = "finance/payment_proofs/proof.pdf"
+            public_download = download_client.get(default_storage.url(stored_name))
+            self.assertEqual(public_download.status_code, status.HTTP_404_NOT_FOUND)
+            default_storage.delete(stored_name)
+            self.assertEqual(
+                download_client.get(proof_url, **bearer).status_code, status.HTTP_404_NOT_FOUND
+            )
+
+    def test_purchase_order_attachments_and_payment_proof_keep_signed_r2_urls(self) -> None:
+        attachments = {
+            "purchase_order_invoice_file": "po/invoices/invoice.pdf",
+            "delivery_order_file": "po/delivery_orders/delivery.pdf",
+            "delivery_order_invoice_file": "po/delivery_invoices/delivery-invoice.pdf",
+            "packing_list_file": "po/packing_lists/packing-list.pdf",
+        }
+        po = PurchaseOrderFactory(company=self.company, **attachments)
+        payable = AccountsPayableFactory(company=self.company, purchase_order=po)
+        proof = "finance/payment_proofs/proof.pdf"
+        PaymentRecordFactory(accounts_payable=payable, proof_file=proof)
+
+        with self.settings(
+            MEDIA_STORAGE="r2",
+            STORAGES={
+                "default": {
+                    "BACKEND": "storages.backends.s3.S3Storage",
+                    "OPTIONS": {
+                        "access_key": "test",
+                        "secret_key": "test",
+                        "bucket_name": "attachments",
+                        "endpoint_url": "https://storage.example.test",
+                    },
+                },
+            },
+        ):
+            po_response = self.client.get(f"/purchase-order/{po.id}/")
+            payable_response = self.client.get(f"/accounts-payable/{payable.id}/")
+
+        self.assertEqual(po_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(payable_response.status_code, status.HTTP_200_OK)
+        signed_urls = {path: po_response.data[field] for field, path in attachments.items()}
+        signed_urls[proof] = payable_response.data["payments"][0]["proof_file"]
+        for path, signed_url in signed_urls.items():
+            with self.subTest(path=path):
+                url = urlsplit(signed_url)
+                self.assertEqual(url.netloc, "storage.example.test")
+                self.assertEqual(url.path, f"/attachments/{path}")
+                self.assertIn("X-Amz-Signature", parse_qs(url.query))
 
     def test_record_payment_full_marks_paid(self):
         ap = AccountsPayableFactory(company=self.company, total_amount=1000000)

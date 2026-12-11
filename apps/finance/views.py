@@ -1,8 +1,10 @@
 from datetime import date
 from typing import Any
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import ProtectedError, QuerySet
+from django.http import FileResponse, Http404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
@@ -55,6 +57,7 @@ from core.permissions import (
     IsFinanceRoleOrReadOnly,
     IsStaffOrReadOnly,
 )
+from core.private_media import local_file_response
 from core.selectors import get_or_not_found
 
 
@@ -69,6 +72,22 @@ class AccountsPayableViewSet(viewsets.ModelViewSet):
         return AccountsPayable.objects.filter(
             company=self.request.user.profile.company
         ).select_related("purchase_order")
+
+    @action(detail=True, methods=["get"], url_path=r"payments/(?P<payment_id>[^/.]+)/proof-file")
+    def download_proof_file(
+        self, request: Request, pk: str | None = None, payment_id: str = ""
+    ) -> FileResponse:
+        if settings.MEDIA_STORAGE != "local" or getattr(request.user, "profile", None) is None:
+            raise Http404
+
+        payable: AccountsPayable = self.get_object()
+        payment = get_or_not_found(
+            payable.payments.all(),
+            "Payment not found.",
+            pk=payment_id,
+            company_id=getattr(payable, "company_id"),
+        )
+        return local_file_response(payment.proof_file, as_attachment=True)
 
     @action(detail=True, methods=["post"], url_path="record-payment")
     def record_payment(self, request: Request, pk: str | None = None) -> Response:

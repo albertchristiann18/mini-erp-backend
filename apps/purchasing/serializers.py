@@ -1,6 +1,8 @@
 from decimal import Decimal
 from typing import Any
 
+from django.conf import settings
+from django.urls import reverse
 from rest_framework import serializers
 
 from apps.catalog.models import ProductVariant
@@ -17,6 +19,13 @@ from apps.purchasing.models import (
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from core.models import Company
 from core.utils import compress_pdf_iterative
+
+PURCHASE_ORDER_ATTACHMENT_FIELDS = (
+    "purchase_order_invoice_file",
+    "delivery_order_file",
+    "delivery_order_invoice_file",
+    "packing_list_file",
+)
 
 
 class SupplierSerializer(serializers.ModelSerializer):
@@ -932,6 +941,13 @@ class PurchaseOrderReadSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance: PurchaseOrder) -> dict[str, Any]:
         ret: dict[str, Any] = super().to_representation(instance)
+        if settings.MEDIA_STORAGE == "local":
+            for field in PURCHASE_ORDER_ATTACHMENT_FIELDS:
+                if ret[field]:
+                    ret[field] = reverse(
+                        "purchase-order-download-file", kwargs={"pk": instance.pk, "field": field}
+                    )
+
         freight_map = self._build_freight_map(instance)
         for item in ret.get("order_details") or []:
             detail_id = str(item.get("id", ""))
@@ -984,10 +1000,7 @@ class PurchaseOrderReadSerializer(serializers.ModelSerializer):
             "forecast_shipping_fee_per_cbm",
             "commission_fee_rmb",
             "order_details",
-            "purchase_order_invoice_file",
-            "delivery_order_file",
-            "delivery_order_invoice_file",
-            "packing_list_file",
+            *PURCHASE_ORDER_ATTACHMENT_FIELDS,
             "note",
             "has_discount",
             "editable_fields",
