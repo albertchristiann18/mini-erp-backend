@@ -47,6 +47,11 @@ class StockMovementSerializer(serializers.ModelSerializer):
         return StockMovement.MovementType(obj.movement_type).name
 
 
+class StockClosingQuerySerializer(serializers.Serializer):
+    month = serializers.DateField(input_formats=["%Y-%m"])
+    warehouse = serializers.ModelField(model_field=Warehouse._meta.pk, required=False)
+
+
 class SupplierSerializer(serializers.ModelSerializer):
     company_id = serializers.CharField(source="company.id", read_only=True)
 

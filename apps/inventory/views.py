@@ -16,6 +16,7 @@ from apps.inventory.models import (
     Warehouse,
 )
 from apps.inventory.serializers import (
+    StockClosingQuerySerializer,
     StockMovementSerializer,
     WarehouseSerializer,
 )
@@ -264,6 +265,18 @@ class InventorySummaryView(APIView):
 class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = StockMovementSerializer
     permission_classes = [IsAuthenticated]
+
+    @action(detail=False, methods=["get"])
+    def closing(self, request: Request) -> Response:
+        query = StockClosingQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        warehouse = query.validated_data.get("warehouse")
+        rows = InventoryService().stock_closing_report(
+            company_id=str(request.user.profile.company_id),
+            month=query.validated_data["month"],
+            warehouse_id=str(warehouse) if warehouse else None,
+        )
+        return Response(rows)
 
     def get_queryset(self) -> QuerySet:
         qs = (
