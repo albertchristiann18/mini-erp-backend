@@ -4,6 +4,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from django_ulid.models import ULIDField
 
@@ -484,7 +485,7 @@ class InventoryService:
             )
 
     @transaction.atomic
-    def adjust_stock_batch(self, updates: list[dict]) -> dict:
+    def adjust_stock_batch(self, updates: list[dict], *, company_id: str) -> dict:
         results: list[dict] = []
         errors: list[dict] = []
         pvws_to_update: list[ProductVariantWarehouse] = []
@@ -502,13 +503,18 @@ class InventoryService:
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
 
+        company_stocks = ProductVariantWarehouse.objects.filter(
+            company_id=company_id,
+            product_variant__company_id=company_id,
+            warehouse__company_id=company_id,
+        )
         pvws = list(
-            ProductVariantWarehouse.objects.select_for_update()
+            company_stocks.select_for_update()
             .filter(
                 product_variant_id__in=variant_ids,
                 warehouse_id=warehouse_id,
             )
-            .select_related("product_variant", "company", "warehouse")
+            .select_related("product_variant", "warehouse")
         )
         pvw_map = {str(pvw.product_variant.id): pvw for pvw in pvws}
 
@@ -603,8 +609,8 @@ class InventoryService:
             variant_ids_str = [str(pvw.product_variant.id) for pvw in pvws_to_update]
             variants = list(
                 ProductVariant.objects.select_for_update()
-                .filter(id__in=variant_ids_str)
-                .prefetch_related("warehouse_stocks")
+                .filter(id__in=variant_ids_str, company_id=company_id)
+                .prefetch_related(Prefetch("warehouse_stocks", queryset=company_stocks))
             )
 
             for variant in variants:
@@ -617,7 +623,6 @@ class InventoryService:
             map_product_variant = {str(v.id): v for v in variants}
 
             if movements:
-                company_id = pvws_to_update[0].company.id
                 self.record_multiple_stock_movements(
                     warehouse_id=warehouse_id,
                     company_id=company_id,
