@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
@@ -470,6 +471,23 @@ class TestShopeeStockSyncService(TestCase):
         )
         return variant
 
+    def _assert_bulk_sync_excludes_fake_variants(
+        self,
+        sync_stock: Callable[[list[str]], dict[str, object]],
+        expected: dict[str, object],
+    ) -> None:
+        variant = self._create_variant_with_stock(physical_qty=15, checkout_qty=3)
+        fake = self._create_variant_with_stock(sku="FAKE-SKU", is_fake=True, shopee_model_id=200002)
+
+        with patch.object(
+            ShopeeClient, "update_stock", return_value={"success": True}
+        ) as mock_update:
+            result = sync_stock([str(variant.id), str(fake.id)])
+
+        self.assertEqual(result, expected)
+        mock_update.assert_called_once_with(100001, [{"model_id": 200001, "normal_stock": 12}])
+        self.assertFalse(self.shop.stock_sync_logs.filter(variant=fake).exists())
+
     # ── sync_single_variant tests ─────────────────────────────────
 
     @patch.object(ShopeeClient, "update_stock", return_value={"success": True})
@@ -510,6 +528,18 @@ class TestShopeeStockSyncService(TestCase):
         self.assertFalse(log.success)
         self.assertIn("API_ERROR", log.error_message)
 
+    def test_sync_single_variant_records_unexpected_client_failure(self) -> None:
+        variant = self._create_variant_with_stock()
+        with patch.object(
+            ShopeeClient, "update_stock", side_effect=ConnectionError("Connection lost")
+        ):
+            result = self.service.sync_single_variant(str(variant.id), self.shop)
+
+        self.assertFalse(result)
+        log = self.shop.stock_sync_logs.get(variant=variant)
+        self.assertFalse(log.success)
+        self.assertEqual(log.error_message, "Connection lost")
+
     def test_sync_single_variant_skips_fake_variant(self) -> None:
         variant = self._create_variant_with_stock(is_fake=True)
         with patch.object(ShopeeClient, "update_stock") as mock_update:
@@ -539,6 +569,12 @@ class TestShopeeStockSyncService(TestCase):
         mock_update.assert_not_called()
 
     # ── sync_all_variants tests ───────────────────────────────────
+
+    def test_sync_all_variants_excludes_fake_variants(self) -> None:
+        self._assert_bulk_sync_excludes_fake_variants(
+            lambda _: self.service.sync_all_variants(self.shop),
+            {"success": 1, "failed": 0, "errors": []},
+        )
 
     @patch.object(ShopeeClient, "update_stock", return_value={"success": True})
     def test_sync_all_variants_batches_correctly(self, mock_update: MagicMock) -> None:
@@ -686,6 +722,12 @@ class TestShopeeStockSyncService(TestCase):
         mock_sync.assert_called_once()
 
     # ── sync_batch tests ────────────────────────────────────
+
+    def test_sync_batch_excludes_fake_variants(self) -> None:
+        self._assert_bulk_sync_excludes_fake_variants(
+            lambda variant_ids: self.service.sync_batch(variant_ids, self.shop),
+            {"synced": 1, "failed": 0, "failed_variant_ids": []},
+        )
 
     @patch.object(ShopeeClient, "update_stock", return_value={"success": True})
     def test_sync_batch_batches_correctly(self, mock_update: MagicMock) -> None:
