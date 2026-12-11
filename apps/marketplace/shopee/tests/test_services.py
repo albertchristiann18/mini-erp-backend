@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
@@ -8,6 +9,7 @@ from rest_framework.test import APIClient
 
 from apps.catalog.models import Category, Product, ProductVariant
 from apps.catalog.tests.factories import (
+    CategoryFactory,
     ProductFactory,
     ProductVariantFactory,
     ProductVariantMarketplaceFactory,
@@ -17,7 +19,7 @@ from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.marketplace.shopee.client import ShopeeClient
 from apps.marketplace.shopee.exceptions import ShopeeAPIError
-from apps.marketplace.shopee.models import ShopeeSyncLog
+from apps.marketplace.shopee.models import ShopeeShop, ShopeeSyncLog
 from apps.marketplace.shopee.product_match import ShopeeProductMatchService
 from apps.marketplace.shopee.product_push import ShopeeProductPushService
 from apps.marketplace.shopee.stock_sync import ShopeeStockSyncService
@@ -1326,13 +1328,15 @@ class TestShopeeProductMatch(TestCase):
 class TestShopeeProductPush(TestCase):
     """ShopeeProductPushService: push products to Shopee."""
 
-    def test_push_single_variant_product_writes_item_id(self):
+    def _create_connected_shop(self) -> ShopeeShop:
         company = CompanyFactory()
-        marketplace = MarketplaceFactory()
-        shop = ShopeeShopFactory(is_active=True, marketplace=marketplace)
-        MarketplaceConnectionFactory(
-            company=company, shopee_shop=shop, is_active=True, platform="SHOPEE"
-        )
+        shop = ShopeeShopFactory(company=company, marketplace=MarketplaceFactory())
+        MarketplaceConnectionFactory(company=company, shopee_shop=shop)
+        return shop
+
+    def test_push_single_variant_product_writes_item_id(self):
+        shop = self._create_connected_shop()
+        company = shop.company
         category = Category.objects.create(
             company=company, name="Test Cat", category_code="TC", shopee_category_id=12345
         )
@@ -1343,7 +1347,7 @@ class TestShopeeProductPush(TestCase):
         variant.refresh_from_db()
         pvm = ProductVariantMarketplaceFactory(
             product_variant=variant,
-            marketplace=marketplace,
+            marketplace=shop.marketplace,
             company=company,
             selling_price=50000,
             shopee_item_id=None,
@@ -1369,6 +1373,58 @@ class TestShopeeProductPush(TestCase):
         pvm.refresh_from_db()
         self.assertEqual(pvm.shopee_item_id, 999)
         self.assertEqual(pvm.shopee_model_id, 0)
+
+    def test_push_multi_variant_product_matches_out_of_order_models_by_sku(self) -> None:
+        shop = self._create_connected_shop()
+        company = shop.company
+        category = CategoryFactory(company=company, shopee_category_id=12345)
+        product = ProductFactory(
+            company=company,
+            category=category,
+            weight=500,
+            variant_options=[
+                {
+                    "id": "1",
+                    "name": "Color",
+                    "values": [{"id": "RED", "label": "Red"}, {"id": "BLUE", "label": "Blue"}],
+                }
+            ],
+        )
+        red = ProductVariantFactory(product=product, variant_values={"1": "RED"})
+        blue = ProductVariantFactory(product=product, variant_values={"1": "BLUE"})
+        red.refresh_from_db()
+        blue.refresh_from_db()
+        red_listing = ProductVariantMarketplaceFactory(
+            product_variant=red, marketplace=shop.marketplace, company=company
+        )
+        blue_listing = ProductVariantMarketplaceFactory(
+            product_variant=blue, marketplace=shop.marketplace, company=company
+        )
+        model_ids_by_sku = {red.sku_variant_code: 101, blue.sku_variant_code: 202}
+
+        def return_reversed_models(_item_id: int, models: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "model": [
+                    {
+                        "model_sku": model["model_sku"],
+                        "model_id": model_ids_by_sku[model["model_sku"]],
+                    }
+                    for model in reversed(models)
+                ]
+            }
+
+        with (
+            patch.object(ShopeeClient, "get_channel_list", return_value={}),
+            patch.object(ShopeeClient, "add_item", return_value={"item_id": 999}),
+            patch.object(ShopeeClient, "add_model", side_effect=return_reversed_models),
+        ):
+            result = ShopeeProductPushService().push_product(product, shop)
+
+        self.assertEqual(result, {"item_id": 999, "models_pushed": 2, "errors": []})
+        red_listing.refresh_from_db()
+        blue_listing.refresh_from_db()
+        self.assertEqual((red_listing.shopee_item_id, red_listing.shopee_model_id), (999, 101))
+        self.assertEqual((blue_listing.shopee_item_id, blue_listing.shopee_model_id), (999, 202))
 
     def test_push_skips_product_without_shopee_category_id(self):
         company = CompanyFactory()
