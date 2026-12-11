@@ -1483,6 +1483,25 @@ class PurchaseOrderRequirementsCheckTest(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("missing_fields", response.data)
 
+    def test_advance_status_rejects_delivery_until_order_has_shipped(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+            delivery_order_invoice_file="delivery-invoice.pdf",
+        )
+
+        response = self.client.post(
+            f"/purchase-order/{po.id}/advance_status/",
+            {"status": PurchaseOrder.POStatus.DELIVERED},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {"error": "Cannot transition from ORDERED to DELIVERED."})
+        po.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.ORDERED)
+
     def test_patch_to_completed_over_received_without_remarks_returns_field_dict(self):
         """Regression for QTYEDIT-4: the service raises a dict-keyed ValidationError; the view
         must surface it as `{"order_details": [...]}`, not `{"error": "<dict-repr string>"}`.

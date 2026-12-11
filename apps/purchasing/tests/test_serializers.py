@@ -12,13 +12,18 @@ from apps.catalog.tests.factories import (
     ProductVariantFactory,
 )
 from apps.purchasing.models import PurchaseOrder
-from apps.purchasing.serializers import PurchaseOrderUpdateSerializer
+from apps.purchasing.serializers import (
+    PurchaseOrderCreateSerializer,
+    PurchaseOrderReadSerializer,
+    PurchaseOrderUpdateSerializer,
+)
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import (
     PurchaseOrderDetailFactory,
     PurchaseOrderFactory,
 )
 from core.factories import CompanyFactory, WarehouseFactory
+from core.utils import generate_ulid
 
 
 class PurchaseOrderSerializerValidationTest(TestCase):
@@ -34,6 +39,52 @@ class PurchaseOrderSerializerValidationTest(TestCase):
 
     def _create_serializer(self, po, data, partial=False):
         return PurchaseOrderUpdateSerializer(po, data=data, partial=partial)
+
+    def test_create_order_rejects_an_unknown_supplier(self) -> None:
+        serializer = PurchaseOrderCreateSerializer(
+            data={
+                "company_id": str(self.company.id),
+                "warehouse_id": str(self.warehouse.id),
+                "supplier_id": str(generate_ulid()),
+                "order_details": [],
+            }
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(serializer.errors, {"supplier_id": ["Supplier not found."]})
+
+    def test_ordered_purchase_order_rejects_an_unknown_replacement_supplier(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+        )
+        serializer = self._create_serializer(
+            po, {"supplier_id": str(generate_ulid())}, partial=True
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(serializer.errors, {"supplier_id": ["Supplier not found."]})
+
+    def test_ordered_purchase_order_requires_a_variant_for_a_new_order_line(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+        )
+        serializer = self._create_serializer(
+            po, {"order_details": [{"ordered_qty": Decimal("4")}]}, partial=True
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(
+            serializer.errors,
+            {
+                "order_details": [
+                    {"product_variant_id": ["This field is required when adding a new order line."]}
+                ]
+            },
+        )
 
     def test_draft_to_ordered_requires_exchange_rate(self):
         """Test that transitioning DRAFT to ORDERED requires exchange_rate"""
@@ -361,6 +412,52 @@ class PurchaseOrderSerializerValidationTest(TestCase):
 
         self.assertFalse(serializer.is_valid())
         self.assertIn("weight", serializer.errors)
+
+    def test_shipment_uses_saved_item_prices_when_no_order_lines_are_resubmitted(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+            delivery_order_number="DO-001",
+            delivery_order_file="delivery-order.pdf",
+            shipping_fee_per_cbm=Decimal("200000"),
+            cbm=Decimal("1.5"),
+            weight=Decimal("10"),
+            exchange_rate=Decimal("2000"),
+            commission_fee_pct=Decimal("10"),
+            total_item_amount=Decimal("80000"),
+        )
+        PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("4"),
+            discounted_total_price_foreign=Decimal("40"),
+        )
+
+        serializer = self._create_serializer(
+            po, {"status": PurchaseOrder.POStatus.SHIPPED}, partial=True
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(serializer.validated_data["commission_fee"], Decimal("8000"))
+        self.assertEqual(serializer.validated_data["shipping_fee"], Decimal("300000"))
+        self.assertEqual(serializer.validated_data["total_amount"], Decimal("388000"))
+
+    def test_shipped_purchase_order_rejects_a_change_to_the_order_invoice_number(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.SHIPPED,
+            invoice_number="INV-001",
+        )
+        serializer = self._create_serializer(po, {"invoice_number": "INV-002"}, partial=True)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(
+            serializer.errors,
+            {"invoice_number": ["'invoice_number' cannot be edited when PO status is SHIPPED."]},
+        )
 
     def test_shipped_to_delivered_requires_delivery_order_invoice(self):
         """Test that transitioning SHIPPED to DELIVERED requires DO invoice"""
@@ -839,6 +936,39 @@ class POListSerializerExpansionTest(TestCase):
         result_ids = [item["id"] for item in response.data["results"]]
         self.assertIn(str(po1.id), result_ids)
         self.assertNotIn(str(po2.id), result_ids)
+
+
+class PurchaseOrderReadSerializerTest(TestCase):
+    def test_partial_delivery_omits_per_unit_costs_for_an_unreceived_line(self) -> None:
+        company = CompanyFactory()
+        po = PurchaseOrderFactory(
+            company=company,
+            warehouse=WarehouseFactory(company=company),
+            status=PurchaseOrder.POStatus.DELIVERED,
+        )
+        product = ProductFactory(company=company, category=CategoryFactory(company=company))
+        PurchaseOrderDetailFactory(
+            company=company,
+            purchase_order=po,
+            product_variant=ProductVariantFactory(product=product),
+            ordered_qty=Decimal("4"),
+            received_qty=Decimal("4"),
+        )
+        unreceived = PurchaseOrderDetailFactory(
+            company=company,
+            purchase_order=po,
+            product_variant=ProductVariantFactory(product=product),
+            ordered_qty=Decimal("2"),
+            received_qty=Decimal("0"),
+        )
+
+        details = PurchaseOrderReadSerializer(po).data["order_details"]
+        unreceived_line = next(line for line in details if line["id"] == str(unreceived.id))
+
+        self.assertIsNone(unreceived_line["shipping_per_unit_idr"])
+        self.assertIsNone(unreceived_line["delivery_per_unit_idr"])
+        self.assertIsNone(unreceived_line["commission_per_unit_idr"])
+        self.assertIsNone(unreceived_line["cogs_per_unit_idr"])
 
 
 class PurchaseOrderDetailSerializerProductFieldsTest(TestCase):
