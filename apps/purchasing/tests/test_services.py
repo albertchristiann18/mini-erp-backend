@@ -21,9 +21,10 @@ from apps.catalog.tests.factories import (
     ProductFactory,
     ProductVariantFactory,
 )
+from apps.finance.tests.factories import AccountsPayableFactory
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse
 from apps.inventory.services.inventory_service import InventoryService
-from apps.inventory.tests.factories import ProductVariantWarehouseFactory
+from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.purchasing.models import (
     ColorAbbreviation,
     ProductSupplier,
@@ -277,6 +278,58 @@ class PurchaseOrderServiceTest(TestCase):
 
         self.assertIn("Cannot decrease received_qty", str(context.exception))
 
+    def test_received_qty_decrease_preserves_state_when_fifo_layer_is_insufficient(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+            received_qty=Decimal("10"),
+            updated_qty=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            physical_qty=Decimal("20"),
+        )
+        layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            original_qty=Decimal("10"),
+            remaining_qty=Decimal("3"),
+        )
+        payable = AccountsPayableFactory(
+            company=self.company, purchase_order=po, total_amount=Decimal("1000000")
+        )
+
+        with self.assertRaisesMessage(ValidationError, "COGS remaining_qty"):
+            self.service.update_purchase_order(
+                po,
+                {
+                    "status": PurchaseOrder.POStatus.DELIVERED,
+                    "order_details": [{"id": str(detail.id), "received_qty": Decimal("5")}],
+                },
+            )
+
+        po.refresh_from_db()
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        layer.refresh_from_db()
+        payable.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.DELIVERED)
+        self.assertEqual(detail.received_qty, Decimal("10"))
+        self.assertEqual(stock.physical_qty, Decimal("20"))
+        self.assertEqual(layer.remaining_qty, Decimal("3"))
+        self.assertEqual(payable.total_amount, Decimal("1000000"))
+        self.assertEqual(payable.paid_amount, Decimal("0"))
+
     def test_received_qty_exceeds_ordered_requires_remarks(self):
         """Test that received_qty > ordered_qty requires remarks."""
         po = PurchaseOrderFactory(
@@ -374,6 +427,61 @@ class PurchaseOrderServiceTest(TestCase):
             product_variant=self.product_variant, warehouse=self.warehouse
         )
         self.assertEqual(pvw.physical_qty, 70)
+
+    def test_resubmitting_a_receipt_does_not_add_stock_twice(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            delivery_date=date(2026, 3, 1),
+            exchange_rate=Decimal("2000"),
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+            received_qty=Decimal("6"),
+            updated_qty=Decimal("6"),
+            unit_price_foreign=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            incoming_qty=Decimal("4"),
+            physical_qty=Decimal("6"),
+        )
+        layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            original_qty=Decimal("6"),
+            remaining_qty=Decimal("6"),
+        )
+
+        self.service.update_purchase_order(
+            po,
+            {
+                "order_details": [
+                    {
+                        "id": str(detail.id),
+                        "product_variant_id": str(self.product_variant.id),
+                        "ordered_qty": Decimal("10"),
+                        "received_qty": Decimal("6"),
+                        "received_date": "2026-03-01",
+                    }
+                ],
+            },
+        )
+
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        layer.refresh_from_db()
+        self.assertEqual(detail.received_qty, Decimal("6"))
+        self.assertEqual(stock.physical_qty, Decimal("6"))
+        self.assertEqual(stock.incoming_qty, Decimal("4"))
+        self.assertEqual(layer.original_qty, Decimal("6"))
 
     def test_update_po_detail_not_found_in_non_draft_status(self):
         """Test that updating non-existent detail fails in non-DRAFT status."""
@@ -1112,6 +1220,37 @@ class EdgeCasePurchasingTests(TestCase):
             po, {"status": PurchaseOrder.POStatus.CANCELLED}
         )
         self.assertEqual(result.status, PurchaseOrder.POStatus.CANCELLED)
+
+    def test_ordered_purchase_order_cannot_be_cancelled(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+        )
+        PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            incoming_qty=Decimal("10"),
+        )
+        payable = AccountsPayableFactory(
+            company=self.company, purchase_order=po, total_amount=Decimal("1000000")
+        )
+
+        with self.assertRaisesMessage(ValidationError, "Only PO in DRAFT status can be cancelled"):
+            self.service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.CANCELLED})
+
+        po.refresh_from_db()
+        stock.refresh_from_db()
+        payable.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.ORDERED)
+        self.assertEqual(stock.incoming_qty, Decimal("10"))
+        self.assertEqual(payable.total_amount, Decimal("1000000"))
 
     # Fix 7: AP total syncs with PO recalculate
     def test_ap_total_syncs_on_po_recalculate(self):
