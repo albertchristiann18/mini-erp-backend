@@ -1,20 +1,115 @@
 import logging
 from decimal import Decimal
-from typing import Any
+from enum import StrEnum
+from typing import Any, cast
+from uuid import uuid4
 
+import ulid
+from django.conf import settings
+from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
+from django.db.models.fields.files import FieldFile
+from PIL import Image
 
 from apps.catalog.models import (
     Product,
     ProductDimensionImage,
+    ProductPhoto,
     ProductVariant,
 )
 
 logger = logging.getLogger(__name__)
 
+MAX_CATALOG_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_CATALOG_PHOTO_PIXELS = 25_000_000
+CATALOG_PHOTO_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp"}
+
+
+class PhotoSource(StrEnum):
+    PRODUCT = "product"
+    GALLERY = "gallery"
+    VARIANT = "variant"
+    DIMENSION = "dimension"
+
+
+def prepare_catalog_photo_upload(upload: UploadedFile) -> None:
+    if settings.MEDIA_STORAGE != "local":
+        return
+    if upload.size is None or upload.size > MAX_CATALOG_PHOTO_BYTES:
+        raise ValueError("Catalog images must be at most 10 MiB")
+    try:
+        with Image.open(upload, formats=list(CATALOG_PHOTO_EXTENSIONS)) as image:
+            if image.width * image.height > MAX_CATALOG_PHOTO_PIXELS:
+                raise ValueError("Image exceeds 25 megapixels")
+            image.load()
+            extension = CATALOG_PHOTO_EXTENSIONS[image.format or ""]
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(
+            "Upload a valid JPEG, PNG, GIF, or WebP image up to 25 megapixels"
+        ) from exc
+
+    upload.seek(0)
+    upload.name = f"{uuid4().hex}.{extension}"
+
+
+def _first_gallery_photo(product: Product) -> ProductPhoto | None:
+    company_id = getattr(product, "company_id")
+    return min(
+        (photo for photo in product.photos.all() if getattr(photo, "company_id") == company_id),
+        key=lambda photo: photo.order,
+        default=None,
+    )
+
+
+def select_variant_cover(variant: ProductVariant) -> tuple[FieldFile, PhotoSource, str | None]:
+    if variant.photo:
+        return variant.photo, PhotoSource.VARIANT, str(variant.id)
+
+    product = variant.product
+    gallery = _first_gallery_photo(product)
+    if gallery is not None:
+        return gallery.image, PhotoSource.GALLERY, str(gallery.id)
+    return product.product_photo, PhotoSource.PRODUCT, None
+
 
 def _build_variant_name(variant_values: dict[str, str]) -> str:
     return " / ".join(v for v in variant_values.values() if v) or "Default"
+
+
+def select_product_photo(
+    product: Product, *, source: str, file_id: str, dim_key: str, dim_value: str
+) -> FieldFile | None:
+    if source == PhotoSource.PRODUCT:
+        return cast(FieldFile, product.product_photo)
+    if file_id:
+        try:
+            file_id = str(ulid.parse(file_id))
+        except ValueError:
+            return None
+    company_id = getattr(product, "company_id")
+    if source == PhotoSource.GALLERY:
+        photo = product.photos.filter(id=file_id, company_id=company_id).first()
+        return photo.image if photo else None
+    if source == PhotoSource.VARIANT:
+        variant = product.variants.filter(id=file_id, company_id=company_id).first()
+        return variant.photo if variant else None
+    if source == PhotoSource.DIMENSION:
+        dimension = product.dimension_images.filter(id=file_id, company_id=company_id).first()
+        return dimension.photo if dimension else None
+
+    if dim_key and dim_value:
+        for image in product.dimension_images.all():
+            if (
+                getattr(image, "company_id") == company_id
+                and image.dim_key == dim_key
+                and image.dim_value == dim_value
+            ):
+                if image.photo:
+                    return cast(FieldFile, image.photo)
+                break
+
+    gallery = _first_gallery_photo(product)
+    return cast(FieldFile, gallery.image if gallery and gallery.image else product.product_photo)
 
 
 class ProductService:
@@ -296,6 +391,7 @@ class ProductService:
                 f"(allowed: {', '.join(sorted(allowed_keys))})"
             )
 
+        prepare_catalog_photo_upload(photo_file)
         existing = ProductDimensionImage.objects.filter(
             product=product, dim_key=dim_key, dim_value=dim_value
         ).first()

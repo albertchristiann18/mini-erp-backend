@@ -360,6 +360,21 @@ class InventorySummaryAPITest(APITestCase):
         self.assertIsNotNone(photo_url)
         self.assertIn("test_photo", photo_url)
 
+    def test_local_summary_photo_url_selects_the_primary_gallery_image(self) -> None:
+        product = ProductFactory(company=self.company)
+        photo = ProductPhotoFactory(
+            product=product, is_primary=True, image="products/photos/primary.jpg"
+        )
+
+        with self.settings(MEDIA_STORAGE="local"):
+            response = self.client.get("/inventory-summary/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["products"][0]["photo_url"],
+            f"http://testserver/product/{product.id}/photo-proxy/?source=gallery&id={photo.id}",
+        )
+
     def test_no_n1_queries(self):
         """Number of queries is bounded (no N+1)."""
         category = CategoryFactory(company=self.company)
