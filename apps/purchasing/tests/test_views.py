@@ -1943,6 +1943,20 @@ class QCPPhase5Test(APITestCase):
         self.assertIsNotNone(photo_url)
         self.assertIn("test_photo", photo_url)
 
+    def test_local_po_detail_photo_url_selects_the_catalog_image(self) -> None:
+        photo = ProductPhotoFactory(product=self.product, image="products/photos/gallery.jpg")
+        po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
+        PurchaseOrderDetailFactory(purchase_order=po, product_variant=self.product_variant)
+
+        with self.settings(MEDIA_STORAGE="local"):
+            response = self.client.get(f"/purchase-order/{po.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["order_details"][0]["product_photo_url"],
+            f"/product/{self.product.id}/photo-proxy/?source=gallery&id={photo.id}",
+        )
+
     def test_po_detail_photo_url_variant_takes_priority(self):
         """Variant photo takes priority over gallery photo."""
         ProductPhotoFactory(product=self.product, company=self.company, order=0)

@@ -1,24 +1,43 @@
 from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
+from PIL import Image
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.tokens import AccessToken
 
 from apps.catalog.models import Category, Product, ProductDimensionImage, ProductVariant
 from apps.catalog.tests.factories import (
     CategoryFactory,
     ProductDimensionImageFactory,
     ProductFactory,
+    ProductPhotoFactory,
     ProductVariantFactory,
 )
+from apps.catalog.views import ProductViewSet
 from apps.purchasing.models import ProductSupplier
 from apps.purchasing.tests.factories import ProductSupplierFactory, SupplierFactory
-from core.factories import CompanyFactory, WarehouseFactory
+from core import settings as backend_settings
+from core.factories import CompanyFactory, UserFactory, UserProfileFactory, WarehouseFactory
 from core.permissions import IsStaffOrReadOnly as StaffPerm
 
 _real_staff_perm = StaffPerm.has_permission
+
+
+def _png_bytes(color: str = "white") -> bytes:
+    buffer = BytesIO()
+    with Image.new("RGB", (2, 2), color) as image:
+        image.save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 class InventoryAPITest(APITestCase):
@@ -927,6 +946,297 @@ class QCPPhase6Test(APITestCase):
         self.client.force_authenticate(user=None)
         response = self.client.get(f"/product/{self.product.id}/photo-proxy/")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+@override_settings(MEDIA_STORAGE="local")
+class LocalProductPhotoAPITest(APITestCase):
+    def setUp(self) -> None:
+        upload_root = self.enterContext(TemporaryDirectory())
+        self.upload_root = Path(upload_root)
+        self.enterContext(
+            self.settings(
+                STORAGES={
+                    "default": {
+                        "BACKEND": "django.core.files.storage.FileSystemStorage",
+                        "OPTIONS": {"location": upload_root},
+                    }
+                }
+            )
+        )
+        self.company = CompanyFactory()
+        self.product = ProductFactory(company=self.company)
+        self.profile = UserProfileFactory(company=self.company)
+        self.client.force_authenticate(user=self.profile.user)
+
+    def test_gallery_upload_uses_configured_local_directory_without_r2(self) -> None:
+        with TemporaryDirectory() as upload_root:
+            with patch.dict(
+                "os.environ",
+                {
+                    "MEDIA_STORAGE": "local",
+                    "LOCAL_UPLOAD_ROOT": upload_root,
+                    "AWS_ACCESS_KEY_ID": "",
+                    "AWS_SECRET_ACCESS_KEY": "",
+                    "AWS_STORAGE_BUCKET_NAME": "",
+                    "AWS_S3_ENDPOINT_URL": "",
+                },
+            ):
+                local_settings = run_path(backend_settings.__file__)
+
+            self.assertEqual(
+                local_settings["STORAGES"]["default"]["BACKEND"],
+                "django.core.files.storage.FileSystemStorage",
+            )
+            pixels = _png_bytes()
+            image = SimpleUploadedFile("gallery.html", pixels, content_type="text/html")
+            with self.settings(STORAGES=local_settings["STORAGES"]):
+                response = self.client.post(
+                    f"/product/{self.product.id}/photos/", {"image": image}, format="multipart"
+                )
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+                download = self.client.get(response.data["image_url"])
+                self.assertEqual(download.status_code, status.HTTP_200_OK)
+                self.assertEqual(download["Content-Type"], "image/png")
+                self.assertEqual(b"".join(download.streaming_content), pixels)
+
+            (saved,) = (Path(upload_root) / "products/photos").iterdir()
+            self.assertNotEqual(saved.stem, "gallery")
+            self.assertEqual(saved.suffix, ".png")
+            self.assertEqual(saved.read_bytes(), pixels)
+
+    def test_catalog_upload_rejects_non_image_and_over_limit_content(self) -> None:
+        self.product.dim1_key = "Color"
+        self.product.save()
+        variant = ProductVariantFactory(product=self.product)
+        root = f"/product/{self.product.id}/"
+        bad = b"not image data"
+        for route, payload in {
+            "photos/": {"image": SimpleUploadedFile("fake.png", bad)},
+            f"variants/{variant.id}/photo/": {"image": SimpleUploadedFile("fake.png", bad)},
+            "dimension-image/": {
+                "dim_key": "Color",
+                "dim_value": "Green",
+                "photo": SimpleUploadedFile("fake.png", bad),
+            },
+        }.items():
+            with self.subTest(route=route):
+                response = self.client.post(f"{root}{route}", payload, format="multipart")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        oversized = SimpleUploadedFile("large.png", _png_bytes() + b"\0" * (10 * 1024 * 1024))
+        response = self.client.post(f"{root}photos/", {"image": oversized}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(any(path.is_file() for path in self.upload_root.rglob("*")))
+
+    def test_new_upload_cannot_repopulate_another_companys_missing_file(self) -> None:
+        first = self.client.post(
+            f"/product/{self.product.id}/photos/",
+            {"image": SimpleUploadedFile("same.png", _png_bytes("white"))},
+            format="multipart",
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED)
+        (old_path,) = (self.upload_root / "products/photos").iterdir()
+        old_path.unlink()
+
+        other_profile = UserProfileFactory()
+        other_product = ProductFactory(company=other_profile.company)
+        self.client.force_authenticate(user=other_profile.user)
+        second = self.client.post(
+            f"/product/{other_product.id}/photos/",
+            {"image": SimpleUploadedFile("same.png", _png_bytes("black"))},
+            format="multipart",
+        )
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED)
+
+        self.client.force_authenticate(user=self.profile.user)
+        missing = self.client.get(first.data["image_url"])
+        self.assertEqual(missing.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(old_path.exists())
+
+    def test_photo_proxy_streams_each_selection_with_private_cache_headers(self) -> None:
+        self.product.product_photo = SimpleUploadedFile("product.jpg", b"product")
+        self.product.save()
+        gallery = ProductPhotoFactory(
+            product=self.product,
+            company=self.company,
+            image=SimpleUploadedFile("gallery.jpg", b"gallery"),
+        )
+        variant = ProductVariantFactory(
+            product=self.product,
+            company=self.company,
+            photo=SimpleUploadedFile("variant.jpg", b"variant"),
+        )
+        dimension = ProductDimensionImageFactory(
+            product=self.product,
+            company=self.company,
+            dim_key="Color",
+            dim_value="Green",
+            photo=SimpleUploadedFile("dimension.jpg", b"dimension"),
+        )
+        selections = {
+            "": b"gallery",
+            "?dim_key=Color&dim_value=Missing": b"gallery",
+            "?dim_key=Color&dim_value=Green": b"dimension",
+            "?source=product": b"product",
+            f"?source=gallery&id={gallery.id}": b"gallery",
+            f"?source=variant&id={variant.id}": b"variant",
+            f"?source=dimension&id={dimension.id}": b"dimension",
+        }
+        for selector, image in selections.items():
+            with self.subTest(selector=selector):
+                response = self.client.get(f"/product/{self.product.id}/photo-proxy/{selector}")
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response["Content-Type"], "image/jpeg")
+                self.assertEqual(response["Cache-Control"], "private, no-store")
+                self.assertEqual(b"".join(response.streaming_content), image)
+
+    def test_photo_proxy_requires_a_valid_bearer_token(self) -> None:
+        self.client.force_authenticate(user=None)
+        ProductPhotoFactory(product=self.product, company=self.company)
+        url = f"/product/{self.product.id}/photo-proxy/"
+        with (
+            patch.object(ProductViewSet, "authentication_classes", [JWTAuthentication]),
+            patch.object(StaffPerm, "has_permission", _real_staff_perm),
+        ):
+            self.assertEqual(self.client.get(url).status_code, status.HTTP_401_UNAUTHORIZED)
+            invalid = self.client.get(url, HTTP_AUTHORIZATION="Bearer invalid")
+            self.assertEqual(invalid.status_code, status.HTTP_401_UNAUTHORIZED)
+            token = AccessToken.for_user(self.profile.user)
+            response = self.client.get(url, HTTP_AUTHORIZATION=f"Bearer {token}")
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertEqual(b"".join(response.streaming_content), b"x")
+            no_company_token = AccessToken.for_user(UserFactory())
+            response = self.client.get(url, HTTP_AUTHORIZATION=f"Bearer {no_company_token}")
+            self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_photo_proxy_rejects_invalid_selectors(self) -> None:
+        url = f"/product/{self.product.id}/photo-proxy/"
+        for selector in (
+            "id=unknown",
+            "source=unknown",
+            "source=variant",
+            "source=gallery&id=",
+            "source=product&id=unexpected",
+            "source=product&dim_key=Color&dim_value=Green",
+            "source=",
+            "source=product&source=product",
+            "source=variant&id=first&id=second",
+            "dim_key=Color",
+            "dim_value=Green",
+        ):
+            with self.subTest(selector=selector):
+                response = self.client.get(f"{url}?{selector}")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_photo_proxy_hides_missing_and_unowned_files(self) -> None:
+        self.product.product_photo = "products/photos/missing.jpg"
+        self.product.save()
+        other_product = ProductFactory(company=self.company)
+        other_gallery = ProductPhotoFactory(product=other_product, company=self.company)
+        other_variant = ProductVariantFactory(product=other_product, company=self.company)
+        other_dimension = ProductDimensionImageFactory(product=other_product, company=self.company)
+        url = f"/product/{self.product.id}/photo-proxy/"
+        for selector in (
+            "source=product",
+            "source=gallery&id=unknown",
+            f"source=gallery&id={other_gallery.id}",
+            f"source=variant&id={other_variant.id}",
+            f"source=dimension&id={other_dimension.id}",
+        ):
+            with self.subTest(selector=selector):
+                response = self.client.get(f"{url}?{selector}")
+                self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        other_profile = UserProfileFactory()
+        self.client.force_authenticate(user=other_profile.user)
+        response = self.client.get(
+            f"/product/{other_product.id}/photo-proxy/?source=gallery&id={other_gallery.id}"
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_catalog_upload_and_read_urls_point_to_the_selected_photo(self) -> None:
+        self.product.dim1_key = "Color"
+        self.product.save()
+        variant = ProductVariantFactory(product=self.product)
+        empty_variant = ProductVariantFactory(product=self.product)
+        product_url = f"/product/{self.product.id}/"
+        photo_url = f"{product_url}photo-proxy/"
+
+        gallery_upload = self.client.post(
+            f"{product_url}photos/",
+            {"image": SimpleUploadedFile("gallery.png", _png_bytes())},
+            format="multipart",
+        )
+        self.assertEqual(gallery_upload.status_code, status.HTTP_201_CREATED)
+        gallery_url = f"{photo_url}?source=gallery&id={gallery_upload.data['id']}"
+        self.assertEqual(gallery_upload.data["image_url"], gallery_url)
+
+        variant_upload = self.client.post(
+            f"{product_url}variants/{variant.id}/photo/",
+            {"image": SimpleUploadedFile("variant.png", _png_bytes())},
+            format="multipart",
+        )
+        self.assertEqual(variant_upload.status_code, status.HTTP_200_OK)
+        variant_url = f"{photo_url}?source=variant&id={variant.id}"
+        self.assertEqual(variant_upload.data["photo_url"], variant_url)
+
+        dimension_upload = self.client.post(
+            f"{product_url}dimension-image/",
+            {
+                "dim_key": "Color",
+                "dim_value": "Green",
+                "photo": SimpleUploadedFile("dim.png", _png_bytes()),
+            },
+            format="multipart",
+        )
+        self.assertEqual(dimension_upload.status_code, status.HTTP_200_OK)
+        dimension_url = f"{photo_url}?source=dimension&id={dimension_upload.data['id']}"
+        self.assertEqual(dimension_upload.data["photo_url"], dimension_url)
+
+        detail = self.client.get(product_url)
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail.data["photos"][0]["image_url"], gallery_url)
+        urls_by_variant = {row["id"]: row["photo_url"] for row in detail.data["variants"]}
+        self.assertEqual(urls_by_variant[str(variant.id)], variant_url)
+        self.assertIsNone(urls_by_variant[str(empty_variant.id)])
+        self.assertEqual(
+            detail.data["dimension_images"][0]["photo_url"], f"http://testserver{dimension_url}"
+        )
+
+    def test_stock_photo_uses_a_protected_product_fallback(self) -> None:
+        self.product.product_photo = "products/photos/legacy.jpg"
+        self.product.save()
+        variant = ProductVariantFactory(product=self.product)
+
+        response = self.client.get("/product-variants/")
+
+        row = next(row for row in response.data["results"] if row["id"] == str(variant.id))
+        self.assertEqual(
+            row["product_photo_url"], f"/product/{self.product.id}/photo-proxy/?source=product"
+        )
+
+    def test_catalog_gallery_image_url_still_uses_r2_signing(self) -> None:
+        ProductPhotoFactory(product=self.product, image="products/photos/gallery.jpg")
+        with self.settings(
+            MEDIA_STORAGE="r2",
+            STORAGES={
+                "default": {
+                    "BACKEND": "storages.backends.s3.S3Storage",
+                    "OPTIONS": {
+                        "access_key": "test",
+                        "secret_key": "test",
+                        "bucket_name": "catalog",
+                        "endpoint_url": "https://storage.example.test",
+                    },
+                },
+            },
+        ):
+            response = self.client.get(f"/product/{self.product.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        url = urlsplit(response.data["photos"][0]["image_url"])
+        self.assertEqual(url.netloc, "storage.example.test")
+        self.assertIn("X-Amz-Signature", parse_qs(url.query))
 
 
 class DimensionImageAPITest(APITestCase):

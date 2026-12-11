@@ -1,12 +1,15 @@
 import mimetypes
 from typing import Any, Type
 
+from django.conf import settings
+from django.core.files.uploadedfile import UploadedFile
 from django.db import models, transaction
 from django.db.models import QuerySet
-from django.http import HttpResponse
+from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
@@ -21,6 +24,7 @@ from apps.catalog.models import (
     ProductVariant,
     ProductVariantMarketplace,
 )
+from apps.catalog.photos import catalog_photo_url
 from apps.catalog.serializers import (
     CategorySerializer,
     ProductCreateSerializer,
@@ -31,7 +35,15 @@ from apps.catalog.serializers import (
     UpdateVariantPriceSerializer,
 )
 from apps.catalog.services import product_service
+from apps.catalog.services.product_service import PhotoSource
 from core.permissions import IsStaffOrReadOnly
+
+
+def _prepare_uploaded_photo(upload: UploadedFile) -> None:
+    try:
+        product_service.prepare_catalog_photo_upload(upload)
+    except ValueError as exc:
+        raise ValidationError({"error": str(exc)}) from exc
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -71,9 +83,10 @@ class ProductViewSet(viewsets.ModelViewSet):
     permission_classes = [IsStaffOrReadOnly]
 
     def get_queryset(self) -> QuerySet[Product]:
-        if not self.request.user.is_authenticated:
+        profile = getattr(self.request.user, "profile", None)
+        if profile is None:
             return Product.objects.none()
-        qs = Product.objects.filter(company=self.request.user.profile.company)
+        qs = Product.objects.filter(company=profile.company)
         search = self.request.query_params.get("search")
         if search:
             qs = qs.filter(models.Q(name__icontains=search) | models.Q(sku_code__icontains=search))
@@ -240,6 +253,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         image = request.FILES.get("image")
         if not image:
             return Response({"error": "No image provided"}, status=400)
+        _prepare_uploaded_photo(image)
         order = product.photos.count()
         is_primary = order == 0
         photo = ProductPhoto.objects.create(
@@ -304,11 +318,14 @@ class ProductViewSet(viewsets.ModelViewSet):
         image = request.FILES.get("image")
         if not image:
             return Response({"error": "No image provided"}, status=400)
+        _prepare_uploaded_photo(image)
         if variant.photo:
             variant.photo.delete(save=False)
         variant.photo = image
         variant.save(update_fields=["photo", "udate"])
-        photo_url = variant.photo.url if variant.photo else None
+        photo_url = catalog_photo_url(
+            variant.photo, str(product.id), PhotoSource.VARIANT, str(variant.id)
+        )
         return Response({"photo_url": photo_url}, status=200)
 
     @action(
@@ -367,43 +384,72 @@ class ProductViewSet(viewsets.ModelViewSet):
                 "id": str(dim_img.id),
                 "dim_key": dim_img.dim_key,
                 "dim_value": dim_img.dim_value,
-                "photo_url": dim_img.photo.url if dim_img.photo else None,
+                "photo_url": catalog_photo_url(
+                    dim_img.photo, str(product.id), PhotoSource.DIMENSION, str(dim_img.id)
+                ),
             },
             status=status.HTTP_200_OK,
         )
 
     @action(detail=True, methods=["get"], url_path="photo-proxy")
-    def photo_proxy(self, request: Request, pk: str | None = None) -> Response:
+    def photo_proxy(
+        self, request: Request, pk: str | None = None
+    ) -> Response | HttpResponse | FileResponse:
         product = self.get_object()
-        dim_key = request.query_params.get("dim_key", "").strip()
-        dim_value = request.query_params.get("dim_value", "").strip()
+        params = request.query_params
+        dim_key = params.get("dim_key", "").strip()
+        dim_value = params.get("dim_value", "").strip()
+        local = settings.MEDIA_STORAGE == "local"
+        source = file_id = ""
+        if local:
+            source = params.get("source", "").strip()
+            file_id = params.get("id", "").strip()
+            source_needs_id = source in {
+                PhotoSource.GALLERY,
+                PhotoSource.VARIANT,
+                PhotoSource.DIMENSION,
+            }
+            if (
+                any(
+                    key in params and (len(params.getlist(key)) != 1 or not params[key].strip())
+                    for key in ("source", "id", "dim_key", "dim_value")
+                )
+                or (source and source != PhotoSource.PRODUCT and not source_needs_id)
+                or source_needs_id != bool(file_id)
+                or bool(dim_key) != bool(dim_value)
+                or (source and dim_key)
+            ):
+                return Response(
+                    {"error": "Invalid photo selector"}, status=status.HTTP_400_BAD_REQUEST
+                )
 
-        photo_file = None
-
-        if dim_key and dim_value:
-            for di in product.dimension_images.all():
-                if di.dim_key == dim_key and di.dim_value == dim_value:
-                    if di.photo:
-                        photo_file = di.photo
-                    break
-
-        if photo_file is None:
-            gallery_list = sorted(product.photos.all(), key=lambda p: p.order)
-            if gallery_list and gallery_list[0].image:
-                photo_file = gallery_list[0].image
-            elif product.product_photo:
-                photo_file = product.product_photo
-
-        if photo_file is None:
+        photo_file = product_service.select_product_photo(
+            product, source=source, file_id=file_id, dim_key=dim_key, dim_value=dim_value
+        )
+        if not photo_file:
             return Response(status=status.HTTP_404_NOT_FOUND)
 
-        content_type = mimetypes.guess_type(photo_file.name)[0] or "image/jpeg"
+        content_type = mimetypes.guess_type(photo_file.name or "")[0] or "image/jpeg"
+        if local:
+            try:
+                photo_file.open("rb")
+            except FileNotFoundError:
+                return Response(status=status.HTTP_404_NOT_FOUND)
+            return FileResponse(
+                photo_file,
+                content_type=content_type,
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "Content-Security-Policy": "sandbox",
+                },
+            )
+
         photo_file.open("rb")
         data: bytes = photo_file.read()
         photo_file.close()
         http_response = HttpResponse(data, content_type=content_type)
         http_response["Cache-Control"] = "private, max-age=3600"
-        return http_response  # type: ignore[return-value]
+        return http_response
 
 
 class ProductVariantStockViewSet(viewsets.ReadOnlyModelViewSet):
