@@ -20,6 +20,41 @@ Make sure these are installed before you start:
 | **kubectl** | Command line tool for Kubernetes | [kubernetes.io/docs/reference/kubectl/](https://kubernetes.io/docs/reference/kubectl/) |
 ---
 
+## Run the published images locally
+
+Use Docker Compose from the backend checkout. Get the full commit SHA from each successful GitHub image publication run. Select the backend and frontend SHAs independently. If GHCR requires authentication, sign in to `ghcr.io` with credentials that can pull both packages.
+
+Keep a private `.env` file outside the checkout, for example `$HOME/.config/mini-erp-local/.env`. Restrict the file to your account (`chmod 600`) and replace every placeholder. Single quotes make password characters such as `$` literal in the file. Create the uploads directory first and use its absolute path.
+
+```dotenv
+BACKEND_SHA=<published backend commit SHA>
+FRONTEND_SHA=<published frontend commit SHA>
+POSTGRES_PASSWORD='<choose a PostgreSQL bootstrap password>'
+APP_DB_PASSWORD='<choose a different Django database password>'
+DJANGO_SECRET_KEY='<generate a random secret, for example with openssl rand -hex 32>'
+INITIAL_ADMIN_USERNAME=admin
+INITIAL_ADMIN_PASSWORD='<choose an app password>'
+UPLOADS_DIR=/Users/yourname/mini-erp-local/uploads
+```
+
+```bash
+docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml config --quiet
+docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml pull
+docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml up -d
+docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml ps -a
+```
+
+Open [http://localhost:3000](http://localhost:3000) and sign in with the initial admin credentials. The app uses the API at `http://localhost:8000`. Both ports listen on loopback, and PostgreSQL stays on the Compose network. PostgreSQL initializes the application database with a separate database owner for Django. The `setup` service uses that owner to migrate the schema and create an app admin and company. It must exit successfully before Django starts. Check `logs db` and `logs setup` with the same Compose options if startup fails. If PostgreSQL initialization failed on a brand-new empty volume, fix the error and retry with a fresh volume. Keep volumes that contain application data.
+
+Uploads go into `UPLOADS_DIR`. To replace the containers, use `down` without `--volumes` and then `up -d` with the same project, env file, and upload directory. Keep both database passwords and the Django secret for the existing database. Startup preserves the existing app admin and password. Local startup uses no R2 credentials or demo data.
+
+### Verify the published stack
+
+1. With both app ports free, add `--project-name mini-erp-local-check` to the commands and use a separate env file and empty uploads directory. Verify `setup` exited with code `0`, then sign in, confirm the inventory starts empty, and create a product with an image and a purchase order with an attachment. Check that the image renders and that the downloaded file matches the upload.
+2. Copy each private file's API URL. It should return `401` without a token and `404` with a token from a user in another company. Use the packaged app to verify the same files are available to their owner.
+3. Run `down` without `--volumes`, change the initial admin password in the check env file, then run `up -d`. Sign in with the original password and confirm the product, image, order, and attachment still match.
+4. Stop the check project. Use a different temporary project name and a Compose override that sets `services.setup.command` to `["sh", "-c", "exit 1"]`. Verify `up -d` fails and `ps -a` shows the backend did not start. Remove the failure override to retry normal startup.
+
 ## ⚙️ Setup (Development)
 
 ### 1️⃣ Create your `.env` file

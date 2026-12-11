@@ -1,0 +1,95 @@
+name: mini-erp-local
+
+x-backend-image: &backend-image ghcr.io/albertchristiann18/mini-erp-backend:${BACKEND_SHA:?Set BACKEND_SHA}
+x-backend-environment: &backend-environment
+  DEBUG: 'false'
+  SECRET_KEY: '${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}'
+  DB_HOST: db
+  DB_PORT: '5432'
+  DB_NAME: mini_erp
+  DB_USER: mini_erp
+  DB_PASSWORD: &app-db-password '${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}'
+  MEDIA_STORAGE: local
+  LOCAL_UPLOAD_ROOT: /app/uploads
+
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: mini_erp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: '${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}'
+      APP_DB_PASSWORD: *app-db-password
+    healthcheck:
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, mini_erp, -d, mini_erp]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - type: bind
+        source: ./deploy/init-local-db.sh
+        target: /docker-entrypoint-initdb.d/init-local-db.sh
+        read_only: true
+        bind:
+          create_host_path: false
+
+  setup:
+    image: *backend-image
+    environment:
+      <<: *backend-environment
+      INITIAL_ADMIN_USERNAME: '${INITIAL_ADMIN_USERNAME:?Set INITIAL_ADMIN_USERNAME}'
+      INITIAL_ADMIN_PASSWORD: '${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD}'
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: 'no'
+    command:
+      - sh
+      - -ec
+      - |
+        uv run --no-sync python manage.py migrate --noinput
+        exec uv run --no-sync python manage.py shell -c '
+        import os
+        from io import StringIO
+        from core.models import UserProfile
+        from core.services.user_service import create_user
+
+        if not UserProfile.objects.filter(role=UserProfile.ROLE_ADMIN).exists():
+            create_user(
+                username=os.environ["INITIAL_ADMIN_USERNAME"],
+                password=os.environ["INITIAL_ADMIN_PASSWORD"],
+                stdout=StringIO(),
+            )
+        '
+
+  backend:
+    image: *backend-image
+    environment:
+      <<: *backend-environment
+      DJANGO_SETTINGS_MODULE: core.settings_local_compose
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - '127.0.0.1:8000:8000'
+    volumes:
+      - type: bind
+        source: ./deploy/local_settings.py
+        target: /app/core/settings_local_compose.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: '${UPLOADS_DIR:?Set UPLOADS_DIR}'
+        target: /app/uploads
+        bind:
+          create_host_path: false
+
+  frontend:
+    image: ghcr.io/albertchristiann18/mini-erp-frontend:${FRONTEND_SHA:?Set FRONTEND_SHA}
+    ports:
+      - '127.0.0.1:3000:3000'
+
+volumes:
+  postgres_data:
