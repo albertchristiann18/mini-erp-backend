@@ -1,4 +1,5 @@
 import io
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -477,6 +478,43 @@ class StockMovementAPITest(APITestCase):
         self.warehouse_a = WarehouseFactory(company=self.company)
         self.warehouse_b = WarehouseFactory(company=self.company)
         self.variant = ProductVariantFactory(company=self.company)
+
+    def test_closing_report_validates_month_and_returns_tenant_rows(self) -> None:
+        url = reverse("stock-movement-closing")
+        for query in ({}, {"month": "2026-13"}, {"month": "2026-05", "warehouse": "invalid"}):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    self.client.get(url, query).status_code, status.HTTP_400_BAD_REQUEST
+                )
+
+        variant = ProductVariantFactory(product__company=self.company)
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=UTC)):
+            ProductVariantWarehouseFactory(
+                company=self.company,
+                warehouse=self.warehouse_a,
+                product_variant=variant,
+                physical_qty=10,
+            )
+            StockMovementFactory(
+                company=self.company, warehouse=self.warehouse_a, product_variant=variant
+            )
+        response = self.client.get(url, {"month": "2026-05", "warehouse": str(self.warehouse_a.pk)})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.json(),
+            [
+                {
+                    "variant_id": str(variant.pk),
+                    "sku_variant_code": variant.sku_variant_code,
+                    "variant_name": variant.name,
+                    "beginning_qty": 0,
+                    "in_qty": 10,
+                    "out_qty": 0,
+                    "adj_qty": 0,
+                    "after_qty": 10,
+                }
+            ],
+        )
 
     def test_list_stock_movements(self):
         StockMovementFactory.create_batch(
