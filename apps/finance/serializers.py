@@ -1,6 +1,8 @@
 from decimal import Decimal
 from typing import Any
 
+from django.conf import settings
+from django.urls import reverse
 from rest_framework import serializers
 
 from apps.finance.models import (
@@ -21,6 +23,16 @@ from core.serializers import RoundedMoneyField
 
 class PaymentRecordSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
+    accounts_payable = serializers.CharField(source="accounts_payable_id", read_only=True)
+
+    def to_representation(self, instance: PaymentRecord) -> dict[str, Any]:
+        ret: dict[str, Any] = super().to_representation(instance)
+        if settings.MEDIA_STORAGE == "local" and ret["proof_file"]:
+            ret["proof_file"] = reverse(
+                "accounts-payable-download-proof-file",
+                kwargs={"pk": ret["accounts_payable"], "payment_id": instance.pk},
+            )
+        return ret
 
     class Meta:
         model = PaymentRecord

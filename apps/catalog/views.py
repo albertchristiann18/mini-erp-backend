@@ -5,7 +5,7 @@ from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 from django.db import models, transaction
 from django.db.models import QuerySet
-from django.http import FileResponse, HttpResponse
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -37,6 +37,7 @@ from apps.catalog.serializers import (
 from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
 from core.permissions import IsStaffOrReadOnly
+from core.private_media import local_file_response
 
 
 def _prepare_uploaded_photo(upload: UploadedFile) -> None:
@@ -432,17 +433,11 @@ class ProductViewSet(viewsets.ModelViewSet):
         content_type = mimetypes.guess_type(photo_file.name or "")[0] or "image/jpeg"
         if local:
             try:
-                photo_file.open("rb")
-            except FileNotFoundError:
+                return local_file_response(
+                    photo_file, as_attachment=False, content_type=content_type
+                )
+            except Http404:
                 return Response(status=status.HTTP_404_NOT_FOUND)
-            return FileResponse(
-                photo_file,
-                content_type=content_type,
-                headers={
-                    "Cache-Control": "private, no-store",
-                    "Content-Security-Policy": "sandbox",
-                },
-            )
 
         photo_file.open("rb")
         data: bytes = photo_file.read()

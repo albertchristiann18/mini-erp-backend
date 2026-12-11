@@ -1,8 +1,10 @@
 import logging
 from typing import Any, Type
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import Count, Q, QuerySet, Sum
+from django.http import FileResponse, Http404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter
@@ -20,6 +22,7 @@ from apps.purchasing.models import (
     Supplier,
 )
 from apps.purchasing.serializers import (
+    PURCHASE_ORDER_ATTACHMENT_FIELDS,
     ProductSupplierSerializer,
     PurchaseOrderCreateSerializer,
     PurchaseOrderListSerializer,
@@ -30,6 +33,7 @@ from apps.purchasing.serializers import (
 from apps.purchasing.services import purchasing_service
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from core.permissions import IsStaffOrReadOnly
+from core.private_media import local_file_response
 from core.utils import round_money_to_int
 
 logger = logging.getLogger(__name__)
@@ -142,6 +146,19 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         instance = self.get_object()
         serializer = PurchaseOrderReadSerializer(instance)
         return Response(serializer.data)
+
+    @action(detail=True, methods=["get"], url_path=r"file/(?P<field>[^/.]+)")
+    def download_file(
+        self, request: Request, pk: str | None = None, field: str = ""
+    ) -> FileResponse:
+        if (
+            settings.MEDIA_STORAGE != "local"
+            or field not in PURCHASE_ORDER_ATTACHMENT_FIELDS
+            or getattr(request.user, "profile", None) is None
+        ):
+            raise Http404
+
+        return local_file_response(getattr(self.get_object(), field), as_attachment=True)
 
     def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """Update Purchase Order and details"""
