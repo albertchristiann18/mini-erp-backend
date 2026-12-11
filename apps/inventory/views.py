@@ -1,5 +1,5 @@
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 
 from django.db.models import Prefetch, QuerySet
 from rest_framework import status, viewsets
@@ -32,8 +32,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         updates = request.data
         if not isinstance(updates, list):
             return Response({"error": "Expected JSON array"}, status=400)
-        result = InventoryService().adjust_stock_batch(updates)
-        return Response(result, status=200)
+        return self._adjust_stock_batch(request, updates)
 
     @action(detail=False, methods=["post"], url_path="adjust")
     def adjust(self, request: Request) -> Response:
@@ -53,7 +52,8 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         if adj_type not in ("add", "min", "set"):
             return Response({"error": "type must be add, min, or set"}, status=400)
 
-        result = InventoryService().adjust_stock_batch(
+        return self._adjust_stock_batch(
+            request,
             [
                 {
                     "variant_id": variant_id,
@@ -61,8 +61,16 @@ class InventoryBulkViewSet(viewsets.ViewSet):
                     "qty": qty,
                     "type": adj_type,
                 }
-            ]
+            ],
         )
+
+    def _adjust_stock_batch(self, request: Request, updates: list[dict[str, Any]]) -> Response:
+        profile = getattr(request.user, "profile", None)
+        if profile is None:
+            return Response(
+                {"detail": "A company profile is required."}, status=status.HTTP_403_FORBIDDEN
+            )
+        result = InventoryService().adjust_stock_batch(updates, company_id=str(profile.company_id))
         return Response(result, status=200)
 
     @action(

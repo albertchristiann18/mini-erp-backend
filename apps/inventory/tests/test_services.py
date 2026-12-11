@@ -1518,7 +1518,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 5,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 15)
@@ -1534,7 +1535,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 3,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 7)
@@ -1550,7 +1552,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": 20,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 20)
@@ -1566,7 +1569,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": 0,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 0)
@@ -1581,7 +1585,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 15,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.assertEqual(len(result["errors"]), 1)
         self.pvw.refresh_from_db()
@@ -1596,7 +1601,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": -1,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.assertEqual(len(result["errors"]), 1)
 
@@ -1609,7 +1615,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 1,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 11)
@@ -1624,7 +1631,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 5,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         movement = StockMovement.objects.last()
         self.assertIsNotNone(movement)
@@ -1640,7 +1648,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 3,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         movement = StockMovement.objects.last()
         self.assertIsNotNone(movement)
