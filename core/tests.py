@@ -561,6 +561,56 @@ class MigrateServiceTest(TestCase):
                 "PO-2025-002.purchase_order_invoice_file: storage unavailable", output.getvalue()
             )
 
+    def test_attach_files_retry_restores_split_delivery_reference(self) -> None:
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        parent = self._create_po_with_number("PO-2025-001", company=company, warehouse=warehouse)
+        split = self._create_po_with_number("PO-2025-001B", company=company, warehouse=warehouse)
+        tracker = _make_tracker_wb(
+            {
+                1: [
+                    self._build_tracker_row(1, {4: None, 19: None}),
+                    self._build_tracker_row(1, {4: "split.pdf (WZ)", 12: None, 19: None}),
+                ]
+            }
+        )
+        source_root = Path(self.enterContext(TemporaryDirectory()))
+        invoice = source_root / "opex docs" / "purchase order invoice" / "invoice.pdf"
+        invoice.parent.mkdir(parents=True)
+        invoice.write_bytes(b"purchase invoice")
+        self.enterContext(
+            self.settings(
+                STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+            )
+        )
+        first_output = io.StringIO()
+
+        step_attach_files(
+            company, tracker, None, skip=False, stdout=first_output, mirako_data_path=source_root
+        )
+
+        parent.refresh_from_db()
+        split.refresh_from_db()
+        self.assertEqual(parent.purchase_order_invoice_file.name, "po/invoices/invoice.pdf")
+        self.assertFalse(split.delivery_order_file)
+        self.assertIn("PO-2025-001B.delivery_order_file: file not found", first_output.getvalue())
+
+        delivery = source_root / "opex docs" / "resi" / "split.pdf"
+        delivery.parent.mkdir()
+        delivery.write_bytes(b"split delivery")
+        retry_output = io.StringIO()
+        step_attach_files(
+            company, tracker, None, skip=False, stdout=retry_output, mirako_data_path=source_root
+        )
+
+        parent.refresh_from_db()
+        split.refresh_from_db()
+        self.assertEqual(parent.purchase_order_invoice_file.name, "po/invoices/invoice.pdf")
+        self.assertEqual(split.delivery_order_file.name, "po/delivery_orders/split.pdf")
+        with split.delivery_order_file.open() as attached:
+            self.assertEqual(attached.read(), b"split delivery")
+        self.assertIn("Attached: 1 PO invoices, 1 resi", retry_output.getvalue())
+
     # -----------------------------------------------------------------------
     # step_reconciliation
     # -----------------------------------------------------------------------
