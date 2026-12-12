@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -7,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.catalog.models import Category, Product, ProductVariant
+from apps.catalog.models import Category, Product, ProductVariant, ProductVariantMarketplace
 from apps.catalog.tests.factories import (
     CategoryFactory,
     ProductFactory,
@@ -23,7 +24,8 @@ from apps.marketplace.shopee.models import ShopeeShop, ShopeeSyncLog
 from apps.marketplace.shopee.product_match import ShopeeProductMatchService
 from apps.marketplace.shopee.product_push import ShopeeProductPushService
 from apps.marketplace.shopee.stock_sync import ShopeeStockSyncService
-from apps.marketplace.shopee.tests.factories import ShopeeShopFactory
+from apps.marketplace.shopee.tests.factories import ShopeeShopFactory, ShopeeWebhookLogFactory
+from apps.marketplace.shopee.webhook_handler import WebhookProcessor
 from apps.marketplace.tests.factories import MarketplaceConnectionFactory, MarketplaceFactory
 from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
@@ -301,6 +303,52 @@ class ShopeeOrderSyncTest(TestCase):
         self.shop.refresh_from_db()
         self.assertIsNotNone(self.shop.last_order_sync_at)
 
+    @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
+    def test_sync_recent_orders_saves_next_page_after_rejected_details(
+        self, mock_client_class: MagicMock
+    ) -> None:
+        from apps.marketplace.shopee.order_sync import ShopeeOrderSyncer
+
+        mock_client = mock_client_class.return_value
+        mock_client.get_order_list.side_effect = [
+            {
+                "order_list": [{"order_sn": "SH_REJECTED"}],
+                "more": True,
+                "next_cursor": "next-page",
+            },
+            {"order_list": [{"order_sn": "SH_ACCEPTED"}], "more": True},
+        ]
+        mock_client.get_order_detail.side_effect = [
+            ShopeeAPIError(500, "API_ERROR", "detail failed"),
+            {
+                "order_list": [
+                    {
+                        "order_sn": "SH_ACCEPTED",
+                        "order_status": "UNPAID",
+                        "item_list": [
+                            {
+                                "model_sku": self.variant.sku_variant_code,
+                                "model_original_price": 100000,
+                                "model_quantity_purchased": 1,
+                            }
+                        ],
+                    }
+                ]
+            },
+        ]
+
+        self.assertEqual(ShopeeOrderSyncer(self.shop).sync_recent_orders(), 1)
+
+        orders = SalesOrder.objects.filter(company=self.company)
+        self.assertEqual(orders.count(), 1)
+        order = orders.get(marketplace_order_id="SH_ACCEPTED")
+        self.assertEqual(order.status, SalesOrder.OrderStatus.PENDING)
+        item = order.items.get()
+        self.assertEqual(item.product_variant_id, self.variant.pk)
+        self.assertEqual(item.quantity, Decimal("1"))
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("100"))
+
 
 class TestShopeeOrderWebhook(TestCase):
     def setUp(self):
@@ -370,6 +418,37 @@ class TestShopeeOrderWebhook(TestCase):
 
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(SalesOrder.objects.filter(marketplace_order_id="SH_WH_001").exists())
+
+    @patch.object(ShopeeClient, "get_order_detail", return_value={"order_list": []})
+    def test_webhook_records_missing_order_event_without_creating_order(
+        self, mock_order_detail: MagicMock
+    ) -> None:
+        log = ShopeeWebhookLogFactory(
+            shop_id=self.shop.shop_id,
+            payload={"data": {"ordersn": "SH_WH_MISSING", "status": "READY_TO_SHIP"}},
+        )
+
+        WebhookProcessor().process(log)
+
+        mock_order_detail.assert_called_once_with(["SH_WH_MISSING"])
+        log.refresh_from_db()
+        self.assertTrue(log.processed)
+        self.assertEqual(log.error_message, "")
+        self.assertFalse(SalesOrder.objects.filter(marketplace_order_id="SH_WH_MISSING").exists())
+
+    def test_webhook_records_failed_shop_update_and_keeps_shop_name(self) -> None:
+        original_name = self.shop.shop_name
+        log = ShopeeWebhookLogFactory(shop_id=self.shop.shop_id, event_code=4)
+        rejection = ShopeeAPIError(500, "API_ERROR", "shop info unavailable")
+
+        with patch.object(ShopeeClient, "get_shop_info", side_effect=rejection):
+            WebhookProcessor().process(log)
+
+        log.refresh_from_db()
+        self.shop.refresh_from_db()
+        self.assertFalse(log.processed)
+        self.assertIn("shop info unavailable", log.error_message)
+        self.assertEqual(self.shop.shop_name, original_name)
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
     def test_order_upsert_source_platform_is_shopee(self, MockClient):
@@ -1165,6 +1244,55 @@ class TestShopeeSyncBatchFix(TestCase):
 
 
 class TestShopeeProductMatch(TestCase):
+    def test_match_keeps_rejected_item_unmapped_and_matches_next_sku(self) -> None:
+        shop = ShopeeShopFactory(marketplace=MarketplaceFactory())
+        MarketplaceConnectionFactory(company=shop.company, shopee_shop=shop)
+        rejected_variant = ProductVariantFactory(product__company=shop.company)
+        accepted_variant = ProductVariantFactory(product__company=shop.company)
+        rejected_variant.refresh_from_db()
+        accepted_variant.refresh_from_db()
+        rejected_listing = ProductVariantMarketplaceFactory(
+            product_variant=rejected_variant, marketplace=shop.marketplace, company=shop.company
+        )
+        accepted_listing = ProductVariantMarketplaceFactory(
+            product_variant=accepted_variant, marketplace=shop.marketplace, company=shop.company
+        )
+
+        with (
+            patch.object(ShopeeClient, "get_item_list", return_value={"item_id_list": [111, 222]}),
+            patch.object(
+                ShopeeClient,
+                "get_item_base_info",
+                return_value={
+                    "item_list": [
+                        {"item_id": 111, "item_sku": rejected_variant.sku_variant_code},
+                        {"item_id": 222, "item_sku": accepted_variant.sku_variant_code},
+                    ]
+                },
+            ),
+            patch.object(
+                ShopeeClient,
+                "get_model_list",
+                side_effect=[
+                    ShopeeAPIError(500, "API_ERROR", "model lookup failed"),
+                    {"model": []},
+                ],
+            ),
+        ):
+            result = ShopeeProductMatchService().match_products_for_shop(shop)
+
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("get_model_list item 111", result["errors"][0])
+        rejected_listing.refresh_from_db()
+        accepted_listing.refresh_from_db()
+        self.assertIsNone(rejected_listing.shopee_item_id)
+        self.assertIsNone(rejected_listing.shopee_model_id)
+        self.assertEqual(
+            (accepted_listing.shopee_item_id, accepted_listing.shopee_model_id), (222, 0)
+        )
+
     def test_match_writes_shopee_ids_for_multivariant_item(self):
         company = CompanyFactory()
         marketplace = MarketplaceFactory()
@@ -1334,6 +1462,77 @@ class TestShopeeProductPush(TestCase):
         MarketplaceConnectionFactory(company=company, shopee_shop=shop)
         return shop
 
+    def _create_listed_color_product(
+        self, shop: ShopeeShop
+    ) -> tuple[Product, ProductVariantMarketplace, ProductVariantMarketplace]:
+        category = CategoryFactory(company=shop.company, shopee_category_id=12345)
+        product = ProductFactory(
+            company=shop.company,
+            category=category,
+            weight=500,
+            variant_options=[
+                {
+                    "id": "1",
+                    "name": "Color",
+                    "values": [{"id": "RED", "label": "Red"}, {"id": "BLUE", "label": "Blue"}],
+                }
+            ],
+        )
+        red = ProductVariantFactory(product=product, variant_values={"1": "RED"})
+        blue = ProductVariantFactory(product=product, variant_values={"1": "BLUE"})
+        red.refresh_from_db()
+        blue.refresh_from_db()
+        red_listing = ProductVariantMarketplaceFactory(
+            product_variant=red, marketplace=shop.marketplace, company=shop.company
+        )
+        blue_listing = ProductVariantMarketplaceFactory(
+            product_variant=blue, marketplace=shop.marketplace, company=shop.company
+        )
+        return product, red_listing, blue_listing
+
+    def test_push_rejected_models_leave_listing_ids_unset(self) -> None:
+        shop = self._create_connected_shop()
+        product, red_listing, blue_listing = self._create_listed_color_product(shop)
+        rejection = ShopeeAPIError(400, "MODEL_REJECTED", "invalid model")
+
+        with (
+            patch.object(ShopeeClient, "get_channel_list", return_value={}),
+            patch.object(ShopeeClient, "add_item", return_value={"item_id": 999}),
+            patch.object(ShopeeClient, "add_model", side_effect=rejection),
+        ):
+            result = ShopeeProductPushService().push_product(product, shop)
+
+        self.assertEqual(
+            result,
+            {"item_id": None, "models_pushed": 0, "errors": [f"Shopee API error: {rejection}"]},
+        )
+        red_listing.refresh_from_db()
+        blue_listing.refresh_from_db()
+        self.assertEqual((red_listing.shopee_item_id, red_listing.shopee_model_id), (None, None))
+        self.assertEqual((blue_listing.shopee_item_id, blue_listing.shopee_model_id), (None, None))
+
+    def test_push_only_persists_known_models_with_ids(self) -> None:
+        shop = self._create_connected_shop()
+        product, red_listing, blue_listing = self._create_listed_color_product(shop)
+        models = [
+            {"model_sku": red_listing.product_variant.sku_variant_code, "model_id": 101},
+            {"model_sku": blue_listing.product_variant.sku_variant_code},
+            {"model_sku": "UNKNOWN-SKU", "model_id": 303},
+        ]
+
+        with (
+            patch.object(ShopeeClient, "get_channel_list", return_value={}),
+            patch.object(ShopeeClient, "add_item", return_value={"item_id": 999}),
+            patch.object(ShopeeClient, "add_model", return_value={"model": models}),
+        ):
+            result = ShopeeProductPushService().push_product(product, shop)
+
+        self.assertEqual(result, {"item_id": 999, "models_pushed": 1, "errors": []})
+        red_listing.refresh_from_db()
+        blue_listing.refresh_from_db()
+        self.assertEqual((red_listing.shopee_item_id, red_listing.shopee_model_id), (999, 101))
+        self.assertEqual((blue_listing.shopee_item_id, blue_listing.shopee_model_id), (None, None))
+
     def test_push_single_variant_product_writes_item_id(self):
         shop = self._create_connected_shop()
         company = shop.company
@@ -1376,31 +1575,11 @@ class TestShopeeProductPush(TestCase):
 
     def test_push_multi_variant_product_matches_out_of_order_models_by_sku(self) -> None:
         shop = self._create_connected_shop()
-        company = shop.company
-        category = CategoryFactory(company=company, shopee_category_id=12345)
-        product = ProductFactory(
-            company=company,
-            category=category,
-            weight=500,
-            variant_options=[
-                {
-                    "id": "1",
-                    "name": "Color",
-                    "values": [{"id": "RED", "label": "Red"}, {"id": "BLUE", "label": "Blue"}],
-                }
-            ],
-        )
-        red = ProductVariantFactory(product=product, variant_values={"1": "RED"})
-        blue = ProductVariantFactory(product=product, variant_values={"1": "BLUE"})
-        red.refresh_from_db()
-        blue.refresh_from_db()
-        red_listing = ProductVariantMarketplaceFactory(
-            product_variant=red, marketplace=shop.marketplace, company=company
-        )
-        blue_listing = ProductVariantMarketplaceFactory(
-            product_variant=blue, marketplace=shop.marketplace, company=company
-        )
-        model_ids_by_sku = {red.sku_variant_code: 101, blue.sku_variant_code: 202}
+        product, red_listing, blue_listing = self._create_listed_color_product(shop)
+        model_ids_by_sku = {
+            red_listing.product_variant.sku_variant_code: 101,
+            blue_listing.product_variant.sku_variant_code: 202,
+        }
 
         def return_reversed_models(_item_id: int, models: list[dict[str, Any]]) -> dict[str, Any]:
             return {
