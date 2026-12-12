@@ -20,7 +20,12 @@ from apps.finance.models import (
     RecapTransaction,
     Subcategory,
 )
-from apps.finance.selectors import list_cash_accounts, list_subcategories, recap_listing
+from apps.finance.selectors import (
+    list_cash_accounts,
+    list_finance_scopes,
+    list_subcategories,
+    recap_listing,
+)
 from apps.finance.serializers import (
     AccountsPayableSerializer,
     AccountsReceivableSerializer,
@@ -232,6 +237,13 @@ class ReportViewSet(viewsets.ViewSet):
             sales_order_id=request.query_params.get("sales_order_id"),
         )
         return Response(CogsReportSerializer(data, many=True).data)
+
+
+class FinanceScopesView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        return Response(list_finance_scopes(request.user.profile.company))
 
 
 class CompanyCutoffView(APIView):
