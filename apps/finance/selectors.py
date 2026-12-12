@@ -25,13 +25,29 @@ from apps.finance.models import (
 )
 from apps.finance.services.openings_service import ZERO, require_openings
 from apps.finance.services.period_service import COMPANY_TZ, closed_period_q, period_bounds
-from apps.marketplace.models import BusinessEntity
+from apps.marketplace.models import Brand, BusinessEntity
 from apps.marketplace.selectors import get_company_brand, get_company_entity
 from core.models import Company
 from core.selectors import get_or_not_found
 
 MONEY = DecimalField(max_digits=18, decimal_places=2)
 PERIOD_OPEN = "OPEN"  # PeriodClose only stores closed periods; open = no row
+
+
+def list_finance_scopes(company: Company) -> dict[str, list[dict[str, str]]]:
+    brands = Brand.objects.filter(company=company).order_by("name", "id").values_list("id", "name")
+    entities = (
+        BusinessEntity.objects.filter(company=company, brand__company=company)
+        .order_by("name", "id")
+        .values_list("id", "name", "brand_id")
+    )
+    return {
+        "brands": [{"id": str(brand_id), "name": name} for brand_id, name in brands],
+        "entities": [
+            {"id": str(entity_id), "name": name, "brand_id": str(brand_id)}
+            for entity_id, name, brand_id in entities
+        ],
+    }
 
 
 def _money_sum(expression: Any, **kwargs: Any) -> Coalesce:

@@ -6,6 +6,7 @@ from apps.finance.views import (
     AccountsReceivableViewSet,
     CashAccountViewSet,
     CompanyCutoffView,
+    FinanceScopesView,
     OpeningsViewSet,
     RecapViewSet,
     ReportViewSet,
@@ -23,5 +24,6 @@ router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcateg
 
 urlpatterns = [
     path("finance/cutoff/", CompanyCutoffView.as_view()),
+    path("finance/scopes/", FinanceScopesView.as_view()),
     *router.urls,
 ]
