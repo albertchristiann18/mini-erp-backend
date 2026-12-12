@@ -1,4 +1,6 @@
+from datetime import UTC, date, datetime
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase
 
@@ -12,10 +14,104 @@ from apps.inventory.services.inventory_service import InventoryService, allocate
 from apps.inventory.tests.factories import (
     ProductCogsFactory,
     ProductVariantWarehouseFactory,
+    StockMovementFactory,
 )
 from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
+
+
+class StockClosingReportTest(TestCase):
+    def test_monthly_balances_include_quiet_warehouses_and_rewind_later_movements(self) -> None:
+        company = CompanyFactory()
+        variant = ProductVariantFactory(product__company=company, name="Blue / M")
+        warehouse_a, warehouse_b, quiet_warehouse, later_warehouse = WarehouseFactory.create_batch(
+            4, company=company
+        )
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 4, 30, tzinfo=UTC)):
+            for warehouse, physical_qty in (
+                (warehouse_a, 18),
+                (warehouse_b, 22),
+                (quiet_warehouse, 30),
+            ):
+                ProductVariantWarehouseFactory(
+                    company=company,
+                    product_variant=variant,
+                    warehouse=warehouse,
+                    physical_qty=physical_qty,
+                    checkout_qty=2,
+                )
+
+        movement_type = StockMovement.MovementType
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=UTC)):
+            for warehouse, kind, quantity, field_change in (
+                (warehouse_a, movement_type.INBOUND, 5, "physical_qty"),
+                (warehouse_a, movement_type.INBOUND, -1, "physical_qty"),
+                (warehouse_a, movement_type.INBOUND, -5, "incoming_qty"),
+                (warehouse_a, movement_type.PURCHASE, 15, "incoming_qty"),
+                (warehouse_a, movement_type.OUTBOUND, 3, ""),
+                (warehouse_b, movement_type.OUTBOUND, -4, "physical_qty"),
+            ):
+                StockMovementFactory(
+                    company=company,
+                    product_variant=variant,
+                    warehouse=warehouse,
+                    movement_type=kind,
+                    quantity=quantity,
+                    field_change=field_change,
+                )
+
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 5, 31, 23, 59, tzinfo=UTC)
+        ):
+            StockMovementFactory(
+                company=company,
+                product_variant=variant,
+                warehouse=warehouse_b,
+                movement_type=movement_type.RETURN,
+                quantity=1,
+            )
+            StockMovementFactory()
+
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 6, 1, tzinfo=UTC)):
+            StockMovementFactory(
+                company=company,
+                product_variant=variant,
+                warehouse=warehouse_a,
+                movement_type=movement_type.ADJUSTMENT,
+                quantity=-3,
+                field_change="physical_qty",
+            )
+            ProductVariantWarehouseFactory(
+                company=company, product_variant=variant, warehouse=later_warehouse, physical_qty=11
+            )
+
+        service = InventoryService()
+        month = date(2026, 5, 1)
+        with self.assertNumQueries(1):
+            rows = service.stock_closing_report(str(company.pk), month)
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "variant_id": str(variant.pk),
+                    "sku_variant_code": variant.sku_variant_code,
+                    "variant_name": "Blue / M",
+                    "beginning_qty": 75,
+                    "in_qty": 4,
+                    "out_qty": 7,
+                    "adj_qty": 1,
+                    "after_qty": 73,
+                }
+            ],
+        )
+        self.assertEqual(
+            service.stock_closing_report(str(company.pk), month, str(warehouse_b.pk)),
+            [{**rows[0], "beginning_qty": 25, "in_qty": 0, "out_qty": 4, "after_qty": 22}],
+        )
+        self.assertEqual(
+            service.stock_closing_report(str(company.pk), month, str(quiet_warehouse.pk)), []
+        )
 
 
 class InventoryServiceStockUpdateTest(TestCase):
@@ -1518,7 +1614,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 5,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 15)
@@ -1534,7 +1631,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 3,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 7)
@@ -1550,7 +1648,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": 20,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 20)
@@ -1566,7 +1665,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": 0,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 0)
@@ -1581,7 +1681,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 15,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.assertEqual(len(result["errors"]), 1)
         self.pvw.refresh_from_db()
@@ -1596,9 +1697,37 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "set",
                     "qty": -1,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.assertEqual(len(result["errors"]), 1)
+
+    def test_add_rejects_adjustment_that_would_make_stock_negative(self) -> None:
+        variant_id = str(self.product_variant.id)
+        warehouse_id = str(self.warehouse.id)
+        result = self.service.adjust_stock_batch(
+            [{"variant_id": variant_id, "warehouse_id": warehouse_id, "type": "add", "qty": -11}],
+            company_id=str(self.company.id),
+        )
+
+        self.assertEqual(result["results"], [])
+        self.assertEqual(
+            result["errors"],
+            [
+                {
+                    "variant_id": variant_id,
+                    "warehouse_id": warehouse_id,
+                    "error": "Result would be negative stock (-1). Operation rejected.",
+                }
+            ],
+        )
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 10)
+        self.assertFalse(
+            StockMovement.objects.filter(
+                product_variant=self.product_variant, warehouse=self.warehouse
+            ).exists()
+        )
 
     def test_warehouse_ulid_id_no_crash(self):
         result = self.service.adjust_stock_batch(
@@ -1609,7 +1738,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 1,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 11)
@@ -1624,7 +1754,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "add",
                     "qty": 5,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         movement = StockMovement.objects.last()
         self.assertIsNotNone(movement)
@@ -1640,7 +1771,8 @@ class AdjustStockBatchServiceTest(TestCase):
                     "type": "min",
                     "qty": 3,
                 }
-            ]
+            ],
+            company_id=str(self.company.id),
         )
         movement = StockMovement.objects.last()
         self.assertIsNotNone(movement)

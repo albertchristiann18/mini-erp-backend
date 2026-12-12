@@ -48,11 +48,12 @@ class DefaultModel(TimeStampedModel):
 
 class UserProfile(TimeStampedModel):
     ROLE_ADMIN = "admin"
+    ROLE_FINANCE = "finance"
     ROLE_CHOICES = [
         (ROLE_ADMIN, "Admin"),
         ("cs", "Customer Service"),
         ("warehouse", "Warehouse"),
-        ("finance", "Finance"),
+        (ROLE_FINANCE, "Finance"),
         ("viewer", "Viewer"),
     ]
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="profile")

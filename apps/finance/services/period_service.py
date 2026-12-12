@@ -1,6 +1,11 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from django.db.models import Q
+from rest_framework.exceptions import APIException
+
+from apps.finance.models import PeriodClose
+from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
 # shortcut: one company timezone (WIB); add Company.timezone when a non-WIB company exists
@@ -36,3 +41,24 @@ def period_for(company: Company, moment: datetime) -> str:
     if local > _cutoff(company, year, month):
         year, month = _shift(year, month, 1)
     return f"{year:04d}-{month:02d}"
+
+
+class PeriodClosed(APIException):
+    status_code = 409
+
+    def __init__(self) -> None:
+        super().__init__({"code": "period_closed"})
+
+
+def closed_period_q(period: str) -> Q:
+    """PeriodClose rows that make `period` closed: its own close, or an openings period at/after it."""
+    return Q(status=PeriodClose.Status.CLOSED) & (
+        Q(period=period) | Q(is_opening=True, period__gte=period)
+    )
+
+
+def assert_period_open(entity: BusinessEntity, moment: datetime) -> None:
+    """Reject a moment inside a closed period, or at/before the entity's openings period."""
+    period = period_for(entity.company, moment)
+    if PeriodClose.objects.filter(business_entity=entity).filter(closed_period_q(period)).exists():
+        raise PeriodClosed()

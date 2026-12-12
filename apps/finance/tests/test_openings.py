@@ -76,6 +76,17 @@ class OpeningsAPITest(APITestCase):
         self.assertTrue(close.is_opening)
         self.assertEqual(close.closed_by_id, self.admin.id)
 
+    def test_fresh_start_rejects_periods_without_representable_cutoffs(self) -> None:
+        for period in ("0000-12", "0001-01"):
+            with self.subTest(period=period):
+                response = self._post(period=period)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("period", response.data)
+
+        read = self.client.get(f"/finance/openings/?entity={self.entity.id}")
+        self.assertFalse(read.data["has_openings"])
+
     def test_replace_after_a_real_close_is_409_openings_locked(self) -> None:
         self._post(fresh_start=True)
         PeriodCloseFactory(

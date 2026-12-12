@@ -5,25 +5,25 @@ from apps.finance.views import (
     AccountsPayableViewSet,
     AccountsReceivableViewSet,
     CashAccountViewSet,
-    CashTransactionViewSet,
     CompanyCutoffView,
-    ExpenseCategoryViewSet,
-    ExpenseViewSet,
+    FinanceScopesView,
     OpeningsViewSet,
+    RecapViewSet,
     ReportViewSet,
+    SubcategoryViewSet,
 )
 
 router = DefaultRouter()
 router.register(r"accounts-payable", AccountsPayableViewSet, basename="accounts-payable")
 router.register(r"accounts-receivable", AccountsReceivableViewSet, basename="accounts-receivable")
 router.register(r"reports", ReportViewSet, basename="reports")
-router.register(r"expense-categories", ExpenseCategoryViewSet, basename="expense-category")
-router.register(r"expenses", ExpenseViewSet, basename="expense")
-router.register(r"cash-transactions", CashTransactionViewSet, basename="cash-transaction")
 router.register(r"finance/cash-accounts", CashAccountViewSet, basename="cash-account")
 router.register(r"finance/openings", OpeningsViewSet, basename="openings")
+router.register(r"finance/recap", RecapViewSet, basename="recap")
+router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcategory")
 
 urlpatterns = [
     path("finance/cutoff/", CompanyCutoffView.as_view()),
+    path("finance/scopes/", FinanceScopesView.as_view()),
     *router.urls,
 ]

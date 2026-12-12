@@ -10,7 +10,8 @@ setup:
 	uv run pre-commit install
 
 test:
-	uv run pytest
+	uv run coverage run -m pytest
+	uv run coverage report
 
 lint:
 	uv run ruff check .

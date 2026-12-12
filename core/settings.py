@@ -210,11 +210,17 @@ AWS_S3_REGION_NAME = "auto"  # R2 doesn't strictly use regions like AWS, but 'au
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = True  # Set to True to generate temporary "signed" links for invoices
 
-# Tell Django to use S3/R2 for FileFields
+MEDIA_STORAGE = env("MEDIA_STORAGE", default="r2")
+
 STORAGES = {
-    "default": {
-        "BACKEND": "storages.backends.s3.S3Storage",
-    },
+    "default": (
+        {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+            "OPTIONS": {"location": env("LOCAL_UPLOAD_ROOT", default=str(BASE_DIR / "uploads"))},
+        }
+        if MEDIA_STORAGE == "local"
+        else {"BACKEND": "storages.backends.s3.S3Storage"}
+    ),
     "staticfiles": {
         "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
     },

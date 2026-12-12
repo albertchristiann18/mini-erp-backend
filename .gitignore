@@ -6,6 +6,7 @@
 *.py[oc]
 __pycache__/
 .pytest_cache/
+.coverage
 build/
 dist/
 wheels/

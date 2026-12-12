@@ -7,7 +7,7 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
 from apps.finance.models import CashAccount, PeriodClose, PeriodCloseBalance
-from apps.finance.services.period_service import period_for
+from apps.finance.services.period_service import period_bounds, period_for
 from apps.marketplace.models import BusinessEntity
 
 SCALAR_LINES = (
@@ -78,6 +78,10 @@ def save_openings(
 
     Returns (openings, created).
     """
+    try:
+        period_bounds(entity.company, period)
+    except ValueError as error:
+        raise ValidationError({"period": "Opening period must have valid cutoff dates"}) from error
     if period >= period_for(entity.company, timezone.now()):
         raise ValidationError({"period": "Opening period must be earlier than the current period"})
     try:

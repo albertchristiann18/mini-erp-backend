@@ -1,9 +1,11 @@
 from datetime import date
+from decimal import Decimal
+from typing import Any
 
 from django.db.models import F, Sum
 
 from apps.catalog.models import ProductVariant
-from apps.finance.models import AccountsPayable, AccountsReceivable, Expense, PaymentRecord
+from apps.finance.models import AccountsPayable, AccountsReceivable, PaymentRecord
 from apps.inventory.models import ProductCogs
 from apps.sales.models import SalesOrder, SalesOrderItem
 
@@ -32,19 +34,9 @@ class ReportService:
             if agg[key] is None:
                 agg[key] = 0
 
-        # Operating expenses
-        expenses_qs = Expense.objects.filter(
-            company_id=company_id,
-            expense_date__gte=start_date,
-            expense_date__lte=end_date,
-        )
-        operating_expenses = expenses_qs.aggregate(total=Sum("amount"))["total"] or 0
-
-        breakdown = list(
-            expenses_qs.values(category_name=F("category__name"))
-            .annotate(total_amount=Sum("amount"))
-            .order_by("-total_amount")
-        )
+        # shortcut: Expense is gone; this endpoint is replaced by the P&L ticket
+        operating_expenses = Decimal("0")
+        breakdown: list[dict[str, Any]] = []
 
         net_profit = agg["gross_profit"] - operating_expenses
         net_revenue = agg["net_revenue"]
@@ -134,14 +126,7 @@ class ReportService:
             or 0
         )
 
-        cash_out_expenses = (
-            Expense.objects.filter(
-                company_id=company_id,
-                expense_date__gte=start_date,
-                expense_date__lte=end_date,
-            ).aggregate(total=Sum("amount"))["total"]
-            or 0
-        )
+        cash_out_expenses = Decimal("0")  # shortcut: Expense is gone; replaced by the P&L ticket
 
         net_operating = cash_in_sales - cash_out_purchases - cash_out_expenses
 

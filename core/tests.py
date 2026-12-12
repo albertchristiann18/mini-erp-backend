@@ -1,6 +1,8 @@
 import io
 from decimal import Decimal
-from unittest.mock import MagicMock
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -19,6 +21,7 @@ from core.factories import CompanyFactory, UserProfileFactory
 from core.serializers import RoundedMoneyField
 from core.services.migrate_service import (
     _parse_po_tracker,
+    step_attach_files,
     step_enrich_po_tracker,
     step_product_links,
     step_reconciliation,
@@ -31,7 +34,7 @@ User = get_user_model()
 
 
 def _make_tracker_wb(rows_by_no: dict) -> MagicMock:
-    """Build a mock workbook for _parse_po_tracker / step_enrich_po_tracker tests.
+    """Build a mock PO tracker workbook.
 
     rows_by_no maps tracker "no" integer to a list of raw row tuples.
     All rows are assembled in the order: 7 header rows then the data rows.
@@ -48,7 +51,7 @@ def _make_tracker_wb(rows_by_no: dict) -> MagicMock:
     all_rows = header_rows + data_rows
 
     ws = MagicMock()
-    ws.iter_rows.return_value = iter(all_rows)
+    ws.iter_rows.side_effect = lambda **_: iter(all_rows)
 
     wb = MagicMock()
     wb.__getitem__ = MagicMock(return_value=ws)
@@ -506,6 +509,57 @@ class MigrateServiceTest(TestCase):
         split_po = PurchaseOrder.objects.get(purchase_order_number="PO-2025-001B", company=company)
         self.assertIsInstance(split_po.delivery_fee, Decimal)
         self.assertEqual(split_po.delivery_fee, Decimal("123.456"))
+
+    # -----------------------------------------------------------------------
+    # step_attach_files
+    # -----------------------------------------------------------------------
+    def test_attach_files_clears_invoice_references_when_files_cannot_be_attached(self) -> None:
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        missing_po = self._create_po_with_number(
+            "PO-2025-001",
+            company=company,
+            warehouse=warehouse,
+            purchase_order_invoice_file="po/invoices/old-missing.pdf",
+        )
+        failed_po = self._create_po_with_number(
+            "PO-2025-002",
+            company=company,
+            warehouse=warehouse,
+            purchase_order_invoice_file="po/invoices/old-failed.pdf",
+        )
+        tracker = _make_tracker_wb(
+            {
+                1: [self._build_tracker_row(1, {4: None, 12: "missing.pdf", 19: None})],
+                2: [self._build_tracker_row(2, {4: None, 12: "invoice.pdf", 19: None})],
+            }
+        )
+        output = io.StringIO()
+        source_root = Path(self.enterContext(TemporaryDirectory()))
+        invoice_dir = source_root / "opex docs" / "purchase order invoice"
+        invoice_dir.mkdir(parents=True)
+        (invoice_dir / "invoice.pdf").write_bytes(b"invoice")
+        storage = self.enterContext(patch("django.core.files.storage.default_storage"))
+        storage.exists.return_value = False
+        storage.save.side_effect = OSError("storage unavailable")
+
+        step_attach_files(
+            company, tracker, None, skip=False, stdout=output, mirako_data_path=source_root
+        )
+
+        storage.save.assert_called_once()
+        with self.subTest("missing source invoice"):
+            missing_po.refresh_from_db()
+            self.assertFalse(missing_po.purchase_order_invoice_file)
+            self.assertIn(
+                "PO-2025-001.purchase_order_invoice_file: file not found", output.getvalue()
+            )
+        with self.subTest("failed storage save"):
+            failed_po.refresh_from_db()
+            self.assertFalse(failed_po.purchase_order_invoice_file)
+            self.assertIn(
+                "PO-2025-002.purchase_order_invoice_file: storage unavailable", output.getvalue()
+            )
 
     # -----------------------------------------------------------------------
     # step_reconciliation

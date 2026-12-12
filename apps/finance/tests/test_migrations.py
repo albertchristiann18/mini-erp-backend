@@ -2,12 +2,9 @@ from decimal import Decimal
 
 from django.test import TestCase
 
-from apps.finance.models import CashTransaction
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     AccountsReceivableFactory,
-    CashTransactionFactory,
-    ExpenseFactory,
     PaymentRecordFactory,
 )
 
@@ -15,8 +12,7 @@ from apps.finance.tests.factories import (
 class MoneyFieldsDecimalConversionRegressionTests(TestCase):
     """MONEY-7: finance/0004_alter_accountspayable_paid_amount_and_more widens 7 IDR
     money fields (AccountsPayable.total_amount/paid_amount, PaymentRecord.amount,
-    AccountsReceivable.expected_amount/settled_amount, Expense.amount,
-    CashTransaction.amount) from BigIntegerField to DecimalField(18, 2).
+    AccountsReceivable.expected_amount/settled_amount) from BigIntegerField to DecimalField(18, 2).
 
     Postgres's `ALTER COLUMN TYPE numeric` from bigint is an exact, lossless widening
     conversion — an existing integer value becomes the same value with a zero
@@ -48,35 +44,3 @@ class MoneyFieldsDecimalConversionRegressionTests(TestCase):
         self.assertEqual(ar.expected_amount, Decimal("750000.00"))
         self.assertIsInstance(ar.settled_amount, Decimal)
         self.assertEqual(ar.settled_amount, Decimal("300000.00"))
-
-    def test_expense_int_amount_round_trips_as_identical_decimal(self):
-        expense = ExpenseFactory(amount=100000)
-        expense.refresh_from_db()
-
-        self.assertIsInstance(expense.amount, Decimal)
-        self.assertEqual(expense.amount, Decimal("100000.00"))
-
-    def test_cash_transaction_int_amount_round_trips_as_identical_decimal(self):
-        cash_transaction = CashTransactionFactory(amount=1000000)
-        cash_transaction.refresh_from_db()
-
-        self.assertIsInstance(cash_transaction.amount, Decimal)
-        self.assertEqual(cash_transaction.amount, Decimal("1000000.00"))
-
-
-class FractionalMoneyRoundTripTests(TestCase):
-    """The whole reason for this ticket: bank interest and its 20% tax are the only
-    genuine source of fractional money in the system, and they post through
-    CashTransaction. A fractional amount must round-trip exactly through the DB —
-    no truncation, no floating-point drift."""
-
-    def test_bank_interest_fractional_amount_round_trips_exactly(self):
-        cash_transaction = CashTransactionFactory(
-            amount=Decimal("123456.78"),
-            category=CashTransaction.TransactionCategory.BANK_INTEREST,
-            transaction_type=CashTransaction.TransactionType.INFLOW,
-        )
-        cash_transaction.refresh_from_db()
-
-        self.assertIsInstance(cash_transaction.amount, Decimal)
-        self.assertEqual(cash_transaction.amount, Decimal("123456.78"))

@@ -114,11 +114,13 @@ def _closing_balances(
                 lines[code] = _amount(row[index + 2], label)
         match = NAMED_LABEL.fullmatch(_label(row[liability]))
         if match:
-            code = "loans" if match[1].casefold() == "loan" else "capital"
+            kind = match[1].casefold()
+            code = "loans" if kind == "loan" else "capital"
             who = match[2].strip()
             if not who or len(who) > 255:
                 raise ValidationError({"file": "Loan and capital names must use 1–255 characters."})
-            lines[code].append({"who": who, "amount": str(_amount(row[liability + 2], match[0]))})
+            amount = _amount(row[liability + 2], f"{kind.capitalize()} amount")
+            lines[code].append({"who": who, "amount": str(amount)})
         if labels[liability] == "total liabilities & equity":
             break
     else:

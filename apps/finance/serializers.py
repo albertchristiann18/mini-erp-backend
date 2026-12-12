@@ -1,17 +1,20 @@
 from decimal import Decimal
 from typing import Any
 
+from django.conf import settings
+from django.urls import reverse
 from rest_framework import serializers
 
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
     CashAccount,
-    CashTransaction,
-    Expense,
-    ExpenseCategory,
     PaymentRecord,
+    RecapCategory,
+    RecapTransaction,
+    Subcategory,
 )
+from apps.finance.services.recap_service import RULES
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
 from core.serializers import RoundedMoneyField
@@ -19,6 +22,16 @@ from core.serializers import RoundedMoneyField
 
 class PaymentRecordSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
+    accounts_payable = serializers.CharField(source="accounts_payable_id", read_only=True)
+
+    def to_representation(self, instance: PaymentRecord) -> dict[str, Any]:
+        ret: dict[str, Any] = super().to_representation(instance)
+        if settings.MEDIA_STORAGE == "local" and ret["proof_file"]:
+            ret["proof_file"] = reverse(
+                "accounts-payable-download-proof-file",
+                kwargs={"pk": ret["accounts_payable"], "payment_id": instance.pk},
+            )
+        return ret
 
     class Meta:
         model = PaymentRecord
@@ -231,100 +244,6 @@ class CogsReportSerializer(serializers.Serializer):
     fifo_layers = CogsFifoLayerSerializer(many=True)
 
 
-class ExpenseCategorySerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    company = serializers.PrimaryKeyRelatedField(
-        queryset=Company.objects.all(), pk_field=serializers.CharField()
-    )
-
-    class Meta:
-        model = ExpenseCategory
-        fields = [
-            "id",
-            "company",
-            "name",
-            "description",
-            "is_active",
-            "cdate",
-            "udate",
-        ]
-        read_only_fields = ["id", "cdate", "udate"]
-
-
-class ExpenseSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    company = serializers.PrimaryKeyRelatedField(
-        queryset=Company.objects.all(), pk_field=serializers.CharField()
-    )
-    category = serializers.PrimaryKeyRelatedField(
-        queryset=ExpenseCategory.objects.all(), pk_field=serializers.CharField()
-    )
-    category_name = serializers.CharField(source="category.name", read_only=True)
-
-    class Meta:
-        model = Expense
-        fields = [
-            "id",
-            "company",
-            "expense_number",
-            "category",
-            "category_name",
-            "description",
-            "amount",
-            "expense_date",
-            "payment_method",
-            "receipt_file",
-            "is_recurring",
-            "note",
-            "cdate",
-            "udate",
-        ]
-        read_only_fields = ["id", "expense_number", "cdate", "udate"]
-
-
-class ExpenseListSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    category_name = serializers.CharField(source="category.name", read_only=True)
-
-    class Meta:
-        model = Expense
-        fields = [
-            "id",
-            "expense_number",
-            "category_name",
-            "description",
-            "amount",
-            "expense_date",
-            "payment_method",
-            "cdate",
-        ]
-        read_only_fields = ["id", "expense_number", "cdate"]
-
-
-class ExpenseSummarySerializer(serializers.Serializer):
-    category__name = serializers.CharField()
-    total_amount = RoundedMoneyField()
-    count = serializers.IntegerField()
-
-
-class CashTransactionSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = CashTransaction
-        fields = [
-            "id",
-            "transaction_date",
-            "description",
-            "amount",
-            "transaction_type",
-            "category",
-            "reference_number",
-            "note",
-            "cdate",
-            "udate",
-        ]
-        read_only_fields = ["id", "cdate", "udate"]
-
-
 class CompanyCutoffSerializer(serializers.ModelSerializer):
     class Meta:
         model = Company
@@ -366,3 +285,80 @@ class OpeningsWriteSerializer(OpeningsPeriodSerializer):
 class OpeningsUploadSerializer(OpeningsPeriodSerializer):
     file = serializers.FileField()
     cash_account = serializers.CharField(required=False)
+
+
+class SubcategorySerializer(serializers.ModelSerializer):
+    id = serializers.CharField(read_only=True)
+
+    def validate_category(self, value: str) -> str:
+        if value == RecapCategory.TRANSFER:
+            raise serializers.ValidationError("Transfer has no subcategories")
+        return value
+
+    class Meta:
+        model = Subcategory
+        fields = ["id", "category", "name", "is_active"]
+
+
+class RecapWriteSerializer(serializers.Serializer):
+    cash_account = serializers.CharField()
+    occurred_at = serializers.DateTimeField()
+    category = serializers.ChoiceField(choices=RecapCategory.choices)
+    subcategory = serializers.CharField(required=False, allow_null=True)
+    label = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    direction = serializers.ChoiceField(choices=RecapTransaction.Direction.choices, required=False)
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
+    to_account = serializers.CharField(required=False)
+
+
+class RecapRowSerializer(serializers.ModelSerializer):
+    id = serializers.CharField(read_only=True)
+    cash_account = serializers.CharField(source="cash_account_id", read_only=True)
+    subcategory = serializers.CharField(source="subcategory_id", read_only=True)
+    subcategory_name = serializers.CharField(
+        source="subcategory.name", default=None, read_only=True
+    )
+    transfer_pair = serializers.CharField(source="transfer_pair_id", read_only=True)
+    report_line = serializers.SerializerMethodField()
+
+    def get_report_line(self, obj: RecapTransaction) -> str | None:
+        return RULES[obj.category].report_line
+
+    class Meta:
+        model = RecapTransaction
+        fields = [
+            "id",
+            "cash_account",
+            "occurred_at",
+            "category",
+            "report_line",
+            "subcategory",
+            "subcategory_name",
+            "label",
+            "direction",
+            "amount",
+            "is_system",
+            "transfer_pair",
+        ]
+        read_only_fields = fields
+
+
+class RecapBalanceRowSerializer(RecapRowSerializer):
+    """Row with the account's running balance; the selector annotates `balance` in SQL."""
+
+    balance = serializers.DecimalField(max_digits=18, decimal_places=2, read_only=True)
+
+    class Meta(RecapRowSerializer.Meta):
+        fields = [*RecapRowSerializer.Meta.fields, "balance"]
+        read_only_fields = fields
+
+
+class RecapQuerySerializer(serializers.Serializer):
+    scope = serializers.CharField()
+    period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+    date_from = serializers.DateField(required=False)
+    date_to = serializers.DateField(required=False)
+    account = serializers.CharField(required=False)
+    category = serializers.ChoiceField(choices=RecapCategory.choices, required=False)
+    subcategory = serializers.CharField(required=False)
+    direction = serializers.ChoiceField(choices=RecapTransaction.Direction.choices, required=False)

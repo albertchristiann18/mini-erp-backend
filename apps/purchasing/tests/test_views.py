@@ -8,6 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
 
 from apps.catalog.tests.factories import (
     CategoryFactory,
@@ -28,8 +29,10 @@ from apps.purchasing.tests.factories import (
     PurchaseOrderDetailFactory,
     PurchaseOrderFactory,
 )
-from core.factories import CompanyFactory, WarehouseFactory
+from apps.purchasing.views import PurchaseOrderViewSet
+from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
 from core.models import UserProfile
+from core.test_helpers import local_media_api
 
 
 class PurchaseOrderAPITest(TestCase):
@@ -668,6 +671,63 @@ class PurchaseOrderAPITest(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_purchase_order_attachments_download_through_private_local_routes(self) -> None:
+        po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
+        detail_url = f"/purchase-order/{po.id}/"
+        files = {
+            "purchase_order_invoice_file": "invoice.pdf",
+            "delivery_order_file": "delivery.pdf",
+            "delivery_order_invoice_file": "delivery-invoice.pdf",
+            "packing_list_file": "packing-list.pdf",
+        }
+        bearer = {"HTTP_AUTHORIZATION": f"Bearer {AccessToken.for_user(self.user)}"}
+        download_client = APIClient()
+        with local_media_api(PurchaseOrderViewSet):
+            detail = self.client.get(detail_url)
+            for field in files:
+                self.assertIsNone(detail.data[field])
+            invoice_url = f"{detail_url}file/purchase_order_invoice_file/"
+            self.assertEqual(download_client.get(invoice_url, **bearer).status_code, 404)
+
+            uploads = {
+                field: SimpleUploadedFile(filename, filename.encode(), "application/pdf")
+                for field, filename in files.items()
+            }
+            upload = self.client.patch(detail_url, uploads, format="multipart")
+            self.assertEqual(upload.status_code, 200, upload.data)
+            detail = self.client.get(detail_url)
+            for field, filename in files.items():
+                with self.subTest(field=field):
+                    url = f"{detail_url}file/{field}/"
+                    self.assertEqual(detail.data[field], url)
+                    download = download_client.get(url, **bearer)
+                    self.assertEqual(download.status_code, 200)
+                    self.assertEqual(b"".join(download.streaming_content), filename.encode())
+                    self.assertEqual(download["Content-Type"], "application/pdf")
+                    self.assertEqual(
+                        download["Content-Disposition"], f'attachment; filename="{filename}"'
+                    )
+                    self.assertEqual(download["Cache-Control"], "private, no-store")
+            self.assertEqual(download_client.get(invoice_url).status_code, 401)
+            self.assertEqual(
+                download_client.get(invoice_url, HTTP_AUTHORIZATION="Bearer invalid").status_code,
+                401,
+            )
+            other_company_token = AccessToken.for_user(UserProfileFactory().user)
+            self.assertEqual(
+                download_client.get(
+                    invoice_url, HTTP_AUTHORIZATION=f"Bearer {other_company_token}"
+                ).status_code,
+                404,
+            )
+            for unavailable_url in (
+                f"{detail_url}file/company/",
+                "/purchase-order/invalid/file/purchase_order_invoice_file/",
+            ):
+                with self.subTest(url=unavailable_url):
+                    result = download_client.get(unavailable_url, **bearer)
+                    self.assertEqual(result.status_code, 404)
 
     def test_pdf_compression_skipped_under_threshold(self):
         po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
@@ -1423,6 +1483,25 @@ class PurchaseOrderRequirementsCheckTest(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("missing_fields", response.data)
 
+    def test_advance_status_rejects_delivery_until_order_has_shipped(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+            delivery_order_invoice_file="delivery-invoice.pdf",
+        )
+
+        response = self.client.post(
+            f"/purchase-order/{po.id}/advance_status/",
+            {"status": PurchaseOrder.POStatus.DELIVERED},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {"error": "Cannot transition from ORDERED to DELIVERED."})
+        po.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.ORDERED)
+
     def test_patch_to_completed_over_received_without_remarks_returns_field_dict(self):
         """Regression for QTYEDIT-4: the service raises a dict-keyed ValidationError; the view
         must surface it as `{"order_details": [...]}`, not `{"error": "<dict-repr string>"}`.
@@ -1942,6 +2021,20 @@ class QCPPhase5Test(APITestCase):
         photo_url = response.data["order_details"][0]["product_photo_url"]
         self.assertIsNotNone(photo_url)
         self.assertIn("test_photo", photo_url)
+
+    def test_local_po_detail_photo_url_selects_the_catalog_image(self) -> None:
+        photo = ProductPhotoFactory(product=self.product, image="products/photos/gallery.jpg")
+        po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
+        PurchaseOrderDetailFactory(purchase_order=po, product_variant=self.product_variant)
+
+        with self.settings(MEDIA_STORAGE="local"):
+            response = self.client.get(f"/purchase-order/{po.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["order_details"][0]["product_photo_url"],
+            f"/product/{self.product.id}/photo-proxy/?source=gallery&id={photo.id}",
+        )
 
     def test_po_detail_photo_url_variant_takes_priority(self):
         """Variant photo takes priority over gallery photo."""

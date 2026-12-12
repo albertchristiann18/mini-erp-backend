@@ -665,7 +665,6 @@ def step_reconciliation(stdout: Any) -> None:
         stdout = sys.stdout
 
     from apps.catalog.models import Product, ProductVariant
-    from apps.finance.models import CashTransaction
     from apps.inventory.models import ProductCogs
     from apps.purchasing.models import ProductSupplier, PurchaseOrder, PurchaseOrderDetail
     from apps.sales.models import SalesOrder, SalesOrderItem
@@ -678,7 +677,6 @@ def step_reconciliation(stdout: Any) -> None:
         ("FIFO records", ProductCogs.objects.count()),
         ("Sales Orders", SalesOrder.objects.count()),
         ("Sales Items", SalesOrderItem.objects.count()),
-        ("Cash Transactions", CashTransaction.objects.count()),
         (
             "POs with invoice_number",
             PurchaseOrder.objects.filter(invoice_number__isnull=False).count(),

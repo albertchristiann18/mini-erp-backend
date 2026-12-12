@@ -18,6 +18,8 @@ def workbook_upload(
     split: tuple[tuple[str, int], ...] = (),
     *,
     complete: bool = True,
+    loan_amount: int | str = 700,
+    capital_amount: int | str = 600,
 ) -> SimpleUploadedFile:
     workbook = Workbook()
     sheet = workbook.active
@@ -26,11 +28,11 @@ def workbook_upload(
     sheet.append(["", "Example Brand"])
     sheet.append(["", "Balance Sheet"])
     sheet.append(["", "ASSETS", None, None, "LIABILITIES & EQUITY"])
-    sheet.append(["", "Cash", None, cash, "Loan Alex", None, 700])
+    sheet.append(["", "Cash", None, cash, "Loan Alex", None, loan_amount])
     for name, amount in split:
         sheet.append(["", f"Cash - {name}", None, amount])
     sheet.append(["", "Inventory", None, "=1+1"])
-    sheet.append(["", "Upcoming Inventory", None, 400, "Capital - Taylor", None, 600])
+    sheet.append(["", "Upcoming Inventory", None, 400, "Capital - Taylor", None, capital_amount])
     sheet.append(["", "Total Current Assets", None, 1800, "Retained Earnings", None, -100])
     sheet.append(["", "TOTAL ASSETS", None, 1800])
     if complete:
@@ -153,6 +155,31 @@ class OpeningsUploadAPITest(APITestCase):
         response = self._post(entity=str(BusinessEntityFactory().id))
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_upload_rejects_periods_without_representable_cutoffs(self) -> None:
+        for period in ("0000-12", "0001-01"):
+            with self.subTest(period=period):
+                response = self._post(period=period)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("period", response.data)
+
+        read = self.client.get(f"/finance/openings/?entity={self.entity.id}")
+        self.assertFalse(read.data["has_openings"])
+
+    def test_upload_omits_names_from_invalid_loan_and_capital_amount_errors(self) -> None:
+        for file, message in (
+            (workbook_upload(loan_amount="=1+1"), "Loan amount needs a saved numeric amount."),
+            (
+                workbook_upload(capital_amount="=1+1"),
+                "Capital amount needs a saved numeric amount.",
+            ),
+        ):
+            with self.subTest(message=message):
+                response = self._post(file=file)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.data["file"], message)
 
     def test_upload_requires_an_admin(self) -> None:
         staff = UserProfileFactory(company=self.entity.company, role="staff")

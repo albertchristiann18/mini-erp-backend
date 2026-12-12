@@ -1,4 +1,5 @@
 import io
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -29,8 +30,9 @@ from apps.inventory.tests.factories import (
     StockMovementFactory,
 )
 from apps.purchasing.tests.factories import PurchaseOrderFactory
-from core.factories import CompanyFactory, WarehouseFactory
+from core.factories import CompanyFactory, UserFactory, WarehouseFactory
 from core.permissions import IsStaffOrReadOnly as StaffPerm
+from core.utils import generate_ulid
 
 _real_staff_perm = StaffPerm.has_permission
 
@@ -79,6 +81,57 @@ class CompanyScopedViewsTest(APITestCase):
         ids = [w["id"] for w in response.data["results"]]
         self.assertIn(str(self.warehouse_a.id), ids)
         self.assertNotIn(str(self.warehouse_b.id), ids)
+
+    def test_stock_adjustments_record_movements_for_authenticated_company(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        ProductVariantWarehouseFactory(
+            company=self.company_a,
+            product_variant=self.variant_a,
+            warehouse=self.warehouse_a,
+            physical_qty=10,
+        )
+        adjustment = {
+            "variant_id": str(self.variant_a.id),
+            "warehouse_id": str(self.warehouse_a.id),
+            "type": "add",
+            "qty": 5,
+        }
+        for endpoint, payload, new_qty in (
+            ("inventory-bulk-adjust", adjustment, 15),
+            ("inventory-bulk-bulk-update", [adjustment], 20),
+        ):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.post(reverse(endpoint), payload, format="json")
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["summary"]["successful"], 1)
+                self.assertEqual(response.data["results"][0]["new_qty"], new_qty)
+
+        response = self.client.get(reverse("stock-movement-list"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        company_id = str(self.company_a.id)
+        self.assertCountEqual(
+            [
+                (movement["company"], movement["balance_before"], movement["balance_after"])
+                for movement in response.data["results"]
+            ],
+            [(company_id, 10, 15), (company_id, 15, 20)],
+        )
+
+    def test_stock_adjustments_require_a_company_profile(self) -> None:
+        self.client.force_authenticate(user=UserFactory(is_staff=True))
+        adjustment = {
+            "variant_id": str(generate_ulid()),
+            "warehouse_id": str(generate_ulid()),
+            "type": "add",
+            "qty": 5,
+        }
+        for endpoint, payload in (
+            ("inventory-bulk-adjust", adjustment),
+            ("inventory-bulk-bulk-update", [adjustment]),
+        ):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.post(reverse(endpoint), payload, format="json")
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
 
 class AvgSalesViewTest(APITestCase):
@@ -360,6 +413,21 @@ class InventorySummaryAPITest(APITestCase):
         self.assertIsNotNone(photo_url)
         self.assertIn("test_photo", photo_url)
 
+    def test_local_summary_photo_url_selects_the_primary_gallery_image(self) -> None:
+        product = ProductFactory(company=self.company)
+        photo = ProductPhotoFactory(
+            product=product, is_primary=True, image="products/photos/primary.jpg"
+        )
+
+        with self.settings(MEDIA_STORAGE="local"):
+            response = self.client.get("/inventory-summary/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["products"][0]["photo_url"],
+            f"http://testserver/product/{product.id}/photo-proxy/?source=gallery&id={photo.id}",
+        )
+
     def test_no_n1_queries(self):
         """Number of queries is bounded (no N+1)."""
         category = CategoryFactory(company=self.company)
@@ -410,6 +478,43 @@ class StockMovementAPITest(APITestCase):
         self.warehouse_a = WarehouseFactory(company=self.company)
         self.warehouse_b = WarehouseFactory(company=self.company)
         self.variant = ProductVariantFactory(company=self.company)
+
+    def test_closing_report_validates_month_and_returns_tenant_rows(self) -> None:
+        url = reverse("stock-movement-closing")
+        for query in ({}, {"month": "2026-13"}, {"month": "2026-05", "warehouse": "invalid"}):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    self.client.get(url, query).status_code, status.HTTP_400_BAD_REQUEST
+                )
+
+        variant = ProductVariantFactory(product__company=self.company)
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=UTC)):
+            ProductVariantWarehouseFactory(
+                company=self.company,
+                warehouse=self.warehouse_a,
+                product_variant=variant,
+                physical_qty=10,
+            )
+            StockMovementFactory(
+                company=self.company, warehouse=self.warehouse_a, product_variant=variant
+            )
+        response = self.client.get(url, {"month": "2026-05", "warehouse": str(self.warehouse_a.pk)})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.json(),
+            [
+                {
+                    "variant_id": str(variant.pk),
+                    "sku_variant_code": variant.sku_variant_code,
+                    "variant_name": variant.name,
+                    "beginning_qty": 0,
+                    "in_qty": 10,
+                    "out_qty": 0,
+                    "adj_qty": 0,
+                    "after_qty": 10,
+                }
+            ],
+        )
 
     def test_list_stock_movements(self):
         StockMovementFactory.create_batch(

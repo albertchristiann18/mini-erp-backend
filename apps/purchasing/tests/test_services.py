@@ -21,9 +21,10 @@ from apps.catalog.tests.factories import (
     ProductFactory,
     ProductVariantFactory,
 )
+from apps.finance.tests.factories import AccountsPayableFactory
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse
 from apps.inventory.services.inventory_service import InventoryService
-from apps.inventory.tests.factories import ProductVariantWarehouseFactory
+from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.purchasing.models import (
     ColorAbbreviation,
     ProductSupplier,
@@ -277,6 +278,58 @@ class PurchaseOrderServiceTest(TestCase):
 
         self.assertIn("Cannot decrease received_qty", str(context.exception))
 
+    def test_received_qty_decrease_preserves_state_when_fifo_layer_is_insufficient(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+            received_qty=Decimal("10"),
+            updated_qty=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            physical_qty=Decimal("20"),
+        )
+        layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            original_qty=Decimal("10"),
+            remaining_qty=Decimal("3"),
+        )
+        payable = AccountsPayableFactory(
+            company=self.company, purchase_order=po, total_amount=Decimal("1000000")
+        )
+
+        with self.assertRaisesMessage(ValidationError, "COGS remaining_qty"):
+            self.service.update_purchase_order(
+                po,
+                {
+                    "status": PurchaseOrder.POStatus.DELIVERED,
+                    "order_details": [{"id": str(detail.id), "received_qty": Decimal("5")}],
+                },
+            )
+
+        po.refresh_from_db()
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        layer.refresh_from_db()
+        payable.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.DELIVERED)
+        self.assertEqual(detail.received_qty, Decimal("10"))
+        self.assertEqual(stock.physical_qty, Decimal("20"))
+        self.assertEqual(layer.remaining_qty, Decimal("3"))
+        self.assertEqual(payable.total_amount, Decimal("1000000"))
+        self.assertEqual(payable.paid_amount, Decimal("0"))
+
     def test_received_qty_exceeds_ordered_requires_remarks(self):
         """Test that received_qty > ordered_qty requires remarks."""
         po = PurchaseOrderFactory(
@@ -374,6 +427,61 @@ class PurchaseOrderServiceTest(TestCase):
             product_variant=self.product_variant, warehouse=self.warehouse
         )
         self.assertEqual(pvw.physical_qty, 70)
+
+    def test_resubmitting_a_receipt_does_not_add_stock_twice(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            delivery_date=date(2026, 3, 1),
+            exchange_rate=Decimal("2000"),
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+            received_qty=Decimal("6"),
+            updated_qty=Decimal("6"),
+            unit_price_foreign=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            incoming_qty=Decimal("4"),
+            physical_qty=Decimal("6"),
+        )
+        layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            original_qty=Decimal("6"),
+            remaining_qty=Decimal("6"),
+        )
+
+        self.service.update_purchase_order(
+            po,
+            {
+                "order_details": [
+                    {
+                        "id": str(detail.id),
+                        "product_variant_id": str(self.product_variant.id),
+                        "ordered_qty": Decimal("10"),
+                        "received_qty": Decimal("6"),
+                        "received_date": "2026-03-01",
+                    }
+                ],
+            },
+        )
+
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        layer.refresh_from_db()
+        self.assertEqual(detail.received_qty, Decimal("6"))
+        self.assertEqual(stock.physical_qty, Decimal("6"))
+        self.assertEqual(stock.incoming_qty, Decimal("4"))
+        self.assertEqual(layer.original_qty, Decimal("6"))
 
     def test_update_po_detail_not_found_in_non_draft_status(self):
         """Test that updating non-existent detail fails in non-DRAFT status."""
@@ -1113,6 +1221,37 @@ class EdgeCasePurchasingTests(TestCase):
         )
         self.assertEqual(result.status, PurchaseOrder.POStatus.CANCELLED)
 
+    def test_ordered_purchase_order_cannot_be_cancelled(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.ORDERED,
+        )
+        PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            incoming_qty=Decimal("10"),
+        )
+        payable = AccountsPayableFactory(
+            company=self.company, purchase_order=po, total_amount=Decimal("1000000")
+        )
+
+        with self.assertRaisesMessage(ValidationError, "Only PO in DRAFT status can be cancelled"):
+            self.service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.CANCELLED})
+
+        po.refresh_from_db()
+        stock.refresh_from_db()
+        payable.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.ORDERED)
+        self.assertEqual(stock.incoming_qty, Decimal("10"))
+        self.assertEqual(payable.total_amount, Decimal("1000000"))
+
     # Fix 7: AP total syncs with PO recalculate
     def test_ap_total_syncs_on_po_recalculate(self):
         from apps.finance.models import AccountsPayable
@@ -1779,6 +1918,40 @@ class TestPhase1SourcingAutoFinalize(TestCase):
 
     # ===== parse_excel_preview tests =====
 
+    def test_preview_rejects_file_that_is_not_an_excel_workbook(self) -> None:
+        result = self.service.parse_excel_preview(b"product_name,unit_price", self.company)
+
+        self.assertEqual(result["valid"], [])
+        self.assertEqual(
+            result["errors"],
+            [{"row": 0, "message": "File is not a valid Excel workbook (.xlsx)."}],
+        )
+
+    def test_preview_rejects_invalid_prices_and_quantity_for_existing_variant(self) -> None:
+        headers = ["variant_code", "unit_price", "order_qty"]
+        rows = [
+            ["EXISTING-SKU", "0", "1"],
+            ["EXISTING-SKU", "invalid", "1"],
+            ["EXISTING-SKU", "20", "-1"],
+        ]
+        existing_price = self.product_variant.base_price
+
+        result = self.service.parse_excel_preview(self._build_workbook(headers, rows), self.company)
+
+        self.assertEqual(result["valid"], [])
+        self.assertEqual(
+            result["errors"],
+            [
+                {"row": 2, "message": "unit_price must be greater than zero"},
+                {"row": 3, "message": "unit_price 'invalid' is not a valid number"},
+                {"row": 4, "message": "order_qty must be 0 or greater"},
+            ],
+        )
+        self.product_variant.refresh_from_db()
+        self.assertEqual(self.product_variant.base_price, existing_price)
+        self.assertEqual(self.product_variant.sku_variant_code, "EXISTING-SKU")
+        self.assertEqual(self.product.variants.count(), 1)
+
     def test_happy_path_2d_product_all_dims_color_known(self):
         ColorAbbreviation.objects.create(
             company=self.company, color_name="Putih", abbreviation="PTH"
@@ -1884,11 +2057,40 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         self.assertIsNone(result["valid"][0]["variant_id"])
         self.assertEqual(result["valid"][0]["variant_code"], "UNKNOWN-SKU")
 
+    def test_preview_resolves_skus_only_from_the_uploading_company(self) -> None:
+        other_variant = ProductVariantFactory(sku_variant_code="OTHER-SKU")
+        headers = ["variant_code", "unit_price"]
+        rows = [
+            [self.product_variant.sku_variant_code, "10"],
+            [other_variant.sku_variant_code, "10"],
+        ]
+
+        result = self.service.parse_excel_preview(self._build_workbook(headers, rows), self.company)
+
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(
+            [(row["variant_code"], row["variant_id"]) for row in result["valid"]],
+            [("EXISTING-SKU", str(self.product_variant.id)), ("OTHER-SKU", None)],
+        )
+
     def test_color_missing_returned_in_missing_colors(self):
         headers = ["product_name", "dim1_key", "dim1_value", "unit_price", "supplier_link"]
         rows = [["Produk", "Warna", "Dusty Rose", "50000", "https://shop.com/x"]]
         file_bytes = self._build_workbook(headers, rows)
         result = self.service.parse_excel_preview(file_bytes, self.company)
+        self.assertEqual(result["missing_colors"], [{"color_name": "Dusty Rose"}])
+
+    def test_preview_lists_a_repeated_unknown_second_dimension_color_once(self) -> None:
+        headers = ["product_name", "dim2_key", "dim2_value", "unit_price"]
+        rows = [
+            ["Shirt", "Color", "Dusty Rose", "10"],
+            ["Shorts", "Color", "Dusty Rose", "10"],
+        ]
+
+        result = self.service.parse_excel_preview(self._build_workbook(headers, rows), self.company)
+
+        self.assertEqual(result["errors"], [])
+        self.assertEqual([row["variant_name"] for row in result["valid"]], ["Dusty Rose"] * 2)
         self.assertEqual(result["missing_colors"], [{"color_name": "Dusty Rose"}])
 
     def test_color_known_not_in_missing_colors(self):
@@ -2007,6 +2209,17 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         file_bytes = self._build_workbook(headers, rows)
         result = self.service.parse_excel_preview(file_bytes, self.company)
         self.assertTrue(any("Inconsistent dim1_key" in e["message"] for e in result["errors"]))
+
+    def test_preview_flags_conflicting_second_dimension_keys_for_the_same_product(self) -> None:
+        headers = ["product_name", "dim2_key", "dim2_value", "unit_price"]
+        rows = [["Shirt", "Size", "S", "10"], ["shirt", "Fit", "Loose", "10"]]
+
+        result = self.service.parse_excel_preview(self._build_workbook(headers, rows), self.company)
+
+        self.assertEqual(
+            result["errors"],
+            [{"row": 3, "message": "Inconsistent dim2_key for product 'Shirt': Fit, Size"}],
+        )
 
     def test_inconsistent_category_code_across_rows_errors(self):
         headers = [
@@ -2406,6 +2619,23 @@ class TestStatelessSourcingService(TestCase):
         detail = PurchaseOrderDetail.objects.get(purchase_order=self.po)
         self.assertEqual(detail.discounted_unit_price_foreign, detail.unit_price_foreign)
 
+    def test_import_and_add_rejects_zero_discounted_price(self) -> None:
+        rows = [
+            {
+                "product_name": "Test",
+                "variant_name": "Red",
+                "variant_id": str(self.variant.id),
+                "category_id": str(self.category.id),
+                "unit_price": "25.000",
+                "discounted_price": "0.000",
+            }
+        ]
+        with self.assertRaises(ValidationError) as ctx:
+            self.service.import_and_add(po=self.po, supplier_id=str(self.supplier.id), rows=rows)
+
+        self.assertIn("Row 0: discounted_price must be > 0.", str(ctx.exception))
+        self.assertFalse(PurchaseOrderDetail.objects.filter(purchase_order=self.po).exists())
+
     def test_import_and_add_rejects_negative_qty_suggested(self):
         rows = [
             {
@@ -2488,6 +2718,21 @@ class TestStatelessSourcingService(TestCase):
         self.assertEqual(len(result["added"]), 1)
         self.assertTrue(Product.objects.filter(company=self.company, name="New Product").exists())
         self.assertTrue(
+            ProductVariant.objects.filter(company=self.company, sku_variant_code="NP-RED").exists()
+        )
+
+    def test_import_skips_unmatched_sku_without_category(self) -> None:
+        rows = [{"product_name": "New Product", "variant_code": "NP-RED", "unit_price": "15"}]
+
+        result = self.service.import_and_add(
+            po=self.po, supplier_id=str(self.supplier.id), rows=rows
+        )
+
+        self.assertEqual(result["added"], [])
+        self.assertEqual(result["sku_conflicts"], [])
+        self.assertEqual([row["reason"] for row in result["skipped"]], ["No category assigned"])
+        self.assertFalse(PurchaseOrderDetail.objects.filter(purchase_order=self.po).exists())
+        self.assertFalse(
             ProductVariant.objects.filter(company=self.company, sku_variant_code="NP-RED").exists()
         )
 
@@ -2687,6 +2932,35 @@ class TestStatelessSourcingService(TestCase):
                 company=self.company, sku_variant_code="EXIST-BLUE"
             ).exists()
         )
+
+    def test_resolving_conflict_without_variant_code_generates_sku_from_dimensions(self) -> None:
+        product = ProductFactory(company=self.company, category=self.category, sku_code="SHIRT")
+        resolutions = [
+            {
+                "action": "add_to_existing",
+                "product_id": str(product.id),
+                "row": {
+                    "product_name": product.name,
+                    "dim1_key": "Color",
+                    "dim1_value": "Red",
+                    "dim2_key": "Size",
+                    "dim2_value": "M",
+                    "unit_price": "30.000",
+                },
+            }
+        ]
+
+        result = self.service.resolve_sourcing_conflicts(po=self.po, resolutions=resolutions)
+
+        detail = PurchaseOrderDetail.objects.select_related("product_variant").get(
+            purchase_order=self.po
+        )
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual([row["po_detail_id"] for row in result["added"]], [str(detail.id)])
+        self.assertEqual(detail.product_variant.product_id, product.id)
+        self.assertEqual(detail.product_variant.sku_variant_code, "SHIRT-M-RED")
+        self.assertEqual(detail.product_variant.variant_values, {"Color": "Red", "Size": "M"})
+        self.assertEqual(detail.unit_price_foreign, Decimal("30.000"))
 
     def test_resolve_sourcing_conflicts_skip(self):
         resolutions = [
