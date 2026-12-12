@@ -1,9 +1,11 @@
-from unittest.mock import patch
+from decimal import Decimal
+from unittest.mock import MagicMock, call, patch
 
 from django.test import TestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.tiktok.client import TikTokAPIError
 from apps.marketplace.tiktok.models import TikTokSyncLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory
 from apps.sales.models import SalesOrder
@@ -118,8 +120,136 @@ class TikTokOrderSyncTest(TestCase):
         self.assertIsNotNone(so2)
         self.assertEqual(SalesOrder.objects.filter(marketplace_order_id="TT_ORDER_DUP").count(), 1)
 
+    def assert_local_stock_unchanged(self) -> None:
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("100"))
+        self.assertEqual(self.pvw.checkout_qty, Decimal("0"))
+
+    @patch("apps.marketplace.tiktok.order_sync.TikTokClient")
+    def test_order_search_reports_zero_after_rejection(self, client_class: MagicMock) -> None:
+        from apps.marketplace.tiktok.order_sync import TikTokOrderSyncer
+
+        client_class.return_value.get.side_effect = TikTokAPIError("rejected", "Search rejected")
+
+        self.assertEqual(TikTokOrderSyncer(self.shop).sync_orders(), 0)
+        self.assertFalse(SalesOrder.objects.filter(company=self.company).exists())
+        self.assert_local_stock_unchanged()
+
+    @patch("apps.marketplace.tiktok.order_sync.TikTokClient")
+    def test_order_detail_rejection_does_not_stop_later_orders(
+        self, client_class: MagicMock
+    ) -> None:
+        from apps.marketplace.tiktok.order_sync import TikTokOrderSyncer
+
+        get = client_class.return_value.get
+        get.side_effect = [
+            TikTokAPIError("rejected", "Detail rejected"),
+            {
+                "order": {
+                    "order_id": "TT_DETAIL_OK",
+                    "status": "UNPAID",
+                    "line_items": [
+                        {"seller_sku": self.variant.sku_variant_code, "quantity": 2},
+                    ],
+                },
+            },
+        ]
+
+        synced = TikTokOrderSyncer(self.shop).sync_orders(["TT_DETAIL_REJECTED", "TT_DETAIL_OK"])
+
+        self.assertEqual(synced, 1)
+        self.assertEqual(
+            get.call_args_list,
+            [
+                call("/api/orders/detail", params={"order_id": "TT_DETAIL_REJECTED"}),
+                call("/api/orders/detail", params={"order_id": "TT_DETAIL_OK"}),
+            ],
+        )
+        order = SalesOrder.objects.get(company=self.company)
+        self.assertEqual(order.marketplace_order_id, "TT_DETAIL_OK")
+        self.assertEqual(order.items.get().product_variant_id, self.variant.pk)
+        self.assert_local_stock_unchanged()
+
+    @patch("apps.marketplace.tiktok.order_sync.TikTokClient")
+    def test_order_search_keeps_mapped_items_and_defaults_unknown_status_to_pending(
+        self, client_class: MagicMock
+    ) -> None:
+        from apps.marketplace.tiktok.order_sync import TikTokOrderSyncer
+
+        client_class.return_value.get.return_value = {
+            "orders": [
+                {
+                    "order_id": "TT_MIXED_SKUS",
+                    "status": "UNMAPPED_STATUS",
+                    "line_items": [
+                        {"seller_sku": "UNKNOWN_SKU"},
+                        {"seller_sku": " "},
+                        {"seller_sku": self.variant.sku_variant_code, "quantity": 3},
+                    ],
+                },
+                {
+                    "order_id": "TT_UNMAPPED_SKUS",
+                    "line_items": [{"seller_sku": "UNKNOWN_SKU"}],
+                },
+            ],
+        }
+
+        self.assertEqual(TikTokOrderSyncer(self.shop).sync_orders(), 1)
+
+        order = SalesOrder.objects.get(company=self.company)
+        self.assertEqual(order.marketplace_order_id, "TT_MIXED_SKUS")
+        self.assertEqual(order.status, SalesOrder.OrderStatus.PENDING)
+        item = order.items.get()
+        self.assertEqual(item.product_variant_id, self.variant.pk)
+        self.assertEqual(item.quantity, Decimal("3"))
+        self.assert_local_stock_unchanged()
+
 
 class TestTikTokSyncService(TestCase):
+    @patch("apps.marketplace.tiktok.stock_sync.TikTokClient")
+    def test_stock_push_continues_after_rejected_update(self, client_class: MagicMock) -> None:
+        from apps.marketplace.tiktok.stock_sync import TikTokStockSyncer
+
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        shop = TikTokShopFactory(company=company, warehouse=warehouse)
+        product = ProductFactory(company=company)
+        variant_a = ProductVariantFactory(product=product)
+        variant_b = ProductVariantFactory(product=product)
+        stock_a = ProductVariantWarehouseFactory(
+            product_variant=variant_a,
+            company=company,
+            warehouse=warehouse,
+            physical_qty=Decimal("12"),
+        )
+        stock_b = ProductVariantWarehouseFactory(
+            product_variant=variant_b,
+            company=company,
+            warehouse=warehouse,
+            physical_qty=Decimal("7"),
+        )
+        post = client_class.return_value.post
+        post.side_effect = [TikTokAPIError("rejected", "Stock update rejected"), {}]
+
+        self.assertEqual(TikTokStockSyncer(shop).push_stock(), 1)
+        self.assertCountEqual(
+            post.call_args_list,
+            [
+                call(
+                    "/api/products/stocks/update",
+                    data={"sku": variant_a.sku_variant_code, "available_stock": 12},
+                ),
+                call(
+                    "/api/products/stocks/update",
+                    data={"sku": variant_b.sku_variant_code, "available_stock": 7},
+                ),
+            ],
+        )
+        stock_a.refresh_from_db()
+        stock_b.refresh_from_db()
+        self.assertEqual(stock_a.physical_qty, Decimal("12"))
+        self.assertEqual(stock_b.physical_qty, Decimal("7"))
+
     def test_sync_orders_creates_sync_log(self):
         company = CompanyFactory()
         warehouse = WarehouseFactory(company=company)
