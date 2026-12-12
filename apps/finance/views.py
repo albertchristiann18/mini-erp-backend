@@ -8,6 +8,7 @@ from django.http import FileResponse, Http404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -36,6 +37,8 @@ from apps.finance.serializers import (
     CompanyCutoffSerializer,
     DashboardKPISerializer,
     IncomeStatementSerializer,
+    OpeningsPeriodSerializer,
+    OpeningsUploadSerializer,
     OpeningsWriteSerializer,
     RecapBalanceRowSerializer,
     RecapQuerySerializer,
@@ -48,6 +51,7 @@ from apps.finance.serializers import (
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.openings_service import get_openings, save_openings
+from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
 from apps.finance.services.recap_service import create_recap, delete_recap, update_recap
 from apps.finance.services.report_service import ReportService
 from apps.finance.services.stock_report_service import StockReportService
@@ -56,6 +60,7 @@ from apps.finance.services.subcategory_service import (
     delete_subcategory,
     update_subcategory,
 )
+from apps.marketplace.models import BusinessEntity
 from apps.marketplace.selectors import get_company_entity
 from core.permissions import (
     IsAdminRoleOrReadOnly,
@@ -64,6 +69,8 @@ from core.permissions import (
 )
 from core.private_media import local_file_response
 from core.selectors import get_or_not_found
+
+MAX_OPENINGS_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024  # Multipart fields and framing.
 
 
 class AccountsPayableViewSet(viewsets.ModelViewSet):
@@ -284,6 +291,14 @@ class CashAccountViewSet(viewsets.ModelViewSet):
 class OpeningsViewSet(viewsets.ViewSet):
     permission_classes = [IsAdminRoleOrReadOnly]
 
+    def _validated_openings_data(
+        self, request: Request, serializer: OpeningsPeriodSerializer
+    ) -> tuple[BusinessEntity, dict[str, Any]]:
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        entity = get_company_entity(request.user.profile.company, data["entity"])
+        return entity, data
+
     def list(self, request: Request) -> Response:
         """GET /finance/openings/?entity=<id> — has_openings false is the 'Set up openings' gate."""
         entity = get_company_entity(
@@ -292,17 +307,33 @@ class OpeningsViewSet(viewsets.ViewSet):
         return Response(get_openings(entity))
 
     def create(self, request: Request) -> Response:
-        serializer = OpeningsWriteSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        entity = get_company_entity(request.user.profile.company, data["entity"])
-        result, created = save_openings(
-            entity,
-            data["period"],
-            data["fresh_start"],
-            data["accounts"],
-            data["lines"],
-            request.user,
+        entity, data = self._validated_openings_data(
+            request, OpeningsWriteSerializer(data=request.data)
+        )
+        result, created = save_openings(entity, data["period"], True, [], {}, request.user)
+        return Response(result, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @action(detail=False, methods=["post"], parser_classes=[MultiPartParser])
+    def upload(self, request: Request) -> Response:
+        try:
+            content_length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        if content_length <= 0:
+            return Response(
+                {"file": "Provide a valid upload content length."},
+                status=status.HTTP_411_LENGTH_REQUIRED,
+            )
+        if content_length > MAX_OPENINGS_REQUEST_BYTES:
+            return Response(
+                {"file": "The upload request exceeds the supported size."},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        entity, data = self._validated_openings_data(
+            request, OpeningsUploadSerializer(data=request.data)
+        )
+        result, created = upload_openings(
+            entity, data["period"], data["file"], data.get("cash_account"), request.user
         )
         return Response(result, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 

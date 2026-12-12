@@ -14,7 +14,6 @@ from apps.finance.models import (
     RecapTransaction,
     Subcategory,
 )
-from apps.finance.services.openings_service import SCALAR_LINES
 from apps.finance.services.recap_service import RULES
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
@@ -267,33 +266,25 @@ class CashAccountSerializer(serializers.ModelSerializer):
         read_only_fields = ["id"]
 
 
-class NamedAmountSerializer(serializers.Serializer):
-    who = serializers.CharField(max_length=255)
-    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
-
-
-class _OpeningAccountSerializer(serializers.Serializer):
-    account = serializers.CharField()
-    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
-
-
-class _OpeningLinesSerializer(serializers.Serializer):
-    loans = NamedAmountSerializer(many=True, required=False)
-    capital = NamedAmountSerializer(many=True, required=False)
-
-    def get_fields(self) -> dict[str, Any]:
-        fields: dict[str, Any] = super().get_fields()
-        for code in SCALAR_LINES:
-            fields[code] = serializers.DecimalField(max_digits=18, decimal_places=2, required=False)
-        return fields
-
-
-class OpeningsWriteSerializer(serializers.Serializer):
+class OpeningsPeriodSerializer(serializers.Serializer):
     entity = serializers.CharField()
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
-    fresh_start = serializers.BooleanField(default=False)
-    accounts = _OpeningAccountSerializer(many=True, required=False, default=list)
-    lines = _OpeningLinesSerializer(required=False, default=dict)
+
+
+class OpeningsWriteSerializer(OpeningsPeriodSerializer):
+    fresh_start = serializers.BooleanField()
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs["fresh_start"] or self.initial_data.keys() & {"accounts", "lines"}:
+            raise serializers.ValidationError(
+                {"fresh_start": "Confirm a fresh start or upload the previous workbook."}
+            )
+        return attrs
+
+
+class OpeningsUploadSerializer(OpeningsPeriodSerializer):
+    file = serializers.FileField()
+    cash_account = serializers.CharField(required=False)
 
 
 class SubcategorySerializer(serializers.ModelSerializer):
