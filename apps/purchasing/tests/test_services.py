@@ -2031,6 +2031,29 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         self.assertEqual(len(result["valid"]), 1)
         self.assertIsNone(result["valid"][0]["discounted_price"])
 
+    def test_preview_rejects_invalid_discounts_and_keeps_valid_rows(self) -> None:
+        headers = ["variant_code", "unit_price", "discounted_price"]
+        rows = [
+            ["EXISTING-SKU", "20", "25"],
+            ["EXISTING-SKU", "20", "0"],
+            ["EXISTING-SKU", "20", "invalid"],
+            ["EXISTING-SKU", "20", "15.50"],
+        ]
+
+        result = self.service.parse_excel_preview(self._build_workbook(headers, rows), self.company)
+
+        self.assertEqual(
+            result["errors"],
+            [
+                {"row": 2, "message": "discounted_price must be less than unit_price"},
+                {"row": 3, "message": "discounted_price must be greater than zero"},
+                {"row": 4, "message": "discounted_price 'invalid' is not a valid number"},
+            ],
+        )
+        self.assertEqual([row["row"] for row in result["valid"]], [5])
+        self.assertEqual(result["valid"][0]["variant_id"], str(self.product_variant.id))
+        self.assertEqual(Decimal(result["valid"][0]["discounted_price"]), Decimal("15.50"))
+
     def test_new_category_code_not_in_db_passes_through(self):
         headers = ["product_name", "category_code", "unit_price", "supplier_link"]
         rows = [["New Cat Product", "DOES-NOT-EXIST", "10000", "https://shop.com/x"]]
@@ -2775,6 +2798,39 @@ class TestStatelessSourcingService(TestCase):
             po=self.po, supplier_id=str(self.supplier.id), rows=rows
         )
         self.assertEqual(len(result["added"]), 1)
+
+    def test_import_matches_sku_only_row_and_skips_unrelated_unmatched_sku(self) -> None:
+        product = ProductFactory(company=self.company, category=self.category, sku_code="SKU-100")
+        ProductVariantFactory(
+            product=product, company=self.company, sku_variant_code="SKU-100-BLUE"
+        )
+        variant = ProductVariantFactory(
+            product=product, company=self.company, sku_variant_code="SKU-100-RED"
+        )
+        rows = [
+            {
+                "variant_code": "SKU-100-RED",
+                "category_id": str(self.category.id),
+                "unit_price": "10",
+            },
+            {"variant_code": "SKU-200-GREEN", "unit_price": "15"},
+        ]
+
+        result = self.service.import_and_add(
+            po=self.po, supplier_id=str(self.supplier.id), rows=rows
+        )
+
+        self.assertEqual(len(result["added"]), 1)
+        self.assertEqual(result["sku_conflicts"], [])
+        self.assertEqual([row["reason"] for row in result["skipped"]], ["No category assigned"])
+        detail = PurchaseOrderDetail.objects.get(purchase_order=self.po)
+        self.assertEqual(detail.product_variant, variant)
+        self.assertFalse(Product.objects.filter(company=self.company, sku_code="SKU-200").exists())
+        self.assertFalse(
+            ProductVariant.objects.filter(
+                company=self.company, sku_variant_code="SKU-200-GREEN"
+            ).exists()
+        )
 
     # ---- import_and_add: Track B (without variant_code) ----
 
