@@ -125,7 +125,7 @@ class TestShopeeClientBuildUrl(TestCase):
         self.assertIn("sign", qs)
 
 
-class TestShopeeClientGet(TestCase):
+class TestShopeeClientRequests(TestCase):
     """get() raises ShopeeAPIError on failure responses."""
 
     def setUp(self):
@@ -171,6 +171,36 @@ class TestShopeeClientGet(TestCase):
 
         result = self.client.get("/api/v2/test")
         self.assertEqual(result, {"data": "value"})
+
+    @patch("requests.post")
+    def test_stock_update_reports_http_and_shopee_failures(self, mock_post: MagicMock) -> None:
+        for code, error, message, body in (
+            (503, "HTTP_ERROR", "Service unavailable", {}),
+            (
+                200,
+                "error_stock",
+                "Stock update rejected",
+                {"error": "error_stock", "message": "Stock update rejected"},
+            ),
+        ):
+            with self.subTest(status_code=code):
+                response = mock_post.return_value
+                response.status_code = code
+                response.text = message
+                response.json.return_value = body
+
+                with self.assertRaises(ShopeeAPIError) as caught:
+                    self.client.update_stock(123, [{"model_id": 456, "normal_stock": 8}])
+
+                self.assertEqual(caught.exception.status_code, code)
+                self.assertEqual(caught.exception.error_code, error)
+                self.assertEqual(caught.exception.message, message)
+
+    @patch("requests.post", side_effect=requests.Timeout("Shopee timed out"))
+    def test_stock_update_propagates_transport_timeout(self, mock_post: MagicMock) -> None:
+        with self.assertRaisesRegex(requests.Timeout, "Shopee timed out"):
+            self.client.update_stock(123, [{"model_id": 456, "normal_stock": 8}])
+        mock_post.assert_called_once()
 
 
 class TestShopeeClientRefreshToken(TestCase):
@@ -241,12 +271,36 @@ class TestShopeeClientAutoRefresh(TestCase):
         self.client._ensure_token_fresh()
         mock_refresh.assert_called_once()
 
-    @patch.object(ShopeeClient, "refresh_access_token", return_value=False)
-    def test_raises_auth_error_when_refresh_fails(self, mock_refresh: MagicMock) -> None:
-        self.shop.token_expires_at = timezone.now() + timedelta(minutes=5)
-        with self.assertRaises(ShopeeAuthError):
-            self.client._ensure_token_fresh()
-        mock_refresh.assert_called_once()
+    @patch("requests.get")
+    @patch("requests.post")
+    def test_order_sync_stops_and_keeps_credentials_when_refresh_fails(
+        self, mock_post: MagicMock, mock_get: MagicMock
+    ) -> None:
+        expiry = timezone.now() - timedelta(minutes=5)
+        shop = ShopeeShopFactory(
+            access_token="original-access",
+            refresh_token="original-refresh",
+            token_expires_at=expiry,
+        )
+        mock_post.return_value.json.return_value = {
+            "error": "auth_failure",
+            "message": "Invalid refresh token",
+        }
+
+        with self.assertRaises(ShopeeAuthError) as caught:
+            ShopeeClient(shop).get_order_list(time_from=1700000000, time_to=1700003600)
+
+        self.assertEqual(caught.exception.status_code, 401)
+        self.assertEqual(caught.exception.error_code, "TOKEN_EXPIRED")
+        mock_post.assert_called_once()
+        self.assertEqual(
+            urlparse(mock_post.call_args.args[0]).path, "/api/v2/auth/access_token/get"
+        )
+        mock_get.assert_not_called()
+        shop.refresh_from_db()
+        self.assertEqual(shop.access_token, "original-access")
+        self.assertEqual(shop.refresh_token, "original-refresh")
+        self.assertEqual(shop.token_expires_at, expiry)
 
     @patch.object(ShopeeClient, "refresh_access_token")
     def test_no_refresh_when_token_is_fresh(self, mock_refresh: MagicMock) -> None:

@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.utils import timezone
@@ -7,9 +8,10 @@ from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
-from apps.sales.models import SalesOrder, SalesOrderItem
+from apps.sales.models import SalesOrder, SalesOrderItem, SalesReturn
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory, SalesReturnFactory
 from core.factories import CompanyFactory, WarehouseFactory
+from core.utils import generate_ulid
 
 
 class SalesOrderAPITest(APITestCase):
@@ -132,6 +134,88 @@ class SalesOrderAPITest(APITestCase):
 
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 100)
+
+    def test_receiving_return_restores_inventory_only_once(self) -> None:
+        order = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
+        item = SalesOrderItemFactory(
+            sales_order=order, product_variant=self.product_variant, quantity=5
+        )
+        confirmation = self.client.post(f"/sales-orders/{order.id}/confirm/")
+        self.assertEqual(confirmation.status_code, status.HTTP_200_OK)
+        order.refresh_from_db()
+
+        created = self.client.post(
+            "/sales-returns/",
+            {
+                "sales_order_id": str(order.id),
+                "reason": "Defective",
+                "refund_amount": "200000.00",
+                "items": [{"sales_order_item_id": str(item.id), "quantity": 2}],
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(created.data["sales_order"], order.order_number)
+        self.assertEqual(created.data["status"], SalesReturn.ReturnStatus.REQUESTED)
+        self.assertEqual(Decimal(created.data["refund_amount"]), Decimal("200000.00"))
+        self.assertEqual(Decimal(created.data["items"][0]["quantity"]), Decimal("2"))
+        return_url = f"/sales-returns/{created.data['id']}/"
+
+        early_receive = self.client.post(f"{return_url}receive/")
+        self.assertEqual(early_receive.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Return must be APPROVED", early_receive.data["error"])
+        self.assertEqual(
+            self.client.get(return_url).data["status"], SalesReturn.ReturnStatus.REQUESTED
+        )
+        self.pvw.refresh_from_db()
+        self.assertEqual(Decimal(self.pvw.physical_qty), Decimal("95"))
+
+        approved = self.client.patch(
+            return_url, {"status": SalesReturn.ReturnStatus.APPROVED}, format="json"
+        )
+        self.assertEqual(approved.status_code, status.HTTP_200_OK)
+        received = self.client.post(f"{return_url}receive/")
+        self.assertEqual(received.status_code, status.HTTP_200_OK)
+        self.assertEqual(received.data["status"], SalesReturn.ReturnStatus.RECEIVED)
+        self.assertIsNotNone(received.data["return_date"])
+        self.assertEqual(
+            Decimal(received.data["items"][0]["reversed_cogs_total"]), Decimal("100000")
+        )
+        self.pvw.refresh_from_db()
+        self.assertEqual(Decimal(self.pvw.physical_qty), Decimal("97"))
+
+        duplicate = self.client.post(f"{return_url}receive/")
+        self.assertEqual(duplicate.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("already been received", duplicate.data["error"])
+        self.assertEqual(self.client.get(return_url).data, received.data)
+        self.pvw.refresh_from_db()
+        self.assertEqual(Decimal(self.pvw.physical_qty), Decimal("97"))
+
+    def test_create_return_rejects_missing_order_and_excess_quantity(self) -> None:
+        order = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
+        item = SalesOrderItemFactory(
+            sales_order=order, product_variant=self.product_variant, quantity=5
+        )
+
+        for order_id, code, error in (
+            (str(generate_ulid()), status.HTTP_404_NOT_FOUND, "Sales order not found."),
+            (str(order.id), status.HTTP_400_BAD_REQUEST, "exceeds maximum returnable (5)"),
+        ):
+            with self.subTest(order_id=order_id):
+                response = self.client.post(
+                    "/sales-returns/",
+                    {
+                        "sales_order_id": order_id,
+                        "items": [{"sales_order_item_id": str(item.id), "quantity": 6}],
+                    },
+                    format="json",
+                )
+                self.assertEqual(response.status_code, code)
+                self.assertIn(error, response.data["error"])
+
+        self.assertEqual(self.client.get("/sales-returns/").data["results"], [])
+        self.pvw.refresh_from_db()
+        self.assertEqual(Decimal(self.pvw.physical_qty), Decimal("100"))
 
 
 class CompanyScopedViewsTest(APITestCase):

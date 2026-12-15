@@ -1304,6 +1304,9 @@ class DimensionImageAPITest(APITestCase):
             product=self.product, dim_key="Warna", dim_value="White"
         )
         self.assertEqual(updated.pk, original_pk)
+        self.assertEqual(response.data["id"], str(original_pk))
+        with updated.photo.open("rb") as saved_photo:
+            self.assertEqual(saved_photo.read(), b"newdata")
 
     def test_dimension_image_delete_removes_record(self):
         ProductDimensionImageFactory(product=self.product, dim_key="Warna", dim_value="White")
@@ -1427,17 +1430,31 @@ class DimensionImageAPITest(APITestCase):
         self.assertIn("dim_key=Warna", photo_url)
         self.assertIn("dim_value=White", photo_url)
 
-    def test_changing_dim1_key_removes_orphan_dimension_images(self):
-        ProductDimensionImageFactory(product=self.product, dim_key="Warna", dim_value="White")
-        self.assertEqual(
-            ProductDimensionImage.objects.filter(product=self.product, dim_key="Warna").count(), 1
+    def test_changing_dimension_keys_removes_orphans_only_for_the_edited_product(self) -> None:
+        product = ProductFactory(
+            category=self.category, company=self.company, dim1_key="Warna", dim2_key="Size"
         )
-        url = f"/product/{self.product.id}/"
+        ProductDimensionImageFactory(product=product, dim_key="Warna", dim_value="White")
+        ProductDimensionImageFactory(product=product, dim_key="Size", dim_value="Small")
+        other_image = ProductDimensionImageFactory(
+            product=ProductFactory(company=self.company, dim2_key="Size"),
+            dim_key="Size",
+            dim_value="Small",
+        )
+        url = f"/product/{product.id}/"
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.patch(url, {"dim1_key": "Color"}, format="json")
+            response = self.client.patch(
+                url, {"dim1_key": "Color", "dim2_key": "Length"}, format="json"
+            )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get(url).data["dimension_images"], [])
+        other_detail = self.client.get(f"/product/{other_image.product.id}/")
         self.assertEqual(
-            ProductDimensionImage.objects.filter(product=self.product, dim_key="Warna").count(), 0
+            [
+                (image["dim_key"], image["dim_value"])
+                for image in other_detail.data["dimension_images"]
+            ],
+            [("Size", "Small")],
         )
 
 
