@@ -87,6 +87,24 @@ class SalesOrderServiceTest(TestCase):
         with self.assertRaises(ValidationError):
             self.service.confirm_order(so)
 
+    def test_confirm_order_without_stock_in_order_warehouse_preserves_stock_and_cogs(self) -> None:
+        so = SalesOrderFactory(
+            warehouse=WarehouseFactory(company=self.company), company=self.company
+        )
+        item = SalesOrderItemFactory(sales_order=so, product_variant=self.variant, quantity=5)
+
+        with self.assertRaisesMessage(ValidationError, "No stock record found for variant"):
+            self.service.confirm_order(so)
+
+        so.refresh_from_db()
+        self.pvw.refresh_from_db()
+        self.cogs_layer.refresh_from_db()
+        self.assertEqual(so.status, SalesOrder.OrderStatus.PENDING)
+        self.assertEqual(self.pvw.physical_qty, 100)
+        self.assertEqual(self.cogs_layer.remaining_qty, 100)
+        self.assertFalse(item.cogs_details.exists())
+        self.assertFalse(StockMovement.objects.filter(reference_number=so.order_number).exists())
+
     def test_confirm_order_consumes_fifo_cogs(self):
         so = self._create_so_with_items(5)
         self.service.confirm_order(so)
@@ -98,10 +116,19 @@ class SalesOrderServiceTest(TestCase):
         self.assertEqual(item.actual_cogs_per_unit, 50000)
         self.assertEqual(item.actual_cogs_total, 250000)
 
-    def test_cancel_confirmed_order_reverses_stock_and_cogs(self):
+    def test_order_status_updates_consume_and_restore_stock_and_cogs(self) -> None:
         so = self._create_so_with_items(5)
-        self.service.confirm_order(so)
-        self.service.cancel_order(so)
+
+        so = self.service.update_sales_order(so, {"status": SalesOrder.OrderStatus.CONFIRMED})
+        self.assertEqual(so.status, SalesOrder.OrderStatus.CONFIRMED)
+        self.pvw.refresh_from_db()
+        self.cogs_layer.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 95)
+        self.assertEqual(self.cogs_layer.remaining_qty, 95)
+
+        so = self.service.update_sales_order(so, {"status": SalesOrder.OrderStatus.CANCELLED})
+        so.refresh_from_db()
+        self.assertEqual(so.status, SalesOrder.OrderStatus.CANCELLED)
 
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 100)
@@ -111,6 +138,15 @@ class SalesOrderServiceTest(TestCase):
 
         self.variant.refresh_from_db()
         self.assertEqual(self.variant.total_available_qty, 100)
+        self.assertCountEqual(
+            StockMovement.objects.filter(reference_number=so.order_number).values_list(
+                "movement_type", "balance_before", "balance_after"
+            ),
+            [
+                (StockMovement.MovementType.OUTBOUND, 100, 95),
+                (StockMovement.MovementType.RETURN, 95, 100),
+            ],
+        )
 
     def test_cancel_pending_order_no_stock_change(self):
         so = self._create_so_with_items(5)

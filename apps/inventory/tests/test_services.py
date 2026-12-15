@@ -1506,6 +1506,43 @@ class EdgeCaseInventoryTests(TestCase):
         self.product_variant = ProductVariantFactory(product=self.product)
         self.service = InventoryService()
 
+    def test_purchase_and_inbound_record_incoming_and_physical_stock(self) -> None:
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            company=self.company,
+            physical_qty=2,
+            incoming_qty=4,
+        )
+
+        self.service.record_single_stock_movement(
+            variant_id=self.product_variant.id,
+            warehouse_id=self.warehouse.id,
+            qty=5,
+            movement_type=StockMovement.MovementType.PURCHASE,
+        )
+        stock.refresh_from_db()
+        self.assertEqual(stock.incoming_qty, 9)
+        self.assertEqual(stock.physical_qty, 2)
+
+        self.service.record_single_stock_movement(
+            variant_id=self.product_variant.id,
+            warehouse_id=self.warehouse.id,
+            qty=3,
+            movement_type=StockMovement.MovementType.INBOUND,
+        )
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 5)
+        self.assertEqual(stock.incoming_qty, 9)
+        movement = StockMovement.objects.get(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            movement_type=StockMovement.MovementType.INBOUND,
+        )
+        self.assertEqual(
+            (movement.quantity, movement.balance_before, movement.balance_after), (3, 2, 5)
+        )
+
     # Fix 2: Negative stock guard
     def test_outbound_insufficient_stock_raises_error(self):
         from apps.inventory.models import StockMovement
