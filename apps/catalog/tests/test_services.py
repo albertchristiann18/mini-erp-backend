@@ -1,6 +1,8 @@
+from decimal import Decimal
+
 from django.test import TestCase
 
-from apps.catalog.models import Product
+from apps.catalog.models import Product, ProductVariant
 from apps.catalog.services.product_service import (
     PhotoSource,
     ProductService,
@@ -51,6 +53,78 @@ class ProductPhotoSelectionTest(TestCase):
         self.assertEqual(
             select_variant_cover(variant), (first.image, PhotoSource.GALLERY, str(first.id))
         )
+
+
+class SaveVariantsServiceTest(TestCase):
+    def test_reconciles_variants_only_within_the_target_product_and_company(self) -> None:
+        product = ProductFactory()
+        owned = ProductVariantFactory(product=product, is_active=False)
+        stale = ProductVariantFactory(product=product)
+        sibling = ProductVariantFactory(product=ProductFactory(company=product.company))
+        foreign = ProductVariantFactory()
+
+        result = ProductService().save_variants(
+            str(product.id),
+            str(product.company.id),
+            {"Color": ["Red", "Blue", "Green"]},
+            [
+                {
+                    "id": str(owned.id),
+                    "variant_values": {"Color": "Red"},
+                    "sku_variant_code": "RED-SKU",
+                    "base_price": Decimal("10.25"),
+                },
+                {
+                    "id": str(sibling.id),
+                    "variant_values": {"Color": "Blue"},
+                    "sku_variant_code": "BLUE-SKU",
+                    "base_price": Decimal("20.00"),
+                },
+                {
+                    "id": str(foreign.id),
+                    "variant_values": {"Color": "Green"},
+                    "sku_variant_code": "GREEN-SKU",
+                    "base_price": Decimal("30.00"),
+                },
+            ],
+        )
+
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["created"], 2)
+        self.assertEqual(result["deactivated"], [str(stale.id)])
+        owned.refresh_from_db()
+        self.assertEqual(owned.name, "Red")
+        self.assertEqual(owned.sku_variant_code, "RED-SKU")
+        self.assertEqual(owned.base_price, Decimal("10.25"))
+        self.assertEqual(
+            set(product.variants.filter(is_active=True).values_list("sku_variant_code", "company")),
+            {
+                ("RED-SKU", product.company.id),
+                ("BLUE-SKU", product.company.id),
+                ("GREEN-SKU", product.company.id),
+            },
+        )
+        untouched_variants = ProductVariant.objects.in_bulk([sibling.id, foreign.id])
+        for unowned in (sibling, foreign):
+            with self.subTest(variant_id=unowned.id):
+                persisted = untouched_variants[unowned.id]
+                self.assertEqual(
+                    (persisted.name, persisted.sku_variant_code, persisted.base_price),
+                    (unowned.name, unowned.sku_variant_code, unowned.base_price),
+                )
+                self.assertTrue(persisted.is_active)
+
+    def test_rejects_reconciliation_of_another_companys_product(self) -> None:
+        product = ProductFactory(variant_options={"Color": ["Red"]})
+        company = CompanyFactory()
+
+        with self.assertRaises(Product.DoesNotExist):
+            ProductService().save_variants(
+                str(product.id), str(company.id), {"Color": ["Blue"]}, []
+            )
+
+        product.refresh_from_db()
+        self.assertEqual(product.variant_options, {"Color": ["Red"]})
 
 
 class SupplierLinkTest(TestCase):
