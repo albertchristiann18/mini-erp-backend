@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Any
 
 from django.db.models import F, Sum
+from django.db.models.functions import Coalesce
 
 from apps.catalog.models import ProductVariant
 from apps.finance.models import AccountsPayable, AccountsReceivable, PaymentRecord
@@ -64,7 +65,9 @@ class ReportService:
             ProductCogs.objects.filter(
                 product_variant__product__company_id=company_id,
                 remaining_qty__gt=0,
-            ).aggregate(total=Sum(F("remaining_qty") * F("cogs_amount")))["total"]
+            ).aggregate(
+                total=Sum(Coalesce("remaining_cost", F("remaining_qty") * F("cogs_amount")))
+            )["total"]
             or 0
         )
 

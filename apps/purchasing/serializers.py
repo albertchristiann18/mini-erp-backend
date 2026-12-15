@@ -128,6 +128,7 @@ class PurchaseOrderDetailSerializer(serializers.ModelSerializer):
             "variant_values",
             "ordered_qty",
             "received_qty",
+            "received_date",
             "updated_qty",
             "unit_price_foreign",
             "unit_price_base",
@@ -280,6 +281,7 @@ class PurchaseOrderListSerializer(serializers.ModelSerializer):
     shipping_per_qty = serializers.SerializerMethodField()
     delivery_fee_idr = serializers.SerializerMethodField()
     supplier_id = serializers.CharField(source="supplier.id", read_only=True, allow_null=True)
+    buying_entity_id = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta:
         model = PurchaseOrder
@@ -289,6 +291,7 @@ class PurchaseOrderListSerializer(serializers.ModelSerializer):
             "status",
             "warehouse_name",
             "company_name",
+            "buying_entity_id",
             "supplier_name",
             "supplier_id",
             "invoice_number",
@@ -334,6 +337,7 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
     order_details = PurchaseOrderDetailSerializer(many=True, write_only=True, required=True)
     warehouse_id = serializers.CharField(write_only=True)
     company_id = serializers.CharField(write_only=True)
+    buying_entity_id = serializers.CharField(required=False, allow_null=True)
     supplier_id = serializers.CharField(required=False, allow_null=True, write_only=True)
 
     class Meta:
@@ -342,6 +346,7 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
             "purchase_order_number",
             "warehouse_id",
             "company_id",
+            "buying_entity_id",
             "supplier_id",
             "supplier_name",
             "forwarder_name",
@@ -466,9 +471,14 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
 
         warehouse = Warehouse.objects.get(id=warehouse_id)
         company = Company.objects.get(id=company_id)
+        buying_entity = PurchaseOrderService.resolve_buying_entity(
+            company, validated_data.pop("buying_entity_id", None)
+        )
 
         validated_data.setdefault("status", PurchaseOrder.POStatus.DRAFT)
-        po = PurchaseOrder.objects.create(warehouse=warehouse, company=company, **validated_data)
+        po = PurchaseOrder.objects.create(
+            warehouse=warehouse, company=company, buying_entity=buying_entity, **validated_data
+        )
 
         if order_details_data:
             for detail_data in order_details_data:
@@ -499,6 +509,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
 
     order_details = PurchaseOrderDetailSerializer(many=True, required=False)
     warehouse_id = serializers.CharField(write_only=True, required=False)
+    buying_entity_id = serializers.CharField(required=False, allow_null=True)
     supplier_id = serializers.CharField(required=False, allow_null=True, write_only=True)
 
     class Meta:
@@ -507,6 +518,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "purchase_order_number",
             "status",
             "warehouse_id",
+            "buying_entity_id",
             "supplier_id",
             "supplier_name",
             "forwarder_name",
@@ -520,6 +532,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "weight",
             "shipping_fee_per_cbm",
             "shipping_fee",
+            "actual_shipping_fee",
             "total_ordered_qty",
             "total_received_qty",
             "total_item_amount",
@@ -617,7 +630,15 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
 
         locked_violations = []
         for field, value in attrs.items():
-            if field in ("status", "order_details", "warehouse_id", "_purchase_order", "supplier"):
+            if field in (
+                "status",
+                "order_details",
+                "warehouse_id",
+                "_purchase_order",
+                "supplier",
+                "actual_shipping_fee",
+                "buying_entity_id",
+            ):
                 continue
             if value is not None and field not in editable_header_set:
                 locked_violations.append(field)
@@ -655,9 +676,27 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             PurchaseOrder.POStatus.DELIVERED,
             None,
         ) or (
-            current_status == PurchaseOrder.POStatus.DELIVERED
+            current_status in (PurchaseOrder.POStatus.DELIVERED, PurchaseOrder.POStatus.COMPLETED)
             and new_status == PurchaseOrder.POStatus.COMPLETED
         )
+
+        if current_status == PurchaseOrder.POStatus.COMPLETED:
+            submitted = {
+                str(item.get("id")): item["received_qty"]
+                for item in order_details
+                if "received_qty" in item
+            }
+            if submitted:
+                persisted = {
+                    str(detail_id): quantity
+                    for detail_id, quantity in self.instance.order_details.values_list(
+                        "id", "received_qty"
+                    )
+                }
+                if any(persisted.get(detail_id) != qty for detail_id, qty in submitted.items()):
+                    raise serializers.ValidationError(
+                        {"order_details": "Cannot change received_qty on a completed PO."}
+                    )
 
         if not received_qty_transition_allowed:
             order_details = attrs.get("order_details", [])
@@ -938,6 +977,7 @@ class PurchaseOrderReadSerializer(serializers.ModelSerializer):
     next_status = serializers.SerializerMethodField()
     editable_fields = serializers.SerializerMethodField()
     supplier_id = serializers.CharField(source="supplier.id", read_only=True, allow_null=True)
+    buying_entity_id = serializers.CharField(read_only=True, allow_null=True)
 
     def to_representation(self, instance: PurchaseOrder) -> dict[str, Any]:
         ret: dict[str, Any] = super().to_representation(instance)
@@ -971,6 +1011,7 @@ class PurchaseOrderReadSerializer(serializers.ModelSerializer):
             "status",
             "warehouse_name",
             "company_name",
+            "buying_entity_id",
             "supplier_name",
             "supplier_id",
             "forwarder_name",
@@ -984,6 +1025,7 @@ class PurchaseOrderReadSerializer(serializers.ModelSerializer):
             "weight",
             "shipping_fee_per_cbm",
             "shipping_fee",
+            "actual_shipping_fee",
             "total_ordered_qty",
             "total_received_qty",
             "total_item_amount",

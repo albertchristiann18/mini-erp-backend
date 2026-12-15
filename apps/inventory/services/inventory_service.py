@@ -1,12 +1,13 @@
 import logging
 from calendar import monthrange
-from datetime import date
+from collections import Counter, defaultdict
+from datetime import date, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Case, F, OuterRef, Prefetch, Q, Subquery, Sum, When
+from django.db.models import Case, Count, F, OuterRef, Prefetch, Q, QuerySet, Subquery, Sum, When
 from django.db.models.functions import Abs, Coalesce
 from django.utils import timezone
 from django_ulid.models import ULIDField
@@ -14,12 +15,31 @@ from django_ulid.models import ULIDField
 logger = logging.getLogger(__name__)
 
 from apps.catalog.models import ProductVariant
+from apps.finance.models import PeriodClose
+from apps.finance.services.period_service import (
+    COMPANY_TZ,
+    PeriodClosed,
+    assert_period_open,
+    closed_period_q,
+    period_for,
+)
 from apps.inventory.models import (
+    MAX_ADJUSTMENT_NOTE_LENGTH,
+    MAX_STOCK_QUANTITY,
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
 )
-from apps.purchasing.models import PurchaseOrder
+from apps.marketplace.models import BusinessEntity
+from apps.purchasing.models import (
+    PurchaseOrder,
+    PurchaseOrderDetail,
+    PurchaseOrderFreightAdjustment,
+)
+from core.models import Company
+
+PO_FEE_FIELDS = ("allocated_shipping_fee", "allocated_delivery_fee", "allocated_commission_fee")
+MAX_PO_LAYER_VALUE = Decimal("9999999999999999.99")
 
 
 def allocate_largest_remainder(total: int, weights: list[Decimal]) -> list[int]:
@@ -339,6 +359,9 @@ class InventoryService:
                     balance_after=balance_after,
                     reference_number=reference_number or "",
                     note=item.get("note"),
+                    reason=item.get("reason", ""),
+                    inventory_value=item.get("inventory_value"),
+                    valuation_by_entity=item.get("valuation_by_entity", []),
                 )
             )
 
@@ -357,15 +380,8 @@ class InventoryService:
         - ProductVariantWarehouse.incoming_qty += ordered_qty
         - ProductVariant.total_incoming_qty += ordered_qty
 
-        For INBOUND (DELIVERED) - first time (already_processed == 0):
-        - ProductVariantWarehouse.incoming_qty -= remaining_qty (ordered_qty - received_qty)
-        - ProductVariantWarehouse.physical_qty += received_qty
-        - ProductVariant.total_incoming_qty -= remaining_qty
-        - ProductVariant.total_available_qty += received_qty
-
-        For INBOUND (DELIVERED) - subsequent (already_processed > 0):
-        - ProductVariantWarehouse.physical_qty += qty_diff
-        - ProductVariant.total_available_qty += qty_diff
+        For INBOUND (DELIVERED), apply the difference between the submitted and processed
+        receipt quantities. Incoming changes are capped to this PO's outstanding units.
 
         Args:
             po: PurchaseOrder instance (must have warehouse.id attribute)
@@ -375,11 +391,13 @@ class InventoryService:
         if not data:
             return
 
+        if getattr(po.warehouse, "company_id") != po.company.pk:
+            raise ValidationError("Warehouse does not belong to this company.")
         product_variant_ids = [item.get("product_variant_id") for item in data]
         product_variants = list(
             ProductVariant.objects.select_for_update()
             .only("id", "total_incoming_qty", "total_available_qty", "company_id", "udate")
-            .filter(id__in=product_variant_ids)
+            .filter(id__in=product_variant_ids, company=po.company)
         )
         product_variant_warehouses = list(
             ProductVariantWarehouse.objects.select_for_update()
@@ -392,7 +410,9 @@ class InventoryService:
                 "company_id",
                 "udate",
             )
-            .filter(product_variant__in=product_variants, warehouse_id=po.warehouse.id)
+            .filter(
+                product_variant__in=product_variants, warehouse=po.warehouse, company=po.company
+            )
         )
 
         map_product_variant = {str(pv.id): pv for pv in product_variants}
@@ -413,10 +433,12 @@ class InventoryService:
             received_qty = item.get("received_qty", 0)
             already_processed = item.get("updated_qty", 0) or 0
             qty_diff = received_qty - already_processed
+            if new_status == PurchaseOrder.POStatus.DELIVERED and not qty_diff:
+                continue
 
             pv = map_product_variant.get(str(product_variant_id))
             if not pv:
-                raise ValidationError(f"ProductVariant with id {product_variant_id} not found")
+                raise ValidationError("A product variant does not belong to this company.")
 
             pvw = map_product_warehouse.get(str(product_variant_id))
             created_pvw = False
@@ -429,6 +451,7 @@ class InventoryService:
                     physical_qty=0,
                 )
                 new_pvws.append(pvw)
+                map_product_warehouse[str(product_variant_id)] = pvw
                 created_pvw = True
             else:
                 update_pvws.append(pvw)
@@ -451,77 +474,62 @@ class InventoryService:
                 )
 
             elif new_status == PurchaseOrder.POStatus.DELIVERED:
-                if already_processed == 0:
-                    pvw.incoming_qty = max(0, pvw.incoming_qty - received_qty)
-                    pvw.physical_qty += received_qty
-                    if not created_pvw:
-                        update_fields_pvw.update(["incoming_qty", "physical_qty"])
-
-                    if pv.total_incoming_qty is None or pv.total_incoming_qty == 0:
-                        pv.total_incoming_qty = max(0, pvw.incoming_qty)
-                    else:
-                        pv.total_incoming_qty = max(0, pv.total_incoming_qty - received_qty)
-                    pv.total_available_qty += received_qty
-                    update_fields_pv.update(["total_incoming_qty", "total_available_qty"])
-
+                if pvw.physical_qty + qty_diff < 0:
+                    raise ValidationError(
+                        f"Cannot decrease received_qty for {pv}: physical stock is insufficient."
+                    )
+                physical_before = pvw.physical_qty
+                incoming_before = pvw.incoming_qty
+                outstanding_change = max(0, ordered_qty - received_qty) - max(
+                    0, ordered_qty - already_processed
+                )
+                pvw.incoming_qty = max(0, incoming_before + outstanding_change)
+                pvw.physical_qty += qty_diff
+                incoming_change = pvw.incoming_qty - incoming_before
+                if not created_pvw:
+                    update_fields_pvw.update(["incoming_qty", "physical_qty"])
+                pv.total_incoming_qty = (
+                    max(0, pv.total_incoming_qty + incoming_change)
+                    if pv.total_incoming_qty
+                    else pvw.incoming_qty
+                )
+                pv.total_available_qty += qty_diff
+                update_fields_pv.update(["total_incoming_qty", "total_available_qty"])
+                if incoming_change:
                     movements.append(
                         {
                             "product_variant_id": product_variant_id,
-                            "qty": ordered_qty,
+                            "qty": incoming_change,
                             "field_change": "incoming_qty",
-                            "qty_before": pvw.incoming_qty + ordered_qty,
+                            "qty_before": incoming_before,
                             "note": item.get("note"),
                         }
                     )
-                    movements.append(
-                        {
-                            "product_variant_id": product_variant_id,
-                            "qty": received_qty,
-                            "field_change": "physical_qty",
-                            "qty_before": pvw.physical_qty - received_qty,
-                            "note": item.get("note"),
-                        }
-                    )
-                else:
-                    if qty_diff != 0:
-                        pvw.physical_qty += qty_diff
-                        update_fields_pvw.add("physical_qty")
-
-                        pv.total_available_qty += qty_diff
-                        update_fields_pv.add("total_available_qty")
-
-                        movements.append(
-                            {
-                                "product_variant_id": product_variant_id,
-                                "qty": qty_diff,
-                                "field_change": "physical_qty",
-                                "qty_before": pvw.physical_qty - qty_diff,
-                                "note": item.get("note"),
-                            }
-                        )
-
-                        incoming_adjustment = already_processed - received_qty
-                        if incoming_adjustment != 0:
-                            pvw.incoming_qty += incoming_adjustment
-                            update_fields_pvw.add("incoming_qty")
-
-                            pv.total_incoming_qty += incoming_adjustment
-                            update_fields_pv.add("total_incoming_qty")
+                movements.append(
+                    {
+                        "product_variant_id": product_variant_id,
+                        "qty": qty_diff,
+                        "field_change": "physical_qty",
+                        "qty_before": physical_before,
+                        "note": item.get("note"),
+                    }
+                )
 
             elif new_status == PurchaseOrder.POStatus.COMPLETED:
                 remaining_qty = (item.get("ordered_qty") or 0) - (item.get("received_qty") or 0)
                 if remaining_qty > 0 and pvw.incoming_qty > 0:
                     incoming_qty_before = pvw.incoming_qty
-                    pvw.incoming_qty = max(0, pvw.incoming_qty - remaining_qty)
+                    incoming_change = min(incoming_qty_before, remaining_qty)
+                    pvw.incoming_qty -= incoming_change
                     update_fields_pvw.add("incoming_qty")
 
-                    pv.total_incoming_qty = max(0, pv.total_incoming_qty - remaining_qty)
+                    pv.total_incoming_qty = max(0, pv.total_incoming_qty - incoming_change)
                     update_fields_pv.add("total_incoming_qty")
 
                     movements.append(
                         {
                             "product_variant_id": product_variant_id,
-                            "qty": remaining_qty,
+                            "qty": -incoming_change,
                             "field_change": "incoming_qty",
                             "qty_before": incoming_qty_before,
                             "note": item.get("note"),
@@ -559,12 +567,39 @@ class InventoryService:
                 update_pv, fields=list(update_fields_pv), batch_size=100
             )
 
+    @staticmethod
+    def active_variants_with_unit_cost(company: Company) -> QuerySet[ProductVariant]:
+        latest_layer = (
+            ProductCogs.objects.filter(
+                product_variant_id=OuterRef("pk"),
+                company=company,
+                warehouse__company=company,
+                is_active=True,
+                original_qty__gt=0,
+            )
+            .filter(
+                Q(buying_entity__isnull=True)
+                | Q(buying_entity__company=company, buying_entity__brand__company=company)
+            )
+            .order_by("-transaction_date", "-cdate", "-pk")
+        )
+        return ProductVariant.objects.filter(is_active=True, company=company).annotate(
+            latest_layer_unit_cost=Subquery(latest_layer.values("cogs_amount")[:1])
+        )
+
     @transaction.atomic
-    def adjust_stock_batch(self, updates: list[dict], *, company_id: str) -> dict:
+    def adjust_stock_batch(
+        self, updates: list[dict], *, company_id: str, costed: bool = False
+    ) -> dict:
         results: list[dict] = []
         errors: list[dict] = []
-        pvws_to_update: list[ProductVariantWarehouse] = []
+        pvws_to_update: dict[str, ProductVariantWarehouse] = {}
         movements: list[dict] = []
+        layers_by_variant: dict[str, list[ProductCogs]] = defaultdict(list)
+        new_layers: dict[str, ProductCogs] = {}
+        consumed_layers: dict[str, ProductCogs] = {}
+        active_entity_ids: list[str] = []
+        default_entity_id: str | None = None
 
         if not updates:
             return {
@@ -573,8 +608,10 @@ class InventoryService:
                 "summary": {"total": 0, "successful": 0, "failed": 0},
             }
 
-        warehouse_id = updates[0]["warehouse_id"]
-        if any(str(u.get("warehouse_id")) != str(warehouse_id) for u in updates):
+        warehouse_id = updates[0].get("warehouse_id")
+        if not warehouse_id or any(
+            str(u.get("warehouse_id")) != str(warehouse_id) for u in updates
+        ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
 
@@ -583,20 +620,62 @@ class InventoryService:
             product_variant__company_id=company_id,
             warehouse__company_id=company_id,
         )
+        if costed:
+            company_stocks = company_stocks.filter(product_variant__product__company_id=company_id)
+        adjustment_stocks = company_stocks
+        if costed:
+            adjustment_stocks = adjustment_stocks.filter(
+                product_variant__is_active=True,
+                product_variant__product__is_active=True,
+                warehouse__is_active=True,
+            )
         pvws = list(
-            company_stocks.select_for_update()
+            adjustment_stocks.select_for_update()
             .filter(
                 product_variant_id__in=variant_ids,
                 warehouse_id=warehouse_id,
             )
-            .select_related("product_variant", "warehouse")
+            .select_related(
+                "product_variant__product" if costed else "product_variant", "warehouse"
+            )
+            .order_by("product_variant_id")
         )
         pvw_map = {str(pvw.product_variant.id): pvw for pvw in pvws}
+        if costed and pvws:
+            entities = dict(
+                BusinessEntity.objects.filter(
+                    company_id=company_id, brand__company_id=company_id
+                ).values_list("pk", "is_active")
+            )
+            active_entity_ids = [str(entity_id) for entity_id, active in entities.items() if active]
+            if len(active_entity_ids) == 1:
+                default_entity_id = active_entity_ids[0]
+            layers = (
+                ProductCogs.objects.select_for_update(of=("self",))
+                .filter(
+                    company_id=company_id,
+                    warehouse_id=warehouse_id,
+                    product_variant_id__in=pvw_map,
+                )
+                .filter(Q(buying_entity__isnull=True) | Q(buying_entity_id__in=entities))
+                .order_by("product_variant_id", "transaction_date", "cdate", "pk")
+            )
+            for layer in layers:
+                layers_by_variant[str(getattr(layer, "product_variant_id"))].append(layer)
 
+        occurred_at = timezone.now()
+        today = timezone.localdate(occurred_at, timezone=COMPANY_TZ)
         for update in updates:
             variant_id = update.get("variant_id")
-            qty = int(update.get("qty", 0))
+            raw_qty = update.get("qty", 0)
             update_type = update.get("type", "replace")
+            if costed and (
+                type(raw_qty) is not int
+                or not 0 <= raw_qty <= MAX_STOCK_QUANTITY
+                or update_type not in ("add", "min", "set")
+            ):
+                raise ValidationError("Use add, min or set with a nonnegative whole quantity.")
+            qty = int(raw_qty)
 
             pvw = pvw_map.get(str(variant_id))
             if not pvw:
@@ -654,18 +733,123 @@ class InventoryService:
                 )
                 continue
 
-            pvw.physical_qty = new_qty
-            pvws_to_update.append(pvw)
+            delta = new_qty - balance_before
+            movement = {
+                "product_variant_id": variant_id,
+                "qty": delta,
+                "field_change": "physical_qty",
+                "qty_before": balance_before,
+                "note": f"Bulk {update_type}: {qty}",
+            }
+            if costed:
+                if new_qty > MAX_STOCK_QUANTITY or abs(delta) > MAX_STOCK_QUANTITY:
+                    raise ValidationError("The resulting stock quantity is too large.")
 
-            movements.append(
-                {
-                    "product_variant_id": variant_id,
-                    "qty": new_qty - balance_before,
-                    "field_change": "physical_qty",
-                    "qty_before": balance_before,
-                    "note": f"Bulk {update_type}: {qty}",
-                }
-            )
+                note = update.get("note", "")
+                if not isinstance(note, str) or len(note) > MAX_ADJUSTMENT_NOTE_LENGTH:
+                    raise ValidationError("Adjustment notes are too long or are invalid.")
+                reason = update.get("reason")
+                unit_cost = update.get("unit_cost")
+                received_date = update.get("received_date")
+                variant_layers = layers_by_variant[str(variant_id)]
+                valuation: dict[str | None, tuple[int, Decimal]] = {}
+                if delta > 0:
+                    if (
+                        not isinstance(unit_cost, Decimal)
+                        or not unit_cost.is_finite()
+                        or not 0 <= unit_cost < 10**16
+                        or unit_cost != unit_cost.quantize(Decimal("0.01"))
+                    ):
+                        raise ValidationError(
+                            "Enter a nonnegative unit cost with up to two decimals."
+                        )
+                    if reason is not None:
+                        raise ValidationError(
+                            "A reduction reason applies only when stock decreases."
+                        )
+                    entity_id = getattr(pvw.product_variant.product, "business_entity_id")
+                    owner_id = str(entity_id) if entity_id is not None else default_entity_id
+                    if owner_id not in active_entity_ids:
+                        raise ValidationError(
+                            "Assign an active company business entity to the product."
+                        )
+                    earliest = variant_layers[0].transaction_date if variant_layers else None
+                    if received_date is None:
+                        if earliest == date.min:
+                            raise ValidationError(
+                                "Unable to date the manual layer before existing stock."
+                            )
+                        received_date = earliest - timedelta(days=1) if earliest else today
+                    if (
+                        type(received_date) is not date
+                        or received_date > today
+                        or (earliest is not None and received_date >= earliest)
+                    ):
+                        raise ValidationError(
+                            "Use a received date before existing layers and no later than today."
+                        )
+                    value = (unit_cost or Decimal("0.00")) * delta
+                    if value >= 10**16:
+                        raise ValidationError("The total cost of the new stock is too large.")
+                    layer = ProductCogs(
+                        company_id=company_id,
+                        warehouse_id=warehouse_id,
+                        product_variant_id=variant_id,
+                        buying_entity_id=owner_id,
+                        transaction_date=received_date,
+                        price_rmb=Decimal(0),
+                        exchange_rate=Decimal(0),
+                        cogs_amount=unit_cost,
+                        original_qty=delta,
+                        remaining_qty=delta,
+                        original_cost=value,
+                        remaining_cost=value,
+                        is_manually_costed=True,
+                    )
+                    new_layers[str(layer.pk)] = layer
+                    variant_layers.insert(0, layer)
+                    valuation[owner_id] = (delta, value)
+                    reason = StockMovement.AdjustmentReason.ADJUSTMENT
+                else:
+                    if unit_cost is not None or received_date is not None:
+                        raise ValidationError(
+                            "Unit cost and received date apply only when stock increases."
+                        )
+                    if delta < 0:
+                        if reason not in StockMovement.AdjustmentReason.values:
+                            raise ValidationError("Choose a stock reduction reason.")
+                        remaining = -delta
+                        for layer in variant_layers:
+                            if not layer.is_active or layer.remaining_qty <= 0:
+                                continue
+                            quantity = min(remaining, layer.remaining_qty)
+                            value = layer.take_cost(quantity)
+                            if str(layer.pk) not in new_layers:
+                                consumed_layers[str(layer.pk)] = layer
+                            buyer_id = getattr(layer, "buying_entity_id")
+                            owner_id = str(buyer_id) if buyer_id is not None else None
+                            owner_qty, owner_value = valuation.get(owner_id, (0, Decimal(0)))
+                            valuation[owner_id] = (owner_qty - quantity, owner_value - value)
+                            remaining -= quantity
+                            if remaining == 0:
+                                break
+                        if remaining:
+                            raise ValidationError("Insufficient costed stock for this reduction.")
+
+                movement.update(
+                    note=note,
+                    reason=reason,
+                    inventory_value=sum((amount for _, amount in valuation.values()), Decimal(0)),
+                    valuation_by_entity=[
+                        {"entity_id": owner_id, "quantity": qty, "amount": format(amount, ".2f")}
+                        for owner_id, (qty, amount) in valuation.items()
+                    ],
+                )
+
+            if delta or not costed:
+                pvw.physical_qty = new_qty
+                pvws_to_update[str(variant_id)] = pvw
+                movements.append(movement)
 
             results.append(
                 {
@@ -676,15 +860,38 @@ class InventoryService:
                 }
             )
 
-        if pvws_to_update:
-            ProductVariantWarehouse.objects.bulk_update(
-                pvws_to_update, ["physical_qty"], batch_size=100
+        if costed and errors:
+            raise ValidationError(errors[0]["error"])
+        if costed and movements:
+            affected_entities = {
+                entry["entity_id"]
+                for movement in movements
+                for entry in movement["valuation_by_entity"]
+                if entry["entity_id"] is not None
+            }
+            if affected_entities:
+                period = period_for(pvws[0].warehouse.company, occurred_at)
+                if (
+                    PeriodClose.objects.filter(
+                        company_id=company_id, business_entity_id__in=affected_entities
+                    )
+                    .filter(closed_period_q(period))
+                    .exists()
+                ):
+                    raise PeriodClosed()
+            ProductCogs.objects.bulk_create(new_layers.values(), batch_size=100)
+            ProductCogs.objects.bulk_update(
+                consumed_layers.values(), ["remaining_qty", "remaining_cost"], batch_size=100
             )
 
-            variant_ids_str = [str(pvw.product_variant.id) for pvw in pvws_to_update]
+        if pvws_to_update:
+            ProductVariantWarehouse.objects.bulk_update(
+                pvws_to_update.values(), ["physical_qty"], batch_size=100
+            )
+
             variants = list(
                 ProductVariant.objects.select_for_update()
-                .filter(id__in=variant_ids_str, company_id=company_id)
+                .filter(id__in=pvws_to_update, company_id=company_id)
                 .prefetch_related(Prefetch("warehouse_stocks", queryset=company_stocks))
             )
 
@@ -692,6 +899,8 @@ class InventoryService:
                 variant.total_available_qty = sum(
                     w.physical_qty - w.checkout_qty for w in variant.warehouse_stocks.all()
                 )
+                if costed and abs(variant.total_available_qty) > MAX_STOCK_QUANTITY:
+                    raise ValidationError("The resulting available stock quantity is too large.")
 
             ProductVariant.objects.bulk_update(variants, ["total_available_qty"], batch_size=100)
 
@@ -713,35 +922,214 @@ class InventoryService:
             "summary": {"total": len(updates), "successful": len(results), "failed": len(errors)},
         }
 
+    @staticmethod
+    def _freight_weights(units: list[tuple[ProductVariant, int]]) -> list[Decimal]:
+        return [
+            Decimal(max(0, variant.product.length or 0))
+            * Decimal(max(0, variant.product.width or 0))
+            * Decimal(max(0, variant.product.height or 0))
+            * quantity
+            for variant, quantity in units
+        ]
+
+    @staticmethod
+    def _allocate_fee_cents(
+        amount: Decimal, weights: list[Decimal], quantities: list[int]
+    ) -> list[Decimal]:
+        if not any(weights):
+            weights = [Decimal(quantity) for quantity in quantities]
+        shares = allocate_largest_remainder(int(amount.scaleb(2)), weights)
+        return [Decimal(cents).scaleb(-2) for cents in shares]
+
+    @staticmethod
+    def _receipt_value_weight(item: dict[str, Any], quantity: int) -> Decimal:
+        ordered = item.get("ordered_qty") or 0
+        value = item.get("discounted_total_price_base")
+        if value is not None and ordered:
+            unit_value = Decimal(str(value)) / ordered
+        else:
+            unit_value = Decimal(str(item.get("unit_price_base") or 0))
+        return max(Decimal(0), unit_value) * quantity
+
+    @staticmethod
+    def _po_freight_layers(po: PurchaseOrder) -> list[tuple[ProductCogs, PurchaseOrderDetail]]:
+        details = {detail.pk: detail for detail in po.order_details.all()}
+        variants = [getattr(detail, "product_variant_id") for detail in details.values()]
+        details_by_variant = dict(zip(variants, details.values()))
+        variant_counts = Counter(variants)
+        layers = list(
+            ProductCogs.objects.select_for_update(of=("self",))
+            .filter(company=po.company, warehouse=po.warehouse, original_qty__gt=0)
+            .filter(
+                Q(purchase_order_detail_id__in=details)
+                | Q(
+                    purchase_order_detail__isnull=True,
+                    reference_number=po.purchase_order_number,
+                    product_variant_id__in=variant_counts,
+                )
+            )
+            .select_related("product_variant__product")
+            .order_by("transaction_date", "cdate", "id")
+        )
+        legacy_variants = {
+            layer.product_variant.pk
+            for layer in layers
+            if not getattr(layer, "purchase_order_detail_id")
+        }
+        ambiguous_variants = set(
+            PurchaseOrderDetail.objects.filter(
+                purchase_order__company=po.company,
+                purchase_order__warehouse=po.warehouse,
+                purchase_order__purchase_order_number=po.purchase_order_number,
+                product_variant_id__in=legacy_variants,
+            )
+            .exclude(purchase_order=po)
+            .values_list("product_variant_id", flat=True)
+        )
+        matched = []
+        for layer in layers:
+            variant = layer.product_variant
+            detail_id = getattr(layer, "purchase_order_detail_id")
+            if (
+                getattr(variant, "company_id") != po.company.pk
+                or getattr(variant.product, "company_id") != po.company.pk
+                or getattr(layer, "buying_entity_id") not in (None, getattr(po, "buying_entity_id"))
+                or (
+                    detail_id is not None
+                    and getattr(details[detail_id], "product_variant_id") != variant.pk
+                )
+                or (
+                    detail_id is None
+                    and (variant_counts[variant.pk] != 1 or variant.pk in ambiguous_variants)
+                )
+            ):
+                raise ValidationError(f"Cannot attribute historical freight for PO {po.pk}.")
+            matched.append(
+                (layer, details[detail_id] if detail_id else details_by_variant[variant.pk])
+            )
+        return matched
+
+    def _settle_remaining_freight(
+        self,
+        po: PurchaseOrder,
+        variances: list[Decimal],
+        layers: list[tuple[ProductCogs, PurchaseOrderDetail]] | None,
+        has_discount: bool,
+    ) -> list[Decimal]:
+        capitalized = [Decimal("0.00")] * len(variances)
+        if not any(variances):
+            return capitalized
+        occurred_at = timezone.now()
+        if po.buying_entity is not None:
+            assert_period_open(po.buying_entity, occurred_at)
+        if any(variance > 0 for variance in variances):
+            if layers is None:
+                layers = self._po_freight_layers(po)
+            remaining = [
+                (layer, detail)
+                for layer, detail in layers
+                if layer.is_active and layer.remaining_qty > 0
+            ]
+            if remaining:
+                quantities = [layer.remaining_qty for layer, _ in remaining]
+                freight_weights = self._freight_weights(
+                    [(layer.product_variant, layer.remaining_qty) for layer, _ in remaining]
+                )
+                value_weights = [
+                    self._receipt_value_weight(
+                        {
+                            "ordered_qty": detail.ordered_qty,
+                            "discounted_total_price_base": (
+                                detail.discounted_total_price_base
+                                if has_discount and detail.discounted_total_price_base is not None
+                                else detail.total_price_base
+                            ),
+                            "unit_price_base": detail.unit_price_base,
+                        },
+                        layer.remaining_qty,
+                    )
+                    for layer, detail in remaining
+                ]
+                capitalized = [max(Decimal("0.00"), variance) for variance in variances]
+                shares = [
+                    self._allocate_fee_cents(amount, weights, quantities)
+                    for amount, weights in zip(
+                        capitalized, [freight_weights, value_weights, value_weights]
+                    )
+                ]
+                for (layer, _), fees in zip(remaining, zip(*shares)):
+                    added = sum(fees, Decimal("0.00"))
+                    if not added:
+                        continue
+                    for field, fee in zip(PO_FEE_FIELDS, fees):
+                        setattr(layer, field, getattr(layer, field) + fee)
+                    original_cost = layer.original_cost
+                    if original_cost is None:
+                        original_cost = layer.cogs_amount * layer.original_qty
+                    layer.original_cost = original_cost + added
+                    layer.remaining_cost = layer.inventory_cost + added
+                    if (
+                        max(abs(layer.original_cost), abs(layer.remaining_cost))
+                        > MAX_PO_LAYER_VALUE
+                    ):
+                        raise ValidationError(
+                            f"Landed inventory value is too large for PO {po.pk}."
+                        )
+                    layer.cogs_amount = (layer.remaining_cost / layer.remaining_qty).quantize(
+                        Decimal("0.01"), rounding=ROUND_FLOOR
+                    )
+                ProductCogs.objects.bulk_update(
+                    [layer for layer, _ in remaining],
+                    [*PO_FEE_FIELDS, "original_cost", "remaining_cost", "cogs_amount"],
+                )
+
+        adjustment = sum(
+            (variance - value for variance, value in zip(variances, capitalized)), Decimal("0.00")
+        )
+        if adjustment:
+            if abs(adjustment) > MAX_PO_LAYER_VALUE:
+                raise ValidationError(f"Freight adjustment is too large for PO {po.pk}.")
+            PurchaseOrderFreightAdjustment.objects.create(
+                purchase_order=po,
+                company=po.company,
+                occurred_at=occurred_at,
+                amount=adjustment,
+            )
+        return capitalized
+
     @transaction.atomic
     def update_cogs_on_po(
         self,
         po: PurchaseOrder,
         new_status: str,
         data: list[dict],
+        *,
+        freight_bill: Decimal | None = None,
+        value_fee_bills: tuple[Decimal, Decimal] | None = None,
+        has_discount: bool | None = None,
     ) -> None:
         """Update COGS when PO status changes.
 
-        For INBOUND (DELIVERED) - first time (already_processed == 0):
-        - Create COGS record
-
-        For INBOUND (DELIVERED) - subsequent (already_processed > 0):
-        - Update COGS record if exists
+        Each positive receipt delta creates a separately dated layer.
+        Reductions correct only the newest unsold receipt units.
 
         Args:
             po: PurchaseOrder instance (must have warehouse.id attribute)
-            new_status: Target status (ORDERED or DELIVERED)
+            new_status: Target status (DELIVERED or COMPLETED)
             data: List of dicts with product_variant_id, ordered_qty, received_qty, updated_qty
+            freight_bill: Estimate on receipt, or net actual bill on completion
+            value_fee_bills: PO delivery and commission totals when edited in this request
+            has_discount: Effective discount setting when edited during settlement
         """
-        if not data:
+        closing = new_status == PurchaseOrder.POStatus.COMPLETED
+        if not closing and (new_status != PurchaseOrder.POStatus.DELIVERED or not data):
             return
 
-        if new_status != PurchaseOrder.POStatus.DELIVERED:
-            return
-
+        if getattr(po.warehouse, "company_id") != po.company.pk:
+            raise ValidationError("Warehouse does not belong to this company.")
         product_variant_ids = [item.get("product_variant_id") for item in data]
         product_variants = list(
-            ProductVariant.objects.filter(id__in=product_variant_ids)
+            ProductVariant.objects.filter(id__in=product_variant_ids, company=po.company)
             .select_related("product")
             .only(
                 "id",
@@ -754,216 +1142,278 @@ class InventoryService:
         )
 
         map_product_variant = {str(pv.id): pv for pv in product_variants}
+        for item in data:
+            if str(item.get("product_variant_id")) not in map_product_variant:
+                raise ValidationError("A product variant does not belong to this company.")
 
         reference_number: str | None = getattr(po, "purchase_order_number", None)
-        existing_cogs_map: dict = {}
-        if reference_number:
-            existing_cogs_map = {
-                str(cogs.product_variant.id): cogs
-                for cogs in ProductCogs.objects.select_for_update()
-                .only(
-                    "id",
-                    "product_variant_id",
-                    "warehouse_id",
-                    "company_id",
-                    "original_qty",
-                    "remaining_qty",
-                    "price_rmb",
-                    "exchange_rate",
-                    "allocated_shipping_fee",
-                    "allocated_delivery_fee",
-                    "allocated_commission_fee",
-                    "cogs_amount",
+        corrections = [
+            item for item in data if item.get("received_qty", 0) < (item.get("updated_qty") or 0)
+        ]
+        newest_detail_cogs: dict[str, ProductCogs] = {}
+        newest_legacy_cogs: dict[str, ProductCogs] = {}
+        unique_variant_ids: set[str] = set()
+        if corrections and reference_number:
+            corrected_variant_ids = {item["product_variant_id"] for item in corrections}
+            corrected_details = {
+                item["purchase_order_detail"].pk
+                for item in corrections
+                if item.get("purchase_order_detail") is not None
+            }
+            unique_variant_ids = {
+                str(variant_id)
+                for variant_id in po.order_details.filter(
+                    product_variant_id__in=corrected_variant_ids
+                )
+                .order_by()
+                .values("product_variant_id")
+                .annotate(detail_count=Count("id"))
+                .filter(detail_count=1)
+                .values_list("product_variant_id", flat=True)
+            }
+            ambiguous_variant_ids = {
+                str(variant_id)
+                for variant_id in PurchaseOrderDetail.objects.filter(
+                    purchase_order__company=po.company,
+                    purchase_order__warehouse=po.warehouse,
+                    purchase_order__purchase_order_number=reference_number,
+                    product_variant_id__in=corrected_variant_ids,
+                )
+                .exclude(purchase_order=po)
+                .values_list("product_variant_id", flat=True)
+                .distinct()
+            }
+            unique_variant_ids -= ambiguous_variant_ids
+            legacy_variant_ids = unique_variant_ids | {
+                str(item["product_variant_id"])
+                for item in corrections
+                if item.get("purchase_order_detail") is None
+                and str(item["product_variant_id"]) not in ambiguous_variant_ids
+            }
+            for cogs in (
+                ProductCogs.objects.select_for_update()
+                .filter(
+                    company=po.company,
+                    product_variant_id__in=corrected_variant_ids,
+                    warehouse=po.warehouse,
+                    original_qty__gt=0,
                 )
                 .filter(
-                    product_variant_id__in=product_variant_ids,
-                    warehouse=po.warehouse,
-                    reference_number=reference_number,
+                    Q(purchase_order_detail_id__in=corrected_details)
+                    | Q(
+                        purchase_order_detail__isnull=True,
+                        reference_number=reference_number,
+                        product_variant_id__in=legacy_variant_ids,
+                    )
                 )
-            }
+                .order_by("-transaction_date", "-cdate", "-id")
+            ):
+                detail_id = getattr(cogs, "purchase_order_detail_id")
+                if detail_id is not None:
+                    newest_detail_cogs.setdefault(str(detail_id), cogs)
+                else:
+                    newest_legacy_cogs.setdefault(str(getattr(cogs, "product_variant_id")), cogs)
 
-        shipping_fee = getattr(po, "shipping_fee", 0) or 0
-        delivery_fee = Decimal(str(getattr(po, "delivery_fee", 0) or 0))
-        exchange_rate = Decimal(str(getattr(po, "exchange_rate", 1) or 1))
-
-        # Step 1: compute CBM per item (for shipping allocation)
-        item_volumes: dict = {}
-        total_volume = Decimal("0")
-        for item in data:
-            pv = map_product_variant.get(str(item.get("product_variant_id")))
-            if pv and pv.product:
-                length = Decimal(str(pv.product.length or 0))
-                width = Decimal(str(pv.product.width or 0))
-                height = Decimal(str(pv.product.height or 0))
-                ordered_qty = Decimal(str(item.get("ordered_qty", 0) or 0))
-                cbm_per_unit = length * width * height / Decimal("1000000")
-                item_volumes[str(item.get("product_variant_id"))] = {
-                    "cbm": cbm_per_unit,
-                    "qty": ordered_qty,
-                    "total_cbm": cbm_per_unit * ordered_qty,
-                    "item_value_idr": Decimal(str(item.get("discounted_total_price_base", 0) or 0)),
-                }
-                total_volume += cbm_per_unit * ordered_qty
-
-        # Step 2: compute value totals (for delivery + commission allocation)
-        total_item_amount_idr = Decimal(str(getattr(po, "total_item_amount", 0) or 0))
-        commission_fee_total = Decimal(str(getattr(po, "commission_fee", 0) or 0))
-        total_delivery_fee_idr = delivery_fee * exchange_rate
-
-        # Step 3: allocate each fee per item, using largest-remainder so shares sum exactly
-        item_ids = list(item_volumes.keys())
-
-        if total_volume > 0:
-            shipping_shares = allocate_largest_remainder(
-                int(shipping_fee), [item_volumes[item_id]["total_cbm"] for item_id in item_ids]
+        released_fees = [Decimal("0.00")] * len(PO_FEE_FIELDS)
+        corrected_layers = []
+        for item in corrections:
+            detail = item.get("purchase_order_detail")
+            variant_id = str(item["product_variant_id"])
+            removed = item["updated_qty"] - item["received_qty"]
+            layer = newest_detail_cogs.get(str(detail.pk)) if detail is not None else None
+            if detail is None or variant_id in unique_variant_ids:
+                legacy = newest_legacy_cogs.get(variant_id)
+                if legacy and (
+                    layer is None
+                    or (legacy.transaction_date, legacy.cdate, str(legacy.pk))
+                    > (layer.transaction_date, layer.cdate, str(layer.pk))
+                ):
+                    layer = legacy
+            if layer is None or layer.remaining_qty < removed:
+                raise ValidationError(
+                    "Cannot decrease received_qty: COGS remaining_qty on the newest receipt "
+                    "is insufficient. This protects units already sold. Correct the receipt "
+                    "batches separately or record a stock adjustment."
+                )
+            allocated_fees = [getattr(layer, field) for field in PO_FEE_FIELDS]
+            if layer.remaining_cost is not None and layer.original_cost is not None:
+                kept_cost = layer.cost_of_first_units(
+                    layer.remaining_cost, layer.remaining_qty, layer.remaining_qty - removed
+                )
+                removed_cost = layer.remaining_cost - kept_cost
+                goods_cost = (layer.original_cost - sum(allocated_fees)) / layer.original_qty
+                removed_fees = removed_cost - goods_cost * removed
+                released = self._allocate_fee_cents(
+                    removed_fees, allocated_fees, [1] * len(allocated_fees)
+                )
+                layer.original_cost -= removed_cost
+                layer.remaining_cost = kept_cost
+            else:
+                released = [
+                    fee
+                    - layer.cost_of_first_units(
+                        fee, layer.original_qty, layer.original_qty - removed
+                    )
+                    for fee in allocated_fees
+                ]
+            for index, (field, fee, credit) in enumerate(
+                zip(PO_FEE_FIELDS, allocated_fees, released)
+            ):
+                released_fees[index] += credit
+                setattr(layer, field, fee - credit)
+            layer.original_qty -= removed
+            layer.remaining_qty -= removed
+            corrected_layers.append(layer)
+        if corrected_layers:
+            ProductCogs.objects.bulk_update(
+                corrected_layers,
+                [
+                    "original_qty",
+                    "remaining_qty",
+                    "original_cost",
+                    "remaining_cost",
+                    *PO_FEE_FIELDS,
+                ],
             )
-        else:
-            shipping_shares = [0] * len(item_ids)
 
-        if total_item_amount_idr > 0:
-            item_values = [item_volumes[item_id]["item_value_idr"] for item_id in item_ids]
-            delivery_shares = allocate_largest_remainder(
-                int(round(total_delivery_fee_idr)), item_values
+        new_receipts = [
+            (item, item.get("received_qty", 0) - (item.get("updated_qty") or 0))
+            for item in data
+            if item.get("received_qty", 0) > (item.get("updated_qty") or 0)
+        ]
+        if freight_bill is None:
+            freight_bill = Decimal(str(po.shipping_fee or 0))
+            if closing and po.actual_shipping_fee is not None:
+                freight_bill = po.actual_shipping_fee
+        stored_fees = [getattr(po, field) for field in PO_FEE_FIELDS]
+        layers = None
+        if any(amount is None for amount in stored_fees):
+            # Read historical layers once when starting to track freight already allocated.
+            if closing or po.total_received_qty:
+                layers = self._po_freight_layers(po)
+            booked = [
+                sum((getattr(layer, field) for layer, _ in layers or []), Decimal("0.00"))
+                for field in PO_FEE_FIELDS
+            ]
+        else:
+            booked = [amount - released for amount, released in zip(stored_fees, released_fees)]
+
+        quantities = [quantity for _, quantity in new_receipts]
+        freight_weights = self._freight_weights(
+            [
+                (map_product_variant[str(item["product_variant_id"])], quantity)
+                for item, quantity in new_receipts
+            ]
+        )
+        exchange_rate = Decimal(str(po.exchange_rate or 1))
+        total_item_amount = Decimal(str(po.total_item_amount or 0))
+        if value_fee_bills is None:
+            delivery_fee = Decimal(str(po.delivery_fee or 0))
+            value_fee_bills = (
+                Decimal(round(delivery_fee * Decimal(str(po.exchange_rate or 0)))),
+                Decimal(str(po.commission_fee or 0)),
             )
-            commission_shares = allocate_largest_remainder(int(commission_fee_total), item_values)
-        else:
-            delivery_shares = [0] * len(item_ids)
-            commission_shares = [0] * len(item_ids)
-
-        for item_id, shipping_share, delivery_share, commission_share in zip(
-            item_ids, shipping_shares, delivery_shares, commission_shares
-        ):
-            item_volumes[item_id]["shipping_share"] = shipping_share
-            item_volumes[item_id]["delivery_share"] = delivery_share
-            item_volumes[item_id]["commission_share"] = commission_share
+        bills = [freight_bill, *value_fee_bills]
+        value_weights = [
+            self._receipt_value_weight(item, quantity) for item, quantity in new_receipts
+        ]
+        variances = [bill - amount for bill, amount in zip(bills, booked)]
+        allocatable = [max(Decimal("0.00"), variance) for variance in variances]
+        if not closing:
+            freight_fraction = (
+                Decimal(sum(quantities)) / po.total_ordered_qty
+                if po.total_ordered_qty
+                else Decimal(0)
+            )
+            value_fraction = (
+                sum(value_weights, Decimal(0)) / total_item_amount
+                if total_item_amount > 0
+                else Decimal(0)
+            )
+            allocatable = [
+                min(
+                    amount,
+                    (max(Decimal(0), bill) * fraction).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    ),
+                )
+                for amount, bill, fraction in zip(
+                    allocatable, bills, [freight_fraction, value_fraction, value_fraction]
+                )
+            ]
+        fee_shares = [
+            self._allocate_fee_cents(amount, weights, quantities)
+            for amount, weights in zip(allocatable, [freight_weights, value_weights, value_weights])
+        ]
 
         create_cogs_records: list[ProductCogs] = []
-        update_cogs_records: list[ProductCogs] = []
-
-        for item in data:
-            product_variant_id = item.get("product_variant_id")
-            received_qty = item.get("received_qty", 0)
-            already_processed = item.get("updated_qty", 0) or 0
-            qty_diff = received_qty - already_processed
-
-            pv = map_product_variant.get(str(product_variant_id))
-            if not pv:
-                raise ValidationError(f"ProductVariant with id {product_variant_id} not found")
-
-            if already_processed == 0:
-                if received_qty > 0:
-                    unit_price_foreign = (
-                        item.get("discounted_unit_price_foreign")
-                        or item.get("unit_price_foreign")
-                        or 0
-                    )
-                    item_exchange_rate_input = item.get("exchange_rate") or exchange_rate
-                    item_exchange_rate = Decimal(str(item_exchange_rate_input)).quantize(
-                        Decimal("0.001"), rounding=ROUND_HALF_UP
-                    )
-                    invoice_date = getattr(po, "invoice_date", None) or timezone.now().date()
-
-                    allocated_shipping = 0
-                    allocated_delivery = 0
-                    allocated_commission = 0
-                    if str(product_variant_id) in item_volumes:
-                        vol_data = item_volumes[str(product_variant_id)]
-                        allocated_shipping = vol_data.get("shipping_share", 0)
-                        allocated_delivery = vol_data.get("delivery_share", 0)
-                        allocated_commission = vol_data.get("commission_share", 0)
-
-                    unit_price_idr = Decimal("0")
-                    if unit_price_foreign and item_exchange_rate and item_exchange_rate != 1:
-                        price_rmb = unit_price_foreign
-                        unit_price_idr = Decimal(str(unit_price_foreign)) * Decimal(
-                            str(item_exchange_rate)
-                        )
-                    else:
-                        price_rmb = Decimal("0")
-                        unit_price_idr = Decimal(str(item.get("unit_price_base") or 0))
-
-                    shipping_per_unit = (
-                        Decimal(str(allocated_shipping)) / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    delivery_per_unit = (
-                        Decimal(str(allocated_delivery)) / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    commission_per_unit = (
-                        Decimal(str(allocated_commission)) / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    cogs_amount = (
-                        unit_price_idr + shipping_per_unit + delivery_per_unit + commission_per_unit
-                    ).to_integral_value(rounding=ROUND_FLOOR)
-
-                    assert reference_number is not None
-                    create_cogs_records.append(
-                        ProductCogs(
-                            company=po.company,
-                            product_variant=pv,
-                            warehouse=po.warehouse,
-                            reference_number=reference_number,
-                            purchase_date=invoice_date,
-                            price_rmb=price_rmb,
-                            exchange_rate=item_exchange_rate,
-                            cogs_amount=cogs_amount,
-                            allocated_shipping_fee=allocated_shipping,
-                            allocated_delivery_fee=allocated_delivery,
-                            allocated_commission_fee=allocated_commission,
-                            original_qty=received_qty,
-                            remaining_qty=received_qty,
-                        )
-                    )
+        for (item, qty_diff), fees in zip(new_receipts, zip(*fee_shares)):
+            allocated_shipping, allocated_delivery, allocated_commission = fees
+            product_variant_id = str(item["product_variant_id"])
+            pv = map_product_variant[product_variant_id]
+            unit_price_foreign = (
+                item.get("discounted_unit_price_foreign") or item.get("unit_price_foreign") or 0
+            )
+            item_exchange_rate = Decimal(str(item.get("exchange_rate") or exchange_rate)).quantize(
+                Decimal("0.001"), rounding=ROUND_HALF_UP
+            )
+            received_date = item.get("received_date") or po.delivery_date or timezone.localdate()
+            if unit_price_foreign and item_exchange_rate != 1:
+                price_rmb = unit_price_foreign
+                unit_price_idr = Decimal(str(unit_price_foreign)) * item_exchange_rate
             else:
-                existing_cogs = existing_cogs_map.get(product_variant_id)
-                if existing_cogs and qty_diff != 0:
-                    if qty_diff < 0 and existing_cogs.remaining_qty + qty_diff < 0:
-                        raise ValidationError(
-                            f"Cannot reduce received qty for {pv}. "
-                            f"{abs(qty_diff) - existing_cogs.remaining_qty} units already sold from this COGS layer."
-                        )
-                    existing_cogs.original_qty = received_qty
-                    existing_cogs.remaining_qty += qty_diff
-                    unit_price_idr = Decimal(str(existing_cogs.price_rmb)) * Decimal(
-                        str(existing_cogs.exchange_rate)
-                    )
-                    shipping_per_unit = (
-                        Decimal(str(existing_cogs.allocated_shipping_fee))
-                        / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    delivery_per_unit = (
-                        Decimal(str(existing_cogs.allocated_delivery_fee))
-                        / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    commission_per_unit = (
-                        Decimal(str(existing_cogs.allocated_commission_fee))
-                        / Decimal(str(received_qty))
-                        if received_qty > 0
-                        else Decimal("0")
-                    )
-                    existing_cogs.cogs_amount = (
-                        unit_price_idr + shipping_per_unit + delivery_per_unit + commission_per_unit
-                    ).to_integral_value(rounding=ROUND_FLOOR)
-                    update_cogs_records.append(existing_cogs)
+                price_rmb = Decimal("0")
+                unit_price_idr = Decimal(str(item.get("unit_price_base") or 0))
+            extended_cost = unit_price_idr.to_integral_value(rounding=ROUND_FLOOR) * qty_diff + sum(
+                fees
+            )
+            if abs(extended_cost) > MAX_PO_LAYER_VALUE:
+                raise ValidationError(f"Landed inventory value is too large for PO {po.pk}.")
+            cogs_amount = (extended_cost / qty_diff).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+
+            assert reference_number is not None
+            create_cogs_records.append(
+                ProductCogs(
+                    company=po.company,
+                    product_variant=pv,
+                    warehouse=po.warehouse,
+                    purchase_order_detail=item.get("purchase_order_detail"),
+                    buying_entity_id=getattr(po, "buying_entity_id"),
+                    reference_number=reference_number,
+                    transaction_date=received_date,
+                    price_rmb=price_rmb,
+                    exchange_rate=item_exchange_rate,
+                    cogs_amount=cogs_amount,
+                    original_cost=extended_cost,
+                    remaining_cost=extended_cost,
+                    allocated_shipping_fee=allocated_shipping,
+                    allocated_delivery_fee=allocated_delivery,
+                    allocated_commission_fee=allocated_commission,
+                    original_qty=qty_diff,
+                    remaining_qty=qty_diff,
+                )
+            )
 
         if create_cogs_records:
             ProductCogs.objects.bulk_create(create_cogs_records, batch_size=100)
 
-        if update_cogs_records:
-            ProductCogs.objects.bulk_update(
-                update_cogs_records,
-                fields=["original_qty", "remaining_qty", "cogs_amount", "allocated_commission_fee"],
-                batch_size=100,
+        capitalized = [sum(shares, Decimal("0.00")) for shares in fee_shares]
+        if closing:
+            outstanding = [variance - amount for variance, amount in zip(variances, capitalized)]
+            settled = self._settle_remaining_freight(
+                po, outstanding, layers, po.has_discount if has_discount is None else has_discount
             )
+            capitalized = [amount + extra for amount, extra in zip(capitalized, settled)]
+        update_fields = []
+        for field, prior, amount in zip(PO_FEE_FIELDS, booked, capitalized):
+            total = prior + amount
+            if abs(total) > MAX_PO_LAYER_VALUE:
+                raise ValidationError(f"Total landed fees are too large for PO {po.pk}.")
+            if getattr(po, field) != total:
+                setattr(po, field, total)
+                update_fields.append(field)
+        if update_fields:
+            po.save(update_fields=update_fields)
 
     @staticmethod
     def parse_marketplace_xlsx(file_obj: Any) -> list[dict]:

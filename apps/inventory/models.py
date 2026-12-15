@@ -1,9 +1,14 @@
+from decimal import Decimal
+
 from django.db import models
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
 from core.models import DefaultModel
 from core.utils import generate_ulid
+
+MAX_STOCK_QUANTITY = 2**31 - 1
+MAX_ADJUSTMENT_NOTE_LENGTH = 2000
 
 
 class Warehouse(DefaultModel):
@@ -61,6 +66,12 @@ class ProductCogs(DefaultModel):
     )
     product_variant = models.ForeignKey(ProductVariant, on_delete=models.CASCADE)
     warehouse = models.ForeignKey(Warehouse, on_delete=models.CASCADE)
+    purchase_order_detail = models.ForeignKey(
+        "purchasing.PurchaseOrderDetail", on_delete=models.SET_NULL, null=True, blank=True
+    )
+    buying_entity = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, null=True, blank=True
+    )
     reference_number = models.CharField(
         max_length=100,
         default="",
@@ -69,7 +80,7 @@ class ProductCogs(DefaultModel):
         help_text="Source document reference (e.g., PO purchase_order_number)",
     )
 
-    purchase_date = models.DateField(help_text="Date from PurchaseOrder.invoice_date")
+    transaction_date = models.DateField(help_text="Date the stock was received")
     price_rmb = models.DecimalField(
         max_digits=15, decimal_places=4, help_text="Unit price in RMB (unit_price_foreign)"
     )
@@ -89,6 +100,8 @@ class ProductCogs(DefaultModel):
         decimal_places=2,
         help_text="Unit price in IDR = price_rmb * exchange_rate",
     )
+    original_cost = models.DecimalField(max_digits=18, decimal_places=2, null=True)
+    remaining_cost = models.DecimalField(max_digits=18, decimal_places=2, null=True)
     allocated_shipping_fee = models.DecimalField(
         max_digits=18,
         decimal_places=2,
@@ -116,16 +129,41 @@ class ProductCogs(DefaultModel):
         default=0,
         help_text="Current available quantity. Only decreases on actual sales/outbound.",
     )
+    is_manually_costed = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
 
+    @property
+    def inventory_cost(self) -> Decimal:
+        if self.remaining_cost is not None:
+            return self.remaining_cost
+        return self.cogs_amount * self.remaining_qty
+
+    @staticmethod
+    def cost_of_first_units(total: Decimal, units: int, quantity: int) -> Decimal:
+        # Assign residual cents to the last units so a full allocation always recovers total.
+        unit_cents, residual = divmod(int(total.scaleb(2)), units)
+        return Decimal(unit_cents * quantity + max(0, residual - (units - quantity))).scaleb(-2)
+
+    def take_cost(self, quantity: int) -> Decimal:
+        cost = self.cogs_amount * quantity
+        if self.remaining_cost is not None:
+            cost = self.cost_of_first_units(self.remaining_cost, self.remaining_qty, quantity)
+            self.remaining_cost -= cost
+        self.remaining_qty -= quantity
+        return cost
+
     class Meta:
-        ordering = ["-purchase_date"]
+        ordering = ["-transaction_date"]
         indexes = [
             models.Index(fields=["product_variant", "warehouse", "reference_number"]),
         ]
 
 
 class StockMovement(DefaultModel):
+    class AdjustmentReason(models.TextChoices):
+        ADJUSTMENT = "adjustment", "Adjustment"
+        ENDORSE = "endorse", "Endorse"
+
     class MovementType(models.TextChoices):
         PURCHASE = "PUR", "Purchase Order"
         INBOUND = "IN", "Inbound (Purchase/Restock)"
@@ -145,6 +183,9 @@ class StockMovement(DefaultModel):
     quantity = models.IntegerField()
     reference_number = models.CharField(max_length=100, blank=True, null=True)
     note = models.TextField(blank=True, null=True)
+    reason = models.CharField(max_length=10, choices=AdjustmentReason.choices, blank=True)
+    inventory_value = models.DecimalField(max_digits=28, decimal_places=2, null=True)
+    valuation_by_entity = models.JSONField(default=list, blank=True)
     balance_before = models.IntegerField()
     balance_after = models.IntegerField()
 

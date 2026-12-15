@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -10,8 +10,10 @@ from django.utils import timezone
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
-from apps.inventory.models import ProductCogs, ProductVariantWarehouse, Warehouse
+from apps.finance.services.period_service import COMPANY_TZ, assert_period_open
+from apps.inventory.models import ProductVariantWarehouse, Warehouse
 from apps.inventory.services.inventory_service import InventoryService
+from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
 from core.models import Company
 
@@ -150,11 +152,17 @@ class PurchaseOrderService:
         warehouse_id = data.pop("warehouse_id")
         company_id = data.pop("company_id")
 
-        warehouse = Warehouse.objects.get(id=warehouse_id)
         company = Company.objects.get(id=company_id)
+        warehouse = Warehouse.objects.filter(id=warehouse_id, company=company).first()
+        if warehouse is None:
+            raise ValidationError({"warehouse_id": "Warehouse does not belong to this company."})
+        self._validate_order_variants(company, details_data)
+        buying_entity = self.resolve_buying_entity(company, data.pop("buying_entity_id", None))
 
         data.setdefault("status", PurchaseOrder.POStatus.DRAFT)
-        po = PurchaseOrder.objects.create(warehouse=warehouse, company=company, **data)
+        po = PurchaseOrder.objects.create(
+            warehouse=warehouse, company=company, buying_entity=buying_entity, **data
+        )
 
         if details_data:
             order_details = []
@@ -176,6 +184,34 @@ class PurchaseOrderService:
             self._recalculate_forecast_cbm(po)
 
         return po
+
+    @staticmethod
+    def resolve_buying_entity(company: Company, entity_id: str | None) -> BusinessEntity | None:
+        options = BusinessEntity.objects.filter(company=company, brand__company=company)
+        if entity_id is None:
+            choices = list(options[:2])
+            return choices[0] if len(choices) == 1 else None
+        try:
+            entity = options.filter(pk=entity_id).first()
+        except ValidationError as error:
+            raise ValidationError(
+                {"buying_entity_id": "Select a company business entity."}
+            ) from error
+        if entity is None:
+            raise ValidationError({"buying_entity_id": "Select a company business entity."})
+        return entity
+
+    @staticmethod
+    def _validate_order_variants(company: Company, items: list[dict]) -> None:
+        variant_ids = {
+            str(item["product_variant_id"]) for item in items if item.get("product_variant_id")
+        }
+        if variant_ids and ProductVariant.objects.filter(
+            company=company, id__in=variant_ids
+        ).count() != len(variant_ids):
+            raise ValidationError(
+                {"order_details": "A product variant does not belong to this company."}
+            )
 
     def check_purchase_order_requirements(
         self,
@@ -379,68 +415,76 @@ class PurchaseOrderService:
 
         return warnings
 
+    @staticmethod
+    def _receipt_date(value: str | date | None) -> date | None:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+            except ValueError as error:
+                raise ValidationError({"order_details": "Enter a valid received date."}) from error
+        return value.date() if isinstance(value, datetime) else value
+
     def _build_delivery_inventory_data(
         self,
         items: list[dict],
         existing_details_map: dict,
         po: PurchaseOrder,
-        *,
-        baseline_received_qtys: dict[str, int] | None = None,
+        delivery_date: date,
+        has_discount: bool,
     ) -> list[dict]:
-        """Build inventory_data entries for a DELIVERED receipt from raw order-detail items.
-
-        baseline_received_qtys is None for the PO's first transition into DELIVERED
-        (uses received_qty/updated_qty as submitted, gated by delivery_date). When
-        provided, this is an incremental update to an already-DELIVERED PO: only the
-        delta above each detail's baseline received_qty is counted.
-        """
+        """Build receipt changes from the persisted processed quantity of each PO detail."""
         inventory_data: list[dict] = []
         for item in items:
-            detail_id = item.get("id")
-            receive_date_str = item.get("received_date")
-            received_qty = item.get("received_qty", 0)
-            ordered_qty = item.get("ordered_qty", 0)
-            product_variant_id = item.get("product_variant_id")
-            if not product_variant_id:
+            detail = existing_details_map.get(str(item.get("id")))
+            if not detail or detail.product_variant_id is None:
                 continue
-            if not receive_date_str:
+            received_qty = item.get("received_qty", detail.received_qty)
+            if received_qty == detail.updated_qty:
+                if detail.received_date is None and "received_qty" in item:
+                    # Older receipts keep their FIFO date even if a retry supplies new metadata.
+                    item.pop("received_date", None)
+                if (
+                    "received_date" in item
+                    and self._receipt_date(item["received_date"]) != detail.received_date
+                ):
+                    raise ValidationError(
+                        {"order_details": "Add a receipt before changing the received date."}
+                    )
                 continue
-
-            qty_is_zero = received_qty == 0
-            if qty_is_zero:
-                continue
-
-            if baseline_received_qtys is None:
-                updated_qty = item.get("updated_qty", 0) or 0
-                receive_date = datetime.fromisoformat(receive_date_str.replace("Z", "+00:00"))
-                if receive_date and po.delivery_date and receive_date.date() < po.delivery_date:
-                    continue
+            item["received_qty"] = received_qty
+            received_date = self._receipt_date(item.get("received_date") or delivery_date)
+            assert received_date is not None
+            if received_qty > detail.updated_qty:
+                if po.buying_entity is not None:
+                    assert_period_open(
+                        po.buying_entity,
+                        datetime.combine(received_date, time.min, tzinfo=COMPANY_TZ),
+                    )
+                item["received_date"] = received_date
             else:
-                original_received_qty = baseline_received_qtys.get(str(detail_id or ""), 0)
-                new_received_qty = item.get("received_qty", 0)
-                if new_received_qty > original_received_qty:
-                    received_qty = new_received_qty - original_received_qty
-                    updated_qty = 0
-                else:
-                    continue
-
-            existing_detail_obj = existing_details_map.get(detail_id) if detail_id else None
-            discounted_total_price_base = Decimal("0")
-            if existing_detail_obj:
-                discounted_total_price_base = (
-                    existing_detail_obj.discounted_total_price_base or Decimal("0")
-                )
-
+                item.pop("received_date", None)
             inventory_data.append(
                 {
-                    "product_variant_id": product_variant_id,
-                    "ordered_qty": ordered_qty,
+                    "product_variant_id": str(detail.product_variant_id),
+                    "purchase_order_detail": detail,
+                    "ordered_qty": detail.ordered_qty,
                     "received_qty": received_qty,
-                    "updated_qty": updated_qty,
-                    "unit_price_base": item.get("unit_price_base"),
-                    "unit_price_foreign": item.get("unit_price_foreign"),
-                    "discounted_unit_price_foreign": item.get("discounted_unit_price_foreign"),
-                    "discounted_total_price_base": discounted_total_price_base,
+                    "updated_qty": detail.updated_qty,
+                    "received_date": received_date,
+                    "unit_price_base": item.get("unit_price_base", detail.unit_price_base),
+                    "unit_price_foreign": item.get("unit_price_foreign", detail.unit_price_foreign),
+                    "discounted_unit_price_foreign": (
+                        item.get(
+                            "discounted_unit_price_foreign", detail.discounted_unit_price_foreign
+                        )
+                        if has_discount
+                        else None
+                    ),
+                    "discounted_total_price_base": (
+                        detail.discounted_total_price_base
+                        if has_discount and detail.discounted_total_price_base is not None
+                        else detail.total_price_base
+                    ),
                     "exchange_rate": po.exchange_rate,
                     "note": f"Stock movement for PO {po.purchase_order_number} inbound",
                 }
@@ -456,9 +500,67 @@ class PurchaseOrderService:
         Validations are handled by PurchaseOrderUpdateSerializer before this method is called.
         File compression is handled in the serializer's validate_<field> methods.
         """
+        po.refresh_from_db(
+            from_queryset=PurchaseOrder.objects.filter(company=po.company).select_for_update()
+        )
         old_status = po.status
         new_status: str | None = data.get("status")
         new_has_discount = data.get("has_discount")
+        ordering = old_status == PurchaseOrder.POStatus.DRAFT and new_status == (
+            PurchaseOrder.POStatus.ORDERED
+        )
+        stored_buyer = getattr(po, "buying_entity_id")
+        if "buying_entity_id" in data:
+            requested_buyer = data.pop("buying_entity_id")
+            if old_status == PurchaseOrder.POStatus.DRAFT:
+                data["buying_entity"] = (
+                    self.resolve_buying_entity(po.company, requested_buyer)
+                    if requested_buyer is not None or ordering
+                    else None
+                )
+            elif str(requested_buyer) != str(stored_buyer):
+                raise ValidationError(
+                    {"buying_entity_id": "The buying entity is locked after ordering."}
+                )
+        elif ordering and stored_buyer is None:
+            data["buying_entity"] = self.resolve_buying_entity(po.company, None)
+        if "actual_shipping_fee" in data:
+            actual_fee_field = PurchaseOrder._meta.get_field("actual_shipping_fee")
+            try:
+                actual = actual_fee_field.clean(data["actual_shipping_fee"], po)
+            except ValidationError as error:
+                raise ValidationError({"actual_shipping_fee": error.messages}) from error
+            if old_status == PurchaseOrder.POStatus.COMPLETED:
+                if actual != po.actual_shipping_fee:
+                    raise ValidationError(
+                        {"actual_shipping_fee": "Actual freight is locked after completion."}
+                    )
+                data.pop("actual_shipping_fee")
+            elif PurchaseOrder.POStatus.DELIVERED not in (old_status, new_status):
+                raise ValidationError(
+                    {
+                        "actual_shipping_fee": "Record actual freight when receiving or closing the PO."
+                    }
+                )
+            else:
+                data["actual_shipping_fee"] = actual
+        closing = old_status == PurchaseOrder.POStatus.DELIVERED and new_status == (
+            PurchaseOrder.POStatus.COMPLETED
+        )
+        receiving = (new_status or old_status) == PurchaseOrder.POStatus.DELIVERED or closing
+        warehouse_id = data.get("warehouse_id")
+        if warehouse_id and str(warehouse_id) != str(po.warehouse.pk):
+            if old_status != PurchaseOrder.POStatus.DRAFT or new_status not in (
+                None,
+                PurchaseOrder.POStatus.DRAFT,
+            ):
+                raise ValidationError(
+                    {"warehouse_id": "Cannot change the warehouse when ordering or receiving a PO."}
+                )
+            if not Warehouse.objects.filter(pk=warehouse_id, company=po.company).exists():
+                raise ValidationError(
+                    {"warehouse_id": "Warehouse does not belong to this company."}
+                )
 
         # Enforce status transitions
         if new_status and new_status != old_status:
@@ -471,6 +573,20 @@ class PurchaseOrderService:
                 )
 
         order_details = data.get("order_details", [])
+        self._validate_order_variants(po.company, order_details)
+        if receiving:
+            detail_ids: set[str] = set()
+            for item in order_details:
+                if item.get("id"):
+                    detail_id = str(ULIDField().to_python(item["id"]))
+                    if detail_id in detail_ids:
+                        raise ValidationError(
+                            {
+                                "order_details": "The same order detail cannot appear twice in one receipt."
+                            }
+                        )
+                    item["id"] = detail_id
+                    detail_ids.add(detail_id)
 
         if new_status not in [PurchaseOrder.POStatus.CANCELLED]:
             for detail_data in order_details:
@@ -486,6 +602,35 @@ class PurchaseOrderService:
                     )
 
         existing_details_map = {str(d.id): d for d in po.order_details.all()}
+        if old_status != PurchaseOrder.POStatus.DRAFT:
+            for item in order_details:
+                detail = existing_details_map.get(str(item.get("id")))
+                if detail is None or "product_variant_id" not in item:
+                    continue
+                variant_id = getattr(detail, "product_variant_id")
+                if (
+                    variant_id is not None
+                    or receiving
+                    or old_status == PurchaseOrder.POStatus.COMPLETED
+                ) and (str(item["product_variant_id"]) != str(variant_id)):
+                    raise ValidationError(
+                        {"order_details": "Cannot change the product variant on this PO line."}
+                    )
+        if old_status == PurchaseOrder.POStatus.COMPLETED:
+            for item in order_details:
+                detail = existing_details_map.get(str(item.get("id")))
+                if detail and item.get("received_qty", detail.received_qty) != detail.received_qty:
+                    raise ValidationError(
+                        {"order_details": "Cannot change received quantity on a completed PO."}
+                    )
+                if (
+                    detail
+                    and self._receipt_date(item.get("received_date", detail.received_date))
+                    != detail.received_date
+                ):
+                    raise ValidationError(
+                        {"order_details": "Cannot change the received date on a completed PO."}
+                    )
 
         if old_status not in [PurchaseOrder.POStatus.DRAFT]:
             price_fields = {
@@ -515,33 +660,10 @@ class PurchaseOrderService:
                                         }
                                     )
 
-        if new_status in [PurchaseOrder.POStatus.DELIVERED, PurchaseOrder.POStatus.COMPLETED]:
-            existing_details_map = {str(d.id): d for d in po.order_details.all()}
-
-            product_variant_ids = list(
-                set(
-                    d.product_variant.id  # type: ignore[union-attr]
-                    for d in po.order_details.all()
-                    if d.product_variant is not None
-                )
-            )
-
-            pvw_map = {
-                str(pvw.product_variant.id): pvw
-                for pvw in ProductVariantWarehouse.objects.filter(
-                    warehouse=po.warehouse, product_variant_id__in=product_variant_ids
-                )
-            }
-
-            cogs_map = {
-                str(cogs.product_variant.id): cogs
-                for cogs in ProductCogs.objects.filter(
-                    warehouse=po.warehouse,
-                    reference_number=po.purchase_order_number,
-                    product_variant_id__in=product_variant_ids,
-                )
-            }
-
+        if (new_status or old_status) in (
+            PurchaseOrder.POStatus.DELIVERED,
+            PurchaseOrder.POStatus.COMPLETED,
+        ):
             for detail_data in order_details:
                 detail_id = detail_data.get("id")
                 if not detail_id:
@@ -554,32 +676,6 @@ class PurchaseOrderService:
 
                 ordered_qty = detail_data.get("ordered_qty", existing_detail.ordered_qty)
                 received_qty = detail_data.get("received_qty", existing_detail.received_qty or 0)
-                existing_received_qty = existing_detail.received_qty or 0
-
-                if received_qty < existing_received_qty:
-                    qty_decrease = existing_received_qty - received_qty
-                    pvw = pvw_map.get(str(existing_detail.product_variant.id))  # type: ignore[union-attr]
-                    if pvw:
-                        if pvw.physical_qty < qty_decrease:
-                            raise ValidationError(
-                                {
-                                    "order_details": f"Cannot decrease received_qty for {existing_detail.product_variant.name}. "  # type: ignore[union-attr]
-                                    f"Physical qty ({pvw.physical_qty}) is less than the decrease amount ({qty_decrease}). "
-                                    f"There may be sales on this item."
-                                }
-                            )
-
-                    cogs = cogs_map.get(str(existing_detail.product_variant.id))  # type: ignore[union-attr]
-                    if cogs:
-                        if cogs.remaining_qty < qty_decrease:
-                            raise ValidationError(
-                                {
-                                    "order_details": f"Cannot decrease received_qty for {existing_detail.product_variant.name}. "  # type: ignore[union-attr]
-                                    f"COGS remaining_qty ({cogs.remaining_qty}) is less than the decrease amount ({qty_decrease}). "
-                                    f"There may be sales on this item."
-                                }
-                            )
-
                 if received_qty > ordered_qty:
                     remarks = detail_data.get("remarks") or existing_detail.remarks
                     if not remarks:
@@ -598,9 +694,6 @@ class PurchaseOrderService:
                             }
                         )
 
-        if new_status == PurchaseOrder.POStatus.DELIVERED and not data.get("delivery_date"):
-            data["delivery_date"] = timezone.now()
-
         if new_status == PurchaseOrder.POStatus.CANCELLED:
             if old_status != PurchaseOrder.POStatus.DRAFT:
                 raise ValidationError(
@@ -609,9 +702,101 @@ class PurchaseOrderService:
                     }
                 )
 
+        inventory_service = InventoryService()
+        if receiving:
+            first_delivery = (
+                new_status == PurchaseOrder.POStatus.DELIVERED and old_status != new_status
+            )
+            delivery_date = (
+                data.get("delivery_date")
+                or (po.delivery_date if first_delivery else None)
+                or timezone.localdate(timezone=COMPANY_TZ)
+            )
+            if first_delivery:
+                data["delivery_date"] = delivery_date
+                supplied_details = {str(item.get("id")) for item in order_details}
+                pending = [
+                    {
+                        "id": detail_id,
+                        "received_qty": detail.received_qty,
+                        "received_date": detail.received_date,
+                    }
+                    for detail_id, detail in existing_details_map.items()
+                    if detail_id not in supplied_details
+                    and detail.updated_qty != detail.received_qty
+                ]
+                if pending:
+                    order_details = [*order_details, *pending]
+                    data["order_details"] = order_details
+            has_discount = data.get("has_discount", po.has_discount)
+            receipts = self._build_delivery_inventory_data(
+                order_details, existing_details_map, po, delivery_date, has_discount
+            )
+            if receipts or closing:
+                estimate = Decimal(str(po.shipping_fee or 0))
+                if {
+                    "shipping_fee_per_cbm",
+                    "forecast_shipping_fee_per_cbm",
+                    "cbm",
+                    "forecast_cbm",
+                } & data.keys():
+                    rate = data.get("shipping_fee_per_cbm", po.shipping_fee_per_cbm) or data.get(
+                        "forecast_shipping_fee_per_cbm", po.forecast_shipping_fee_per_cbm
+                    )
+                    volume = data.get("cbm", po.cbm) or data.get("forecast_cbm", po.forecast_cbm)
+                    estimate = self._calc_shipping_fee(
+                        Decimal(str(rate or 0)), Decimal(str(volume or 0))
+                    )
+                actual = data.get("actual_shipping_fee", po.actual_shipping_fee)
+                value_fee_bills = None
+                if {
+                    "exchange_rate",
+                    "delivery_fee",
+                    "commission_fee_pct",
+                    "has_discount",
+                } & data.keys():
+                    rate = Decimal(str(data.get("exchange_rate", po.exchange_rate) or 0))
+                    delivery_fee = Decimal(str(data.get("delivery_fee", po.delivery_fee) or 0))
+                    commission_pct = Decimal(
+                        str(data.get("commission_fee_pct", po.commission_fee_pct) or 0)
+                    )
+                    total_foreign = sum(
+                        (
+                            detail.discounted_total_price_foreign
+                            if has_discount and detail.discounted_total_price_foreign is not None
+                            else detail.total_price_foreign or Decimal(0)
+                            for detail in existing_details_map.values()
+                        ),
+                        Decimal(0),
+                    )
+                    value_fee_bills = (
+                        Decimal(round(delivery_fee * rate)),
+                        Decimal(round(commission_pct / Decimal(100) * total_foreign * rate)),
+                    )
+                if receipts:
+                    inventory_service.update_stock_on_po(
+                        po, PurchaseOrder.POStatus.DELIVERED, receipts
+                    )
+                inventory_service.update_cogs_on_po(
+                    po,
+                    PurchaseOrder.POStatus.COMPLETED
+                    if closing
+                    else PurchaseOrder.POStatus.DELIVERED,
+                    receipts,
+                    freight_bill=actual if closing and actual is not None else estimate,
+                    value_fee_bills=value_fee_bills,
+                    has_discount=has_discount,
+                )
+            if receipts:
+                variant_ids = [str(item["product_variant_id"]) for item in receipts]
+                company_id = str(po.company.id)
+                transaction.on_commit(
+                    lambda: self._trigger_shopee_sync_batch(variant_ids, company_id)
+                )
+
         inventory_data = []
-        if new_status == PurchaseOrder.POStatus.ORDERED:
-            for detail in po.order_details.all():
+        if new_status == PurchaseOrder.POStatus.ORDERED and old_status != new_status:
+            for detail in existing_details_map.values():
                 if detail.product_variant_id is None:  # type: ignore[attr-defined]
                     continue
                 inventory_data.append(
@@ -627,55 +812,32 @@ class PurchaseOrderService:
 
             AccountsPayableService().create_payable_from_po(po)
             self._snapshot_sales_metrics_at_ordered(po)
-
-        elif new_status == PurchaseOrder.POStatus.DELIVERED:
-            inventory_data = self._build_delivery_inventory_data(
-                order_details, existing_details_map, po
-            )
-
-        elif new_status == PurchaseOrder.POStatus.COMPLETED:
-            for detail in po.order_details.all():
+        elif closing:
+            submitted_qty = {
+                str(item["id"]): item["received_qty"]
+                for item in order_details
+                if item.get("id") and "received_qty" in item
+            }
+            for detail_id, detail in existing_details_map.items():
                 if detail.product_variant_id is None:  # type: ignore[attr-defined]
                     continue
                 inventory_data.append(
                     {
                         "product_variant_id": detail.product_variant.id,  # type: ignore[union-attr]
                         "ordered_qty": detail.ordered_qty,
-                        "received_qty": detail.received_qty or 0,
-                        "updated_qty": detail.received_qty or 0,
+                        "received_qty": submitted_qty.get(detail_id, detail.received_qty),
                         "note": f"Stock movement for PO {po.purchase_order_number} completed",
                     }
                 )
 
         if inventory_data:
-            inventory_service = InventoryService()
-            status_for_inventory: str = new_status  # type: ignore[assignment]
             inventory_service.update_stock_on_po(
                 po=po,
-                new_status=status_for_inventory,
+                new_status=new_status or old_status,
                 data=inventory_data,
             )
-            inventory_service.update_cogs_on_po(
-                po=po,
-                new_status=status_for_inventory,
-                data=inventory_data,
-            )
-
-        if new_status == PurchaseOrder.POStatus.DELIVERED and inventory_data:
-            variant_ids_to_sync = [str(item["product_variant_id"]) for item in inventory_data]
-            _ids = variant_ids_to_sync
-            _company_id = str(po.company.id)
-            transaction.on_commit(lambda: self._trigger_shopee_sync_batch(_ids, _company_id))
 
         details_data = data.pop("order_details", None)
-
-        original_received_qtys = {}
-        if details_data is not None and old_status == PurchaseOrder.POStatus.DELIVERED:
-            existing_details_map = {str(d.id): d for d in po.order_details.all()}
-            for detail_data in details_data:
-                if detail_id := detail_data.get("id"):
-                    if existing_detail := existing_details_map.get(detail_id):
-                        original_received_qtys[detail_id] = existing_detail.received_qty or 0
 
         if new_status and new_status != old_status:
             from apps.purchasing.models import PurchaseOrderStatusHistory
@@ -712,40 +874,6 @@ class PurchaseOrderService:
         self._recalculate_forecast_cbm(po)
         self._recalculate_po_totals(po)
 
-        incremental_order_details = order_details if order_details and new_status is None else None
-
-        if (
-            old_status == PurchaseOrder.POStatus.DELIVERED
-            and new_status is None
-            and incremental_order_details
-        ):
-            existing_details_map = {str(d.id): d for d in po.order_details.all()}
-
-            inventory_data = self._build_delivery_inventory_data(
-                incremental_order_details,
-                existing_details_map,
-                po,
-                baseline_received_qtys=original_received_qtys,
-            )
-
-            if inventory_data:
-                inventory_service = InventoryService()
-                inventory_service.update_stock_on_po(
-                    po=po,
-                    new_status=PurchaseOrder.POStatus.DELIVERED,
-                    data=inventory_data,
-                )
-                inventory_service.update_cogs_on_po(
-                    po=po,
-                    new_status=PurchaseOrder.POStatus.DELIVERED,
-                    data=inventory_data,
-                )
-
-                variant_ids_to_sync = [str(item["product_variant_id"]) for item in inventory_data]
-                _ids = variant_ids_to_sync
-                _company_id = str(po.company.id)
-                transaction.on_commit(lambda: self._trigger_shopee_sync_batch(_ids, _company_id))
-
         return po
 
     def _update_order_details(
@@ -781,18 +909,21 @@ class PurchaseOrderService:
                     else:
                         raise ValidationError(f"Detail with id {detail_id} not found")
                 else:
-                    is_delivered = new_status == PurchaseOrder.POStatus.DELIVERED
+                    tracks_receipt = new_status == PurchaseOrder.POStatus.DELIVERED or (
+                        current_status == PurchaseOrder.POStatus.DELIVERED
+                        and new_status == PurchaseOrder.POStatus.COMPLETED
+                    )
                     for attr, value in detail_data.items():
                         if attr == "id":
                             continue
-                        if is_delivered and attr in ("updated_qty", "received_qty"):
+                        if tracks_receipt and attr in ("updated_qty", "received_qty"):
                             continue
                         setattr(detail, attr, value)
                         update_fields_set.add(attr)
 
-                    if is_delivered:
-                        detail.updated_qty = detail_data.get("received_qty", 0)
-                        detail.received_qty = detail_data.get("received_qty", 0)
+                    if tracks_receipt and "received_qty" in detail_data:
+                        detail.updated_qty = detail_data["received_qty"]
+                        detail.received_qty = detail_data["received_qty"]
                         update_fields_set.update(["updated_qty", "received_qty"])
 
                     update_details.append(detail)

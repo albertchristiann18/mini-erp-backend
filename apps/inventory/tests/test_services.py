@@ -751,7 +751,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
         self.assertEqual(cogs.cogs_amount, 22000)
 
     def test_update_cogs_on_po_subsequent_delivery(self):
-        """Test COGS is updated when received_qty increases on subsequent delivery."""
+        """A later receipt adds a layer for the delta and preserves the original layer."""
         po = PurchaseOrderFactory(
             warehouse=self.warehouse,
             company=self.company,
@@ -759,7 +759,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             exchange_rate=2200,
         )
 
-        ProductCogsFactory(
+        original = ProductCogsFactory(
             company=self.company,
             product_variant=self.product_variant,
             warehouse=self.warehouse,
@@ -787,15 +787,15 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             data=data,
         )
 
-        cogs = ProductCogs.objects.filter(
+        cogs = ProductCogs.objects.exclude(pk=original.pk).get(
             product_variant=self.product_variant,
             warehouse=self.warehouse,
             reference_number=po.purchase_order_number,
-        ).first()
+        )
 
-        self.assertIsNotNone(cogs)
-        self.assertEqual(cogs.original_qty, 80)
-        self.assertEqual(cogs.remaining_qty, 80)
+        original.refresh_from_db()
+        self.assertEqual((original.original_qty, original.remaining_qty), (50, 50))
+        self.assertEqual((cogs.original_qty, cogs.remaining_qty), (30, 30))
 
     def test_update_cogs_on_po_ordered_status_no_op(self):
         """Test that COGS is not affected when PO status is ORDERED."""
@@ -860,6 +860,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             shipping_fee_per_cbm=shipping_fee_per_cbm,
             cbm=cbm,
             shipping_fee=shipping_fee,
+            total_ordered_qty=10,
             delivery_fee=Decimal("100.5"),
             commission_fee=22000,
             total_item_amount=220000,
@@ -937,6 +938,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             shipping_fee_per_cbm=shipping_fee_per_cbm,
             cbm=cbm,
             shipping_fee=shipping_fee,
+            total_ordered_qty=20,
             delivery_fee=Decimal("0"),
         )
 
@@ -1020,6 +1022,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             shipping_fee_per_cbm=shipping_fee_per_cbm,
             cbm=cbm,
             shipping_fee=shipping_fee,
+            total_ordered_qty=20,
             delivery_fee=Decimal("0"),
         )
 
@@ -1144,6 +1147,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             status=PurchaseOrder.POStatus.SHIPPED,
             exchange_rate=2200,
             shipping_fee=10000,
+            total_ordered_qty=20,
             shipping_fee_per_cbm=100000,
             cbm=Decimal("0.09"),
             delivery_fee=Decimal("50"),
@@ -1196,8 +1200,8 @@ class InventoryServiceCOGSUpdateTest(TestCase):
         total_cbm = cbm1 + cbm2
 
         # Shipping: CBM-proportional
-        expected_shipping1 = int(round(10000 * cbm1 / total_cbm))
-        expected_shipping2 = int(round(10000 * cbm2 / total_cbm))
+        expected_shipping1 = (10000 * cbm1 / total_cbm).quantize(Decimal("0.01"))
+        expected_shipping2 = (10000 * cbm2 / total_cbm).quantize(Decimal("0.01"))
         self.assertEqual(cogs1.allocated_shipping_fee, expected_shipping1)
         self.assertEqual(cogs2.allocated_shipping_fee, expected_shipping2)
 
@@ -1205,16 +1209,18 @@ class InventoryServiceCOGSUpdateTest(TestCase):
         total_delivery_idr = Decimal("50") * 2200
         value_ratio1 = Decimal("220000") / Decimal("660000")
         value_ratio2 = Decimal("440000") / Decimal("660000")
-        expected_delivery1 = int(round(total_delivery_idr * value_ratio1))
-        expected_delivery2 = int(round(total_delivery_idr * value_ratio2))
+        expected_delivery1 = (total_delivery_idr * value_ratio1).quantize(Decimal("0.01"))
+        expected_delivery2 = (total_delivery_idr * value_ratio2).quantize(Decimal("0.01"))
         self.assertEqual(cogs1.allocated_delivery_fee, expected_delivery1)
         self.assertEqual(cogs2.allocated_delivery_fee, expected_delivery2)
 
         # Commission: value-proportional
-        expected_commission1 = int(round(Decimal("22000") * value_ratio1))
-        expected_commission2 = int(round(Decimal("22000") * value_ratio2))
+        expected_commission1 = (Decimal("22000") * value_ratio1).quantize(Decimal("0.01"))
+        expected_commission2 = (Decimal("22000") * value_ratio2).quantize(Decimal("0.01"))
         self.assertEqual(cogs1.allocated_commission_fee, expected_commission1)
         self.assertEqual(cogs2.allocated_commission_fee, expected_commission2)
+        self.assertEqual(cogs1.remaining_cost, Decimal("265111.11"))
+        self.assertEqual(cogs2.remaining_cost, Decimal("536888.89"))
 
     def test_cogs_value_proportional_delivery_and_commission(self):
         """2 items with different values: delivery_fee and commission allocated proportionally by item value."""
@@ -1238,6 +1244,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             status=PurchaseOrder.POStatus.SHIPPED,
             exchange_rate=2200,
             shipping_fee=5000,
+            total_ordered_qty=20,
             shipping_fee_per_cbm=100000,
             cbm=Decimal("0.02"),
             delivery_fee=Decimal("100"),
@@ -1290,16 +1297,16 @@ class InventoryServiceCOGSUpdateTest(TestCase):
 
         # Delivery fee: value-proportional
         total_delivery_idr = Decimal("100") * 2200
-        expected_delivery1 = int(round(total_delivery_idr * Decimal("220000") / Decimal("660000")))
-        expected_delivery2 = int(round(total_delivery_idr * Decimal("440000") / Decimal("660000")))
+        expected_delivery1 = (total_delivery_idr / 3).quantize(Decimal("0.01"))
+        expected_delivery2 = (total_delivery_idr * 2 / 3).quantize(Decimal("0.01"))
         self.assertEqual(cogs1.allocated_delivery_fee, expected_delivery1)
         self.assertEqual(cogs2.allocated_delivery_fee, expected_delivery2)
 
         # Commission: value-proportional
-        expected_commission1 = int(round(Decimal("33000") * Decimal("220000") / Decimal("660000")))
-        expected_commission2 = int(round(Decimal("33000") * Decimal("440000") / Decimal("660000")))
-        self.assertEqual(cogs1.allocated_commission_fee, expected_commission1)
-        self.assertEqual(cogs2.allocated_commission_fee, expected_commission2)
+        self.assertEqual(cogs1.allocated_commission_fee, Decimal("11000.00"))
+        self.assertEqual(cogs2.allocated_commission_fee, Decimal("22000.00"))
+        self.assertEqual(cogs1.remaining_cost, Decimal("306833.33"))
+        self.assertEqual(cogs2.remaining_cost, Decimal("611166.67"))
 
     def test_cogs_amount_includes_commission(self):
         """cogs_amount = unit_price_idr + shipping_per_unit + delivery_per_unit + commission_per_unit."""
@@ -1315,6 +1322,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             status=PurchaseOrder.POStatus.SHIPPED,
             exchange_rate=2200,
             shipping_fee=1000,
+            total_ordered_qty=10,
             shipping_fee_per_cbm=100000,
             cbm=Decimal("0.01"),
             delivery_fee=Decimal("50"),
@@ -1381,7 +1389,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             product_variant=product_variant3, warehouse=self.warehouse, company=self.company
         )
 
-        # Naive per-item rounding (int(round(1_000_000 * 1/3))) gives 333,333 x 3 = 999,999.
+        # Individual rounding to cents would lose one cent across the three items.
         shipping_fee = 1_000_000
 
         po = PurchaseOrderFactory(
@@ -1390,6 +1398,7 @@ class InventoryServiceCOGSUpdateTest(TestCase):
             status=PurchaseOrder.POStatus.SHIPPED,
             exchange_rate=2200,
             shipping_fee=shipping_fee,
+            total_ordered_qty=30,
             shipping_fee_per_cbm=100000,
             cbm=Decimal("0.03"),
             delivery_fee=Decimal("0"),
@@ -1596,7 +1605,7 @@ class AdjustStockBatchServiceTest(TestCase):
     def setUp(self):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
-        self.product_variant = ProductVariantFactory(company=self.company)
+        self.product_variant = ProductVariantFactory(product__company=self.company)
         self.pvw = ProductVariantWarehouseFactory(
             product_variant=self.product_variant,
             warehouse=self.warehouse,
@@ -1604,6 +1613,33 @@ class AdjustStockBatchServiceTest(TestCase):
             physical_qty=10,
         )
         self.service = InventoryService()
+
+    def test_costed_reduction_consumes_the_remaining_fifo_cent(self):
+        layer = ProductCogsFactory(
+            company=self.company,
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("10.00"),
+            original_qty=3,
+            remaining_qty=3,
+            original_cost=Decimal("30.01"),
+            remaining_cost=Decimal("30.01"),
+        )
+        update = {
+            "warehouse_id": str(self.warehouse.id),
+            "variant_id": str(self.product_variant.id),
+            "type": "min",
+            "qty": 3,
+            "reason": "adjustment",
+        }
+
+        self.service.adjust_stock_batch([update], company_id=str(self.company.id), costed=True)
+
+        layer.refresh_from_db()
+        self.pvw.refresh_from_db()
+        self.assertEqual(layer.remaining_cost, Decimal("0.00"))
+        self.assertEqual(self.pvw.physical_qty, 7)
+        self.assertEqual(StockMovement.objects.get().inventory_value, Decimal("-30.01"))
 
     def test_add_increases_stock(self):
         result = self.service.adjust_stock_batch(

@@ -21,10 +21,13 @@ from apps.catalog.tests.factories import (
     ProductFactory,
     ProductVariantFactory,
 )
-from apps.finance.tests.factories import AccountsPayableFactory
-from apps.inventory.models import ProductCogs, ProductVariantWarehouse
+from apps.finance.services.period_service import COMPANY_TZ, PeriodClosed, period_for
+from apps.finance.services.report_service import ReportService
+from apps.finance.tests.factories import AccountsPayableFactory, PeriodCloseFactory
+from apps.inventory.models import ProductCogs, ProductVariantWarehouse, StockMovement
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import (
     ColorAbbreviation,
     ProductSupplier,
@@ -41,9 +44,326 @@ from apps.purchasing.tests.factories import (
     PurchaseOrderFactory,
     SupplierFactory,
 )
+from apps.sales.services.cogs_consumption import CogsConsumptionService
+from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
 from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
 from core.models import UserProfile
 from core.utils import compress_pdf_iterative
+
+
+class PurchaseOrderFreightSettlementTest(TestCase):
+    def setUp(self):
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        product = ProductFactory(company=self.company, length=10, width=10, height=10)
+        self.variant = ProductVariantFactory(product=product, company=self.company)
+        self.service = PurchaseOrderService()
+        self.po = PurchaseOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            status=PurchaseOrder.POStatus.SHIPPED,
+            total_ordered_qty=10,
+            shipping_fee=Decimal("100.00"),
+            shipping_fee_per_cbm=Decimal("1000.00"),
+        )
+        self.detail = PurchaseOrderDetailFactory(
+            company=self.company,
+            purchase_order=self.po,
+            product_variant=self.variant,
+            ordered_qty=10,
+            remarks="Supplier will not ship the remaining units.",
+        )
+
+    def receive(self, quantity, **changes):
+        self.service.update_purchase_order(
+            self.po,
+            {
+                "status": PurchaseOrder.POStatus.DELIVERED,
+                "order_details": [{"id": str(self.detail.pk), "received_qty": quantity}],
+                **changes,
+            },
+        )
+
+    def complete(self, **changes):
+        self.service.update_purchase_order(
+            self.po, {"status": PurchaseOrder.POStatus.COMPLETED, **changes}
+        )
+
+    def test_prorates_estimate_then_puts_actual_remainder_on_closing_receipt(self):
+        self.receive(4, actual_shipping_fee=Decimal("75.03"))
+
+        first = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        self.assertEqual(first.allocated_shipping_fee, Decimal("40.00"))
+
+        self.complete(order_details=[{"id": str(self.detail.pk), "received_qty": 9}])
+
+        first.refresh_from_db()
+        closing = ProductCogs.objects.get(purchase_order_detail=self.detail, original_qty=5)
+        self.assertEqual(first.allocated_shipping_fee, Decimal("40.00"))
+        self.assertEqual(closing.allocated_shipping_fee, Decimal("35.03"))
+
+    def test_spreads_remaining_bill_on_unsold_po_stock_and_preserves_sold_cogs(self):
+        self.receive(4)
+        sales_item = SalesOrderItemFactory(
+            sales_order=SalesOrderFactory(company=self.company, warehouse=self.warehouse),
+            product_variant=self.variant,
+            quantity=2,
+        )
+        (sale,) = CogsConsumptionService().consume_fifo(sales_item, self.warehouse.pk)
+
+        self.complete(actual_shipping_fee=Decimal("50.02"))
+
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        sale.refresh_from_db()
+        self.assertEqual(sale.cogs_per_unit, Decimal("10010.00"))
+        self.assertEqual(layer.allocated_shipping_fee, Decimal("50.02"))
+        self.assertEqual(layer.cogs_amount, Decimal("10015.01"))
+
+    def test_closing_receipt_uses_full_goods_price_when_discount_is_removed(self):
+        self.po.has_discount = True
+        self.po.exchange_rate = Decimal("2000")
+        self.po.save(update_fields=["has_discount", "exchange_rate"])
+        PurchaseOrderDetail.objects.filter(pk=self.detail.pk).update(
+            unit_price_foreign=Decimal("5.00"), discounted_unit_price_foreign=Decimal("4.00")
+        )
+        self.receive(4)
+        sales_item = SalesOrderItemFactory(
+            sales_order=SalesOrderFactory(company=self.company, warehouse=self.warehouse),
+            product_variant=self.variant,
+            quantity=1,
+        )
+        (sale,) = CogsConsumptionService().consume_fifo(sales_item, self.warehouse.pk)
+
+        self.complete(
+            has_discount=False,
+            actual_shipping_fee=Decimal("40.00"),
+            order_details=[{"id": str(self.detail.pk), "received_qty": 9}],
+        )
+
+        closing = ProductCogs.objects.get(purchase_order_detail=self.detail, original_qty=5)
+        sale.refresh_from_db()
+        self.assertEqual(closing.original_cost, Decimal("50000.00"))
+        self.assertEqual(sale.cogs_per_unit, Decimal("8010.00"))
+
+    def test_posts_remaining_freight_once_as_inventory_adjustment_when_stock_is_sold(self):
+        self.receive(4)
+        sales_item = SalesOrderItemFactory(
+            sales_order=SalesOrderFactory(company=self.company, warehouse=self.warehouse),
+            product_variant=self.variant,
+            quantity=4,
+        )
+        CogsConsumptionService().consume_fifo(sales_item, self.warehouse.pk)
+
+        self.complete(actual_shipping_fee=Decimal("50.01"))
+        self.complete(actual_shipping_fee=Decimal("50.01"))
+
+        adjustment = self.po.freight_adjustment
+        self.assertEqual(adjustment.amount, Decimal("10.01"))
+        self.assertEqual(adjustment.company, self.company)
+        self.assertEqual(
+            timezone.localdate(adjustment.occurred_at, timezone=COMPANY_TZ),
+            timezone.localdate(timezone=COMPANY_TZ),
+        )
+
+    def test_posts_negative_inventory_adjustment_for_an_explicit_zero_actual_bill(self):
+        self.receive(4)
+        self.complete(actual_shipping_fee=Decimal("0.00"))
+
+        self.assertEqual(self.po.freight_adjustment.amount, Decimal("-40.00"))
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        self.assertEqual(layer.cogs_amount, Decimal("10010.00"))
+
+    def test_over_receipts_stop_booking_provisional_freight_at_the_estimate(self):
+        self.receive(8)
+        self.receive(12)
+        self.complete()
+
+        fees = ProductCogs.objects.filter(purchase_order_detail=self.detail).values_list(
+            "allocated_shipping_fee", flat=True
+        )
+        self.assertCountEqual(fees, [Decimal("80.00"), Decimal("20.00")])
+
+    def test_releasing_freight_for_corrected_receipts_leaves_the_remaining_unit_cost(self):
+        self.receive(4)
+        self.receive(3)
+        self.complete(actual_shipping_fee=Decimal("33.00"))
+
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        self.assertEqual(layer.allocated_shipping_fee, Decimal("33.00"))
+        self.assertEqual(layer.cogs_amount, Decimal("10011.00"))
+
+    def test_ambiguous_historical_freight_prevents_completion(self):
+        self.receive(4)
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        layer.purchase_order_detail = None
+        layer.save(update_fields=["purchase_order_detail"])
+        PurchaseOrderDetailFactory(
+            company=self.company,
+            purchase_order=self.po,
+            product_variant=self.variant,
+            ordered_qty=1,
+        )
+
+        with self.assertRaisesRegex(ValidationError, "Cannot attribute historical freight"):
+            self.complete(actual_shipping_fee=Decimal("50.00"))
+
+        self.po.refresh_from_db()
+        self.assertEqual(self.po.status, PurchaseOrder.POStatus.DELIVERED)
+
+    def test_legacy_layers_are_matched_only_inside_the_purchase_orders_warehouse(self):
+        self.receive(4)
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        layer.purchase_order_detail = None
+        layer.save(update_fields=["purchase_order_detail"])
+        self.po.allocated_shipping_fee = None
+        self.po.save(update_fields=["allocated_shipping_fee"])
+        other_warehouse_layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=WarehouseFactory(company=self.company),
+            product_variant=self.variant,
+            reference_number=self.po.purchase_order_number,
+            allocated_shipping_fee=Decimal("10.00"),
+        )
+
+        self.complete(actual_shipping_fee=Decimal("44.00"))
+
+        layer.refresh_from_db()
+        other_warehouse_layer.refresh_from_db()
+        self.assertEqual(layer.allocated_shipping_fee, Decimal("44.00"))
+        self.assertEqual(other_warehouse_layer.allocated_shipping_fee, Decimal("10.00"))
+
+    def test_completion_pools_freight_across_variants_weighted_by_remaining_volume(self):
+        large_product = ProductFactory(company=self.company, length=20, width=20, height=20)
+        large_variant = ProductVariantFactory(product=large_product, company=self.company)
+        large_detail = PurchaseOrderDetailFactory(
+            company=self.company,
+            purchase_order=self.po,
+            product_variant=large_variant,
+            ordered_qty=10,
+        )
+        self.po.total_ordered_qty = 20
+        self.po.save(update_fields=["total_ordered_qty"])
+        self.receive(
+            4,
+            order_details=[
+                {"id": str(self.detail.pk), "received_qty": 4},
+                {"id": str(large_detail.pk), "received_qty": 2},
+            ],
+        )
+
+        self.complete(actual_shipping_fee=Decimal("40.00"))
+
+        small_layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        large_layer = ProductCogs.objects.get(purchase_order_detail=large_detail)
+        self.assertEqual(small_layer.allocated_shipping_fee, Decimal("8.00"))
+        self.assertEqual(large_layer.allocated_shipping_fee, Decimal("32.00"))
+
+    def test_delivery_and_commission_are_booked_once_across_receipt_batches(self):
+        self.po.exchange_rate = Decimal("1.00")
+        self.po.delivery_fee = Decimal("80.00")
+        self.po.commission_fee = Decimal("20.00")
+        self.po.commission_fee_pct = 2
+        self.po.total_item_amount = Decimal("100000.00")
+        self.po.save()
+        self.detail.total_price_foreign = Decimal("1000.00")
+        self.detail.total_price_base = Decimal("100000.00")
+        self.detail.discounted_total_price_base = Decimal("100000.00")
+        self.detail.save()
+
+        self.receive(4)
+        self.receive(7)
+        self.complete(order_details=[{"id": str(self.detail.pk), "received_qty": 9}])
+
+        fees = ProductCogs.objects.filter(purchase_order_detail=self.detail).values_list(
+            "allocated_delivery_fee", "allocated_commission_fee"
+        )
+        self.assertCountEqual(
+            fees,
+            [
+                (Decimal("32.00"), Decimal("8.00")),
+                (Decimal("24.00"), Decimal("6.00")),
+                (Decimal("24.00"), Decimal("6.00")),
+            ],
+        )
+
+    def test_pooled_commission_uses_full_goods_prices_when_discount_is_removed(self):
+        self.po.has_discount = True
+        self.po.total_ordered_qty = 20
+        self.po.save(update_fields=["has_discount", "total_ordered_qty"])
+        PurchaseOrderDetail.objects.filter(pk=self.detail.pk).update(
+            total_price_foreign=Decimal("1000"),
+            total_price_base=Decimal("1000"),
+            discounted_total_price_foreign=Decimal("500"),
+            discounted_total_price_base=Decimal("500"),
+        )
+        other = PurchaseOrderDetailFactory(
+            company=self.company,
+            purchase_order=self.po,
+            product_variant=ProductVariantFactory(product__company=self.company),
+            ordered_qty=10,
+            total_price_foreign=Decimal("1000"),
+            total_price_base=Decimal("1000"),
+        )
+        self.receive(
+            2,
+            order_details=[
+                {"id": str(self.detail.pk), "received_qty": 2},
+                {"id": str(other.pk), "received_qty": 2},
+            ],
+        )
+
+        self.complete(has_discount=False, commission_fee_pct=10, exchange_rate=Decimal("1.00"))
+
+        fees = ProductCogs.objects.filter(
+            purchase_order_detail__in=[self.detail, other]
+        ).values_list("allocated_commission_fee", flat=True)
+        self.assertCountEqual(fees, [Decimal("100.00"), Decimal("100.00")])
+
+    def test_unsold_inventory_and_returns_keep_the_last_freight_cent(self):
+        self.receive(3, shipping_fee_per_cbm=Decimal("0.00"))
+        self.complete(actual_shipping_fee=Decimal("0.01"))
+
+        def inventory_value():
+            return ReportService().balance_sheet(str(self.company.pk), date.today())["assets"][
+                "inventory_value"
+            ]
+
+        self.assertEqual(inventory_value(), Decimal("30000.01"))
+        sales_item = SalesOrderItemFactory(
+            sales_order=SalesOrderFactory(company=self.company, warehouse=self.warehouse),
+            product_variant=self.variant,
+            quantity=3,
+        )
+        consumption = CogsConsumptionService()
+        (sale,) = consumption.consume_fifo(sales_item, self.warehouse.pk)
+        self.assertEqual(sale.total_cogs, Decimal("30000.01"))
+
+        self.assertEqual(consumption.partial_reverse_fifo(sales_item, 1), Decimal("10000.01"))
+        sale.refresh_from_db()
+        self.assertEqual(sale.total_cogs, Decimal("20000.00"))
+        self.assertEqual(inventory_value(), Decimal("10000.01"))
+
+        consumption.reverse_fifo(sales_item)
+        self.assertEqual(inventory_value(), Decimal("30000.01"))
+
+    def test_cannot_pool_freight_in_the_buyers_closed_period(self):
+        buyer = BusinessEntityFactory(company=self.company)
+        self.po.buying_entity = buyer
+        self.po.save(update_fields=["buying_entity"])
+        self.receive(4)
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=buyer,
+            period=period_for(self.company, timezone.now()),
+        )
+
+        with self.assertRaises(PeriodClosed):
+            self.complete(actual_shipping_fee=Decimal("50.00"))
+
+        self.po.refresh_from_db()
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        self.assertEqual(self.po.status, PurchaseOrder.POStatus.DELIVERED)
+        self.assertEqual(layer.allocated_shipping_fee, Decimal("40.00"))
 
 
 class PurchaseOrderServiceTest(TestCase):
@@ -284,6 +604,7 @@ class PurchaseOrderServiceTest(TestCase):
             company=self.company,
             status=PurchaseOrder.POStatus.DELIVERED,
         )
+        po.refresh_from_db()
         detail = PurchaseOrderDetailFactory(
             purchase_order=po,
             company=self.company,
@@ -482,6 +803,352 @@ class PurchaseOrderServiceTest(TestCase):
         self.assertEqual(stock.physical_qty, Decimal("6"))
         self.assertEqual(stock.incoming_qty, Decimal("4"))
         self.assertEqual(layer.original_qty, Decimal("6"))
+
+    def test_receipts_create_separately_dated_layers_and_retry_does_not_add_stock(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.SHIPPED,
+            invoice_date=date(2026, 1, 1),
+            exchange_rate=Decimal("2000"),
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+            unit_price_foreign=Decimal("10"),
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            incoming_qty=10,
+            physical_qty=0,
+        )
+        for qty, received_date in ((4, "2026-02-01"), (7, "2026-03-01"), (7, "2026-03-01")):
+            self.service.update_purchase_order(
+                po,
+                {
+                    "status": PurchaseOrder.POStatus.DELIVERED,
+                    "delivery_date": date.fromisoformat(received_date),
+                    "order_details": [
+                        {"id": str(detail.id), "received_qty": qty, "received_date": received_date}
+                    ],
+                },
+            )
+
+        layers = ProductCogs.objects.filter(reference_number=po.purchase_order_number)
+        self.assertEqual(
+            list(
+                layers.order_by("transaction_date").values_list(
+                    "transaction_date", "original_qty", "remaining_qty"
+                )
+            ),
+            [(date(2026, 2, 1), 4, 4), (date(2026, 3, 1), 3, 3)],
+        )
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 7)
+        self.assertEqual(stock.incoming_qty, 3)
+        self.assertEqual(
+            list(
+                StockMovement.objects.filter(
+                    reference_number=po.purchase_order_number, field_change="incoming_qty"
+                )
+                .order_by("cdate", "id")
+                .values_list("quantity", "balance_before", "balance_after")
+            ),
+            [(-4, 10, 6), (-3, 6, 3)],
+        )
+
+    def test_duplicate_detail_receipt_is_rejected_without_applying_stock_or_layers(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse, company=self.company, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        po.refresh_from_db()
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+        )
+        stock = ProductVariantWarehouseFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            incoming_qty=10,
+            physical_qty=0,
+        )
+        receipt = {"id": str(detail.id), "received_qty": 4}
+
+        with self.assertRaisesMessage(ValidationError, "same order detail"):
+            self.service.update_purchase_order(po, {"order_details": [receipt, receipt.copy()]})
+
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        self.assertEqual((detail.received_qty, detail.updated_qty), (0, 0))
+        self.assertEqual((stock.physical_qty, stock.incoming_qty), (0, 10))
+        self.assertFalse(
+            ProductCogs.objects.filter(reference_number=po.purchase_order_number).exists()
+        )
+        self.assertFalse(
+            StockMovement.objects.filter(reference_number=po.purchase_order_number).exists()
+        )
+
+    def test_receipt_rejects_foreign_variant_even_on_an_owned_po(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse, company=self.company, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        po.refresh_from_db()
+        foreign_variant = ProductVariantFactory(total_available_qty=5)
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=foreign_variant,
+            ordered_qty=10,
+        )
+
+        with self.assertRaisesMessage(ValidationError, "does not belong to this company"):
+            self.service.update_purchase_order(
+                po, {"order_details": [{"id": str(detail.id), "received_qty": 4}]}
+            )
+
+        detail.refresh_from_db()
+        foreign_variant.refresh_from_db()
+        self.assertEqual((detail.received_qty, detail.updated_qty), (0, 0))
+        self.assertEqual(foreign_variant.total_available_qty, 5)
+        self.assertFalse(
+            ProductCogs.objects.filter(reference_number=po.purchase_order_number).exists()
+        )
+        self.assertFalse(
+            StockMovement.objects.filter(reference_number=po.purchase_order_number).exists()
+        )
+
+    def test_correction_does_not_remove_units_from_another_detail_for_the_same_variant(
+        self,
+    ) -> None:
+        po = PurchaseOrderFactory(
+            company=self.company, warehouse=self.warehouse, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        first = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=5,
+        )
+        second = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=5,
+        )
+        self.service.update_purchase_order(
+            po,
+            {
+                "order_details": [
+                    {"id": str(first.id), "received_qty": 2, "received_date": "2026-01-01"},
+                    {"id": str(second.id), "received_qty": 3, "received_date": "2026-01-02"},
+                ]
+            },
+        )
+        self.service.update_purchase_order(
+            po, {"order_details": [{"id": str(first.id), "received_qty": 1}]}
+        )
+
+        layers = ProductCogs.objects.filter(reference_number=po.purchase_order_number)
+        self.assertEqual(
+            list(layers.order_by("transaction_date").values_list("original_qty", "remaining_qty")),
+            [(1, 1), (3, 3)],
+        )
+
+    def test_legacy_receipt_correction_rejects_an_ambiguous_po_reference(self) -> None:
+        po, other = [
+            PurchaseOrderFactory(
+                company=self.company,
+                warehouse=self.warehouse,
+                status=PurchaseOrder.POStatus.DELIVERED,
+            )
+            for _ in range(2)
+        ]
+        po.refresh_from_db()
+        PurchaseOrder.objects.filter(pk=other.pk).update(
+            purchase_order_number=po.purchase_order_number
+        )
+        detail, _ = [
+            PurchaseOrderDetailFactory(
+                purchase_order=order,
+                company=self.company,
+                product_variant=self.product_variant,
+                ordered_qty=5,
+                received_qty=5,
+                updated_qty=5,
+            )
+            for order in (po, other)
+        ]
+        stock = ProductVariantWarehouseFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            physical_qty=5,
+        )
+        layer = ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            original_qty=5,
+            remaining_qty=5,
+        )
+
+        with self.assertRaisesMessage(ValidationError, "newest receipt"):
+            self.service.update_purchase_order(
+                po, {"order_details": [{"id": str(detail.id), "received_qty": 4}]}
+            )
+
+        stock.refresh_from_db()
+        detail.refresh_from_db()
+        layer.refresh_from_db()
+        self.assertEqual((stock.physical_qty, detail.received_qty, layer.remaining_qty), (5, 5, 5))
+
+    def test_ordering_a_po_twice_does_not_duplicate_incoming_stock(self) -> None:
+        po = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)
+        PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=5,
+        )
+        stale = PurchaseOrder.objects.get(pk=po.pk)
+        for instance in (po, stale):
+            self.service.update_purchase_order(instance, {"status": PurchaseOrder.POStatus.ORDERED})
+
+        stock = ProductVariantWarehouse.objects.get(
+            product_variant=self.product_variant, warehouse=self.warehouse
+        )
+        self.assertEqual(stock.incoming_qty, 5)
+
+    def test_receipt_cannot_move_the_order_to_another_warehouse(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse, company=self.company, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        alternate = WarehouseFactory(company=self.company)
+        with self.assertRaisesMessage(ValidationError, "Cannot change the warehouse"):
+            self.service.update_purchase_order(po, {"warehouse_id": str(alternate.id)})
+        po.refresh_from_db()
+        self.assertEqual(po.warehouse, self.warehouse)
+
+    def test_receipt_correction_changes_only_the_latest_layer_and_keeps_its_unit_cost(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse, company=self.company, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        po.refresh_from_db()
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+            received_qty=10,
+            updated_qty=10,
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            physical_qty=8,
+            incoming_qty=0,
+        )
+        layers = {
+            "company": self.company,
+            "warehouse": self.warehouse,
+            "product_variant": self.product_variant,
+            "reference_number": po.purchase_order_number,
+        }
+        older = ProductCogsFactory(
+            **layers, transaction_date=date(2026, 2, 1), original_qty=5, remaining_qty=3
+        )
+        latest = ProductCogsFactory(
+            **layers,
+            transaction_date=date(2026, 3, 1),
+            original_qty=5,
+            remaining_qty=5,
+            cogs_amount=Decimal("16250.00"),
+        )
+
+        self.service.update_purchase_order(
+            po, {"order_details": [{"id": str(detail.id), "received_qty": 7}]}
+        )
+
+        older.refresh_from_db()
+        latest.refresh_from_db()
+        stock.refresh_from_db()
+        self.assertEqual((older.original_qty, older.remaining_qty), (5, 3))
+        self.assertEqual((latest.original_qty, latest.remaining_qty), (2, 2))
+        self.assertEqual(latest.cogs_amount, Decimal("16250.00"))
+        self.assertEqual((stock.physical_qty, stock.incoming_qty), (5, 3))
+        with self.assertRaisesMessage(ValidationError, "newest receipt"):
+            self.service.update_purchase_order(
+                po, {"order_details": [{"id": str(detail.id), "received_qty": 4}]}
+            )
+        detail.refresh_from_db()
+        stock.refresh_from_db()
+        self.assertEqual(detail.received_qty, 7)
+        self.assertEqual((stock.physical_qty, stock.incoming_qty), (5, 3))
+        for quantity in (5, 4):
+            self.service.update_purchase_order(
+                po, {"order_details": [{"id": str(detail.id), "received_qty": quantity}]}
+            )
+        older.refresh_from_db()
+        latest.refresh_from_db()
+        self.assertEqual((latest.original_qty, latest.remaining_qty), (0, 0))
+        self.assertEqual((older.original_qty, older.remaining_qty), (4, 2))
+
+    def test_completing_a_po_receives_the_final_batch_once_and_clears_its_incoming(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            delivery_date=date(2026, 2, 1),
+        )
+        po.refresh_from_db()
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+            received_qty=4,
+            updated_qty=4,
+        )
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            physical_qty=4,
+            incoming_qty=9,
+        )
+        ProductCogsFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            product_variant=self.product_variant,
+            reference_number=po.purchase_order_number,
+            transaction_date=date(2026, 2, 1),
+            original_qty=4,
+            remaining_qty=4,
+        )
+
+        for _ in range(2):
+            self.service.update_purchase_order(
+                po,
+                {
+                    "status": PurchaseOrder.POStatus.COMPLETED,
+                    "order_details": [
+                        {"id": str(detail.id), "received_qty": 7, "remarks": "Three units pending"}
+                    ],
+                },
+            )
+
+        layers = ProductCogs.objects.filter(reference_number=po.purchase_order_number)
+        self.assertCountEqual(layers.values_list("original_qty", flat=True), [4, 3])
+        stock.refresh_from_db()
+        detail.refresh_from_db()
+        self.assertEqual((stock.physical_qty, stock.incoming_qty), (7, 3))
+        self.assertEqual((detail.received_qty, detail.updated_qty), (7, 7))
 
     def test_update_po_detail_not_found_in_non_draft_status(self):
         """Test that updating non-existent detail fails in non-DRAFT status."""
@@ -1344,10 +2011,9 @@ class CogsAllocationEdgeCaseTests(TestCase):
         )
         self.assertEqual(cogs.allocated_delivery_fee, 0)
         self.assertEqual(cogs.allocated_commission_fee, 0)
-        self.assertEqual(cogs.allocated_shipping_fee, 0)
+        self.assertEqual(cogs.allocated_shipping_fee, Decimal("5000.00"))
 
-    def test_zero_product_dimensions_shipping_allocation_zero(self):
-        """Test B: all product dimensions are 0 -> total CBM is 0 -> shipping allocation is 0."""
+    def test_zero_product_dimensions_use_quantity_for_shipping_allocation(self):
         zero_dim_product = ProductFactory(
             category=self.category,
             company=self.company,
@@ -1373,10 +2039,8 @@ class CogsAllocationEdgeCaseTests(TestCase):
             warehouse=self.warehouse,
             reference_number=po.purchase_order_number,
         )
-        self.assertEqual(cogs.allocated_shipping_fee, 0)
-        unit_price_idr = Decimal("10") * Decimal("2200")
-        expected_cogs = int(unit_price_idr)
-        self.assertEqual(cogs.cogs_amount, expected_cogs)
+        self.assertEqual(cogs.allocated_shipping_fee, Decimal("5000.00"))
+        self.assertEqual(cogs.cogs_amount, Decimal("22500.00"))
 
     def test_zero_commission_fee_commission_allocation_zero(self):
         """Test C: commission_fee_pct=0 -> allocated_commission_fee is 0."""
@@ -1399,10 +2063,9 @@ class CogsAllocationEdgeCaseTests(TestCase):
             reference_number=po.purchase_order_number,
         )
         self.assertEqual(cogs.allocated_commission_fee, 0)
-        unit_price_idr = int(Decimal("10") * Decimal("2200"))
-        delivery_per_unit = int(int(Decimal("5") * Decimal("2200")) / 10)
-        expected_cogs = unit_price_idr + delivery_per_unit
-        self.assertEqual(cogs.cogs_amount, expected_cogs)
+        self.assertEqual(cogs.allocated_delivery_fee, Decimal("11000.00"))
+        self.assertEqual(cogs.allocated_shipping_fee, Decimal("3000.00"))
+        self.assertEqual(cogs.cogs_amount, Decimal("23400.00"))
 
 
 class FreightCalculationTest(TestCase):
@@ -3307,6 +3970,59 @@ class TestStatelessSourcingService(TestCase):
 
 class PurchaseOrderImportServiceTest(TestCase):
     """Tests for the PO import parser and PurchaseOrderImportService."""
+
+    def test_reimport_preserves_a_purchase_order_with_posted_freight(self):
+        from apps.purchasing.models import PurchaseOrderFreightAdjustment
+        from apps.purchasing.services.po_import_service import PurchaseOrderImportService
+
+        company, warehouse, supplier, variant, variant_map = self._make_setup()
+        parsed = self._make_parsed_sheet(variant.sku_variant_code)
+        inputs = {
+            "company": company,
+            "warehouse": warehouse,
+            "supplier": supplier,
+            "parsed_sheets": [parsed],
+            "variant_map": variant_map,
+        }
+        service = PurchaseOrderImportService()
+        service.import_purchase_orders(**inputs)
+        po = PurchaseOrder.objects.get(company=company)
+        adjustment = PurchaseOrderFreightAdjustment.objects.create(
+            company=company, purchase_order=po, occurred_at=timezone.now(), amount=Decimal("1.00")
+        )
+
+        with self.assertRaisesMessage(ValidationError, "posted freight adjustment"):
+            service.import_purchase_orders(**inputs)
+
+        self.assertTrue(PurchaseOrder.objects.filter(pk=po.pk).exists())
+        self.assertTrue(PurchaseOrderFreightAdjustment.objects.filter(pk=adjustment.pk).exists())
+        self.assertTrue(
+            ProductCogs.objects.filter(reference_number=po.purchase_order_number).exists()
+        )
+
+    def test_reimport_preserves_a_purchase_order_with_recorded_freight(self):
+        from apps.purchasing.services.po_import_service import PurchaseOrderImportService
+
+        company, warehouse, supplier, variant, variant_map = self._make_setup()
+        inputs = {
+            "company": company,
+            "warehouse": warehouse,
+            "supplier": supplier,
+            "parsed_sheets": [self._make_parsed_sheet(variant.sku_variant_code)],
+            "variant_map": variant_map,
+        }
+        service = PurchaseOrderImportService()
+        service.import_purchase_orders(**inputs)
+        po = PurchaseOrder.objects.get(company=company)
+
+        for field in ("allocated_shipping_fee", "actual_shipping_fee"):
+            with self.subTest(field=field):
+                PurchaseOrder.objects.filter(pk=po.pk).update(**{field: Decimal("0.00")})
+                with self.assertRaisesMessage(ValidationError, "recorded freight"):
+                    service.import_purchase_orders(**inputs)
+                PurchaseOrder.objects.filter(pk=po.pk).update(**{field: None})
+
+        self.assertTrue(PurchaseOrder.objects.filter(pk=po.pk).exists())
 
     # ------------------------------------------------------------------ #
     # Parser tests — pure functions, no DB                                #

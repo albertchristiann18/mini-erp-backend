@@ -10,6 +10,7 @@ from argparse import ArgumentParser
 from typing import Any
 
 import openpyxl
+from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
 from core.models import Company
@@ -117,12 +118,15 @@ class Command(BaseCommand):
         from apps.sales.services.sales_import_service import SalesImportService
 
         service = SalesImportService()
-        result = service.import_sales(
-            company=company,
-            warehouse=warehouse,
-            variant_map=variant_map,
-            parsed_orders=all_parsed_orders,
-        )
+        try:
+            result = service.import_sales(
+                company=company,
+                warehouse=warehouse,
+                variant_map=variant_map,
+                parsed_orders=all_parsed_orders,
+            )
+        except ValidationError as exc:
+            raise CommandError(" ".join(exc.messages)) from exc
 
         # 7. Print summary
         self.stdout.write(self.style.SUCCESS("\nImport complete:"))

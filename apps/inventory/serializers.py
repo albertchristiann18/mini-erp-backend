@@ -1,6 +1,10 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from apps.inventory.models import (
+    MAX_ADJUSTMENT_NOTE_LENGTH,
+    MAX_STOCK_QUANTITY,
     StockMovement,
     Warehouse,
 )
@@ -37,6 +41,9 @@ class StockMovementSerializer(serializers.ModelSerializer):
             "quantity",
             "reference_number",
             "note",
+            "reason",
+            "inventory_value",
+            "valuation_by_entity",
             "balance_before",
             "balance_after",
             "cdate",
@@ -45,6 +52,24 @@ class StockMovementSerializer(serializers.ModelSerializer):
 
     def get_movement_type(self, obj: StockMovement) -> str:
         return StockMovement.MovementType(obj.movement_type).name
+
+
+class CostedStockAdjustmentSerializer(serializers.Serializer):
+    variant_id = serializers.RegexField(r"\A[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+    warehouse_id = serializers.RegexField(r"\A[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+    type = serializers.ChoiceField(choices=("add", "min", "set"))
+    qty = serializers.IntegerField(min_value=0, max_value=MAX_STOCK_QUANTITY)
+    unit_cost = serializers.DecimalField(
+        max_digits=18, decimal_places=2, min_value=Decimal(0), required=False
+    )
+    reason = serializers.ChoiceField(choices=StockMovement.AdjustmentReason.choices, required=False)
+    note = serializers.CharField(
+        max_length=MAX_ADJUSTMENT_NOTE_LENGTH,
+        required=False,
+        allow_blank=True,
+        trim_whitespace=False,
+    )
+    received_date = serializers.DateField(required=False)
 
 
 class StockClosingQuerySerializer(serializers.Serializer):

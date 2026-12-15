@@ -1,6 +1,7 @@
 from decimal import Decimal
 from typing import Any, cast
 
+from django.core.exceptions import ValidationError
 from django.db.models import Prefetch, QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -18,6 +19,7 @@ from apps.inventory.models import (
     Warehouse,
 )
 from apps.inventory.serializers import (
+    CostedStockAdjustmentSerializer,
     StockClosingQuerySerializer,
     StockMovementSerializer,
     WarehouseSerializer,
@@ -67,13 +69,28 @@ class InventoryBulkViewSet(viewsets.ViewSet):
             ],
         )
 
-    def _adjust_stock_batch(self, request: Request, updates: list[dict[str, Any]]) -> Response:
+    @action(detail=False, methods=["post"], url_path="adjust-costed")
+    def adjust_costed(self, request: Request) -> Response:
+        serializer = CostedStockAdjustmentSerializer(
+            data=request.data, many=True, allow_empty=False
+        )
+        serializer.is_valid(raise_exception=True)
+        return self._adjust_stock_batch(request, serializer.validated_data, costed=True)
+
+    def _adjust_stock_batch(
+        self, request: Request, updates: list[dict[str, Any]], *, costed: bool = False
+    ) -> Response:
         profile = getattr(request.user, "profile", None)
         if profile is None:
             return Response(
                 {"detail": "A company profile is required."}, status=status.HTTP_403_FORBIDDEN
             )
-        result = InventoryService().adjust_stock_batch(updates, company_id=str(profile.company_id))
+        try:
+            result = InventoryService().adjust_stock_batch(
+                updates, company_id=str(profile.company_id), costed=costed
+            )
+        except ValidationError as error:
+            return Response({"error": error.messages[0]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(result, status=200)
 
     @action(
@@ -193,14 +210,13 @@ class InventorySummaryView(APIView):
         warehouses = list(
             Warehouse.objects.filter(is_active=True, company=company).order_by("name")
         )
-
         products = (
             Product.objects.filter(is_active=True, company=company)
             .order_by("sku_code")
             .prefetch_related(
                 Prefetch(
                     "variants",
-                    queryset=ProductVariant.objects.filter(is_active=True)
+                    queryset=InventoryService.active_variants_with_unit_cost(company)
                     .order_by("sku_variant_code")
                     .prefetch_related("warehouse_stocks"),
                     to_attr="active_variants",
@@ -228,6 +244,7 @@ class InventorySummaryView(APIView):
                 total_cogs_stock += v.current_cogs * total_qty
                 total_selling_price += v.base_price * total_qty
                 total_variants += 1
+                latest_layer_unit_cost: Decimal | None = getattr(v, "latest_layer_unit_cost")
                 variant_list.append(
                     {
                         "variant_id": str(v.id),
@@ -237,6 +254,11 @@ class InventorySummaryView(APIView):
                         "total_qty": total_qty,
                         "warehouse_stocks": warehouse_stocks,
                         "current_cogs": round_money_to_int(v.current_cogs),
+                        "latest_layer_unit_cost": (
+                            format(latest_layer_unit_cost, ".2f")
+                            if latest_layer_unit_cost is not None
+                            else None
+                        ),
                         "base_price": round_money_to_int(v.base_price),
                     }
                 )
