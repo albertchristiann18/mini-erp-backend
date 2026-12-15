@@ -1,7 +1,10 @@
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
+from io import BytesIO
 from unittest.mock import patch
 
+import openpyxl
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -10,6 +13,7 @@ from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
+from apps.catalog.models import Category, Product, ProductVariant
 from apps.catalog.tests.factories import (
     CategoryFactory,
     ProductFactory,
@@ -23,7 +27,9 @@ from apps.inventory.tests.factories import (
 )
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import (
+    ColorAbbreviation,
     PurchaseOrder,
+    PurchaseOrderDetail,
     PurchaseOrderStatusHistory,
 )
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
@@ -54,6 +60,130 @@ class PurchaseOrderAPITest(TestCase):
         )
         UserProfile.objects.create(user=self.user, company=self.company, role="admin")
         self.client.force_authenticate(user=self.user)
+
+    def test_sourcing_template_lists_only_the_buyers_active_categories(self) -> None:
+        CategoryFactory(company=self.company, is_active=False, category_code="INACTIVE")
+        CategoryFactory(is_active=True, category_code="FOREIGN")
+
+        response = self.client.get("/sourcing-pool/template/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        with closing(openpyxl.load_workbook(BytesIO(response.content), read_only=True)) as workbook:
+            self.assertEqual(
+                list(workbook["Categories"].values),
+                [
+                    ("category_code", "category_name"),
+                    (self.category.category_code, self.category.name),
+                ],
+            )
+
+    def test_sourcing_preview_returns_valid_and_rejected_rows_without_importing(self) -> None:
+        url = "/sourcing-pool/preview/"
+        missing_upload = self.client.post(url, {}, format="multipart")
+        self.assertEqual(missing_upload.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(missing_upload.data["error"], "file is required")
+
+        workbook = openpyxl.Workbook()
+        items = workbook.active
+        items.title = "Items"
+        items.append(["product_name", "unit_price", "dim2_key", "dim2_value"])
+        items.append(["New sourcing product", 20, "Color", "Teal"])
+        items.append([None])
+        items.append(["Missing size product", 30, "Size", None])
+        catalog_before = (Category.objects.count(), Product.objects.count())
+        variant_count = ProductVariant.objects.count()
+        order_count = PurchaseOrder.objects.count()
+        detail_count = PurchaseOrderDetail.objects.count()
+        content = BytesIO()
+        workbook.save(content)
+        upload = SimpleUploadedFile("sourcing.xlsx", content.getvalue())
+
+        response = self.client.post(url, {"file": upload}, format="multipart")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(
+            [row["product_name"] for row in response.data["valid"]], ["New sourcing product"]
+        )
+        self.assertEqual(
+            response.data["errors"],
+            [{"row": 4, "message": "dim2_key is filled but dim2_value is empty"}],
+        )
+        self.assertEqual(response.data["missing_colors"], [{"color_name": "Teal"}])
+        self.assertEqual((Category.objects.count(), Product.objects.count()), catalog_before)
+        self.assertEqual(ProductVariant.objects.count(), variant_count)
+        self.assertEqual(PurchaseOrder.objects.count(), order_count)
+        self.assertEqual(PurchaseOrderDetail.objects.count(), detail_count)
+        self.assertFalse(
+            ColorAbbreviation.objects.filter(
+                company=self.company, color_name__iexact="Teal"
+            ).exists()
+        )
+
+    def test_resolving_sourcing_conflicts_changes_only_the_selected_order_and_product(self) -> None:
+        order = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)
+        sibling_order = PurchaseOrderFactory(
+            company=self.company, warehouse=self.warehouse, status=PurchaseOrder.POStatus.SHIPPED
+        )
+        sibling_total = sibling_order.total_ordered_qty
+        sibling_detail = PurchaseOrderDetailFactory(
+            company=self.company,
+            purchase_order=sibling_order,
+            product_variant=self.product_variant,
+            ordered_qty=7,
+        )
+        foreign_product = ProductFactory()
+        resolutions = [
+            {
+                "action": "add_to_existing",
+                "product_id": str(self.product.pk),
+                "row": {
+                    "product_name": self.product.name,
+                    "variant_code": "SOURCING-BLUE",
+                    "dim1_key": "Color",
+                    "dim1_value": "Blue",
+                    "unit_price": "30.000",
+                    "qty_suggested": 3,
+                },
+            },
+            {
+                "action": "add_to_existing",
+                "product_id": str(foreign_product.pk),
+                "row": {"variant_code": "SOURCING-FOREIGN", "unit_price": "40.000"},
+            },
+        ]
+        url = f"/purchase-order/{order.pk}/resolve-sourcing-conflicts/"
+        missing_rows = self.client.post(url, {"resolutions": []}, format="json")
+        self.assertEqual(missing_rows.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(missing_rows.data["error"], "resolutions must be a non-empty list")
+
+        shipped = self.client.post(
+            f"/purchase-order/{sibling_order.pk}/resolve-sourcing-conflicts/",
+            {"resolutions": resolutions},
+            format="json",
+        )
+        self.assertEqual(shipped.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Cannot add items to a PO with status", shipped.data["error"])
+
+        response = self.client.post(url, {"resolutions": resolutions}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        detail = order.order_details.select_related("product_variant").get()
+        self.assertEqual([row["po_detail_id"] for row in response.data["added"]], [str(detail.pk)])
+        self.assertEqual([row["reason"] for row in response.data["skipped"]], ["Product not found"])
+        self.assertEqual(detail.product_variant.product_id, self.product.pk)
+        self.assertEqual(detail.product_variant.sku_variant_code, "SOURCING-BLUE")
+        self.assertEqual(detail.product_variant.variant_values, {"Color": "Blue"})
+        self.assertEqual(detail.ordered_qty, 3)
+        self.assertEqual(detail.unit_price_foreign, Decimal("30.000"))
+        sibling_order.refresh_from_db()
+        sibling_detail.refresh_from_db()
+        self.assertEqual(sibling_order.total_ordered_qty, sibling_total)
+        self.assertEqual(sibling_order.order_details.get().pk, sibling_detail.pk)
+        self.assertEqual(sibling_detail.product_variant_id, self.product_variant.pk)
+        self.assertEqual(sibling_detail.ordered_qty, 7)
+        self.assertFalse(
+            ProductVariant.objects.filter(sku_variant_code="SOURCING-FOREIGN").exists()
+        )
 
     def test_get_single_po_with_details(self):
         """Get 1 PO and the details"""

@@ -33,6 +33,7 @@ from apps.purchasing.models import (
     ProductSupplier,
     PurchaseOrder,
     PurchaseOrderDetail,
+    PurchaseOrderFreightAdjustment,
 )
 from apps.purchasing.serializers import PurchaseOrderReadSerializer
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
@@ -364,6 +365,40 @@ class PurchaseOrderFreightSettlementTest(TestCase):
         layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
         self.assertEqual(self.po.status, PurchaseOrder.POStatus.DELIVERED)
         self.assertEqual(layer.allocated_shipping_fee, Decimal("40.00"))
+
+    def test_freight_that_would_overflow_landed_value_leaves_the_order_and_stock_intact(
+        self,
+    ) -> None:
+        self.receive(4)
+        layer = ProductCogs.objects.get(purchase_order_detail=self.detail)
+        layer.original_cost = None
+        layer.remaining_cost = None
+        layer.save(update_fields=["original_cost", "remaining_cost"])
+        original_inventory_value = layer.inventory_cost
+        stock = ProductVariantWarehouse.objects.get(
+            product_variant=self.variant, warehouse=self.warehouse
+        )
+        original_stock_quantity = stock.physical_qty
+
+        with self.assertRaisesMessage(ValidationError, "Landed inventory value is too large"):
+            self.complete(actual_shipping_fee=Decimal("9999999999999999.99"))
+
+        self.po.refresh_from_db()
+        self.detail.refresh_from_db()
+        stock.refresh_from_db()
+        layer.refresh_from_db()
+        self.assertEqual(self.po.status, PurchaseOrder.POStatus.DELIVERED)
+        self.assertIsNone(self.po.actual_shipping_fee)
+        self.assertEqual(self.detail.received_qty, 4)
+        self.assertEqual(stock.physical_qty, original_stock_quantity)
+        self.assertEqual(layer.remaining_qty, 4)
+        self.assertEqual(layer.inventory_cost, original_inventory_value)
+        self.assertIsNone(layer.original_cost)
+        self.assertIsNone(layer.remaining_cost)
+        self.assertEqual(layer.allocated_shipping_fee, Decimal("40.00"))
+        self.assertFalse(
+            PurchaseOrderFreightAdjustment.objects.filter(purchase_order=self.po).exists()
+        )
 
 
 class PurchaseOrderServiceTest(TestCase):
@@ -2565,13 +2600,16 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         )
 
     @staticmethod
-    def _build_workbook(headers: list[str], data_rows: list[list]) -> bytes:
+    def _build_workbook(
+        headers: list[str], data_rows: list[list], *, sheet_name: str = "Items"
+    ) -> bytes:
         import io
 
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = "Items"
-        ws.append(headers)
+        ws.title = sheet_name
+        if headers:
+            ws.append(headers)
         for row in data_rows:
             ws.append(row)
         buf = io.BytesIO()
@@ -2580,6 +2618,30 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         return buf.read()
 
     # ===== parse_excel_preview tests =====
+
+    def test_preview_rejects_missing_and_empty_items_sheets(self) -> None:
+        cases = [("Sheet", "Sheet named 'Items' not found."), ("Items", "Items sheet is empty.")]
+        for sheet_name, message in cases:
+            with self.subTest(sheet_name=sheet_name):
+                workbook = self._build_workbook([], [], sheet_name=sheet_name)
+
+                result = self.service.parse_excel_preview(workbook, self.company)
+
+                self.assertEqual(result["valid"], [])
+                self.assertEqual(result["errors"], [{"row": 0, "message": message}])
+
+    def test_preview_rejects_workbooks_above_the_row_limit(self) -> None:
+        workbook = self._build_workbook(
+            ["product_name", "unit_price"], [["New sourcing product", 20]] * 5_001
+        )
+
+        result = self.service.parse_excel_preview(workbook, self.company)
+
+        self.assertEqual(result["valid"], [])
+        self.assertEqual(
+            result["errors"],
+            [{"row": 0, "message": "File exceeds the 5000-row limit. Split into smaller files."}],
+        )
 
     def test_preview_rejects_file_that_is_not_an_excel_workbook(self) -> None:
         result = self.service.parse_excel_preview(b"product_name,unit_price", self.company)
