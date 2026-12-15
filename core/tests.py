@@ -513,6 +513,23 @@ class MigrateServiceTest(TestCase):
     # -----------------------------------------------------------------------
     # step_attach_files
     # -----------------------------------------------------------------------
+    def test_attach_files_skip_keeps_existing_attachment(self) -> None:
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        order = self._create_po_with_number(
+            "PO-2025-001",
+            company=company,
+            warehouse=warehouse,
+            purchase_order_invoice_file="po/invoices/existing.pdf",
+        )
+        output = io.StringIO()
+
+        step_attach_files(company, _make_tracker_wb({}), None, skip=True, stdout=output)
+
+        order.refresh_from_db()
+        self.assertEqual(order.purchase_order_invoice_file.name, "po/invoices/existing.pdf")
+        self.assertIn("[SKIP] --skip-files flag set", output.getvalue())
+
     def test_attach_files_clears_invoice_references_when_files_cannot_be_attached(self) -> None:
         company = CompanyFactory()
         warehouse = WarehouseFactory(company=company)
@@ -561,16 +578,28 @@ class MigrateServiceTest(TestCase):
                 "PO-2025-002.purchase_order_invoice_file: storage unavailable", output.getvalue()
             )
 
-    def test_attach_files_retry_restores_split_delivery_reference(self) -> None:
+    def test_attach_files_retry_restores_parent_and_split_delivery_documents(self) -> None:
         company = CompanyFactory()
         warehouse = WarehouseFactory(company=company)
-        parent = self._create_po_with_number("PO-2025-001", company=company, warehouse=warehouse)
-        split = self._create_po_with_number("PO-2025-001B", company=company, warehouse=warehouse)
+        parent = self._create_po_with_number(
+            "PO-2025-001",
+            company=company,
+            warehouse=warehouse,
+            delivery_order_invoice_file="po/do_invoices/old-parent.pdf",
+        )
+        split = self._create_po_with_number(
+            "PO-2025-001B",
+            company=company,
+            warehouse=warehouse,
+            delivery_order_invoice_file="po/do_invoices/old-split.pdf",
+        )
         tracker = _make_tracker_wb(
             {
                 1: [
-                    self._build_tracker_row(1, {4: None, 19: None}),
-                    self._build_tracker_row(1, {4: "split.pdf (WZ)", 12: None, 19: None}),
+                    self._build_tracker_row(1, {4: "parent.pdf (WZ)", 19: "parent/invoice.pdf"}),
+                    self._build_tracker_row(
+                        1, {4: "split.pdf (WZ)", 12: None, 19: "split/invoice.pdf"}
+                    ),
                 ]
             }
         )
@@ -592,12 +621,20 @@ class MigrateServiceTest(TestCase):
         parent.refresh_from_db()
         split.refresh_from_db()
         self.assertEqual(parent.purchase_order_invoice_file.name, "po/invoices/invoice.pdf")
+        self.assertFalse(parent.delivery_order_file)
+        self.assertFalse(parent.delivery_order_invoice_file)
         self.assertFalse(split.delivery_order_file)
+        self.assertFalse(split.delivery_order_invoice_file)
         self.assertIn("PO-2025-001B.delivery_order_file: file not found", first_output.getvalue())
 
-        delivery = source_root / "opex docs" / "resi" / "split.pdf"
-        delivery.parent.mkdir()
-        delivery.write_bytes(b"split delivery")
+        delivery_dir = source_root / "opex docs" / "resi"
+        delivery_dir.mkdir()
+        (delivery_dir / "parent.pdf").write_bytes(b"parent delivery")
+        (delivery_dir / "split.pdf").write_bytes(b"split delivery")
+        delivery_invoice_dir = source_root / "opex docs" / "invoice delivery file"
+        delivery_invoice_dir.mkdir()
+        (delivery_invoice_dir / "parent_invoice.pdf").write_bytes(b"parent delivery invoice")
+        (delivery_invoice_dir / "split_invoice.pdf").write_bytes(b"split delivery invoice")
         retry_output = io.StringIO()
         step_attach_files(
             company, tracker, None, skip=False, stdout=retry_output, mirako_data_path=source_root
@@ -606,10 +643,15 @@ class MigrateServiceTest(TestCase):
         parent.refresh_from_db()
         split.refresh_from_db()
         self.assertEqual(parent.purchase_order_invoice_file.name, "po/invoices/invoice.pdf")
+        self.assertEqual(parent.delivery_order_file.name, "po/delivery_orders/parent.pdf")
+        self.assertEqual(
+            parent.delivery_order_invoice_file.name, "po/do_invoices/parent_invoice.pdf"
+        )
         self.assertEqual(split.delivery_order_file.name, "po/delivery_orders/split.pdf")
+        self.assertEqual(split.delivery_order_invoice_file.name, "po/do_invoices/split_invoice.pdf")
         with split.delivery_order_file.open() as attached:
             self.assertEqual(attached.read(), b"split delivery")
-        self.assertIn("Attached: 1 PO invoices, 1 resi", retry_output.getvalue())
+        self.assertIn("Attached: 1 PO invoices, 2 resi, 2 DO invoices", retry_output.getvalue())
 
     # -----------------------------------------------------------------------
     # step_reconciliation
