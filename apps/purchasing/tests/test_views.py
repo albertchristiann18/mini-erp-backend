@@ -16,10 +16,12 @@ from apps.catalog.tests.factories import (
     ProductPhotoFactory,
     ProductVariantFactory,
 )
+from apps.finance.tests.factories import PeriodCloseFactory
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse
 from apps.inventory.tests.factories import (
     ProductVariantWarehouseFactory,
 )
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import (
     PurchaseOrder,
     PurchaseOrderStatusHistory,
@@ -79,6 +81,136 @@ class PurchaseOrderAPITest(TestCase):
         # Default ordering is -cdate (newest first), so po2 comes first
         self.assertEqual(response.data["results"][0]["id"], str(po2.id))
 
+    def test_receipt_patch_uses_the_detail_received_date_for_fifo(self) -> None:
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            invoice_date=date(2026, 1, 1),
+            delivery_date=date(2026, 2, 1),
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+        )
+
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/",
+            {
+                "order_details": [
+                    {"id": str(detail.id), "received_qty": 4, "received_date": "2026-03-01"}
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        po.refresh_from_db()
+        self.assertEqual(
+            ProductCogs.objects.get(reference_number=po.purchase_order_number).transaction_date,
+            date(2026, 3, 1),
+        )
+
+    def test_later_undated_receipt_uses_today_and_cannot_be_redated_without_quantity(self):
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            delivery_date=date(2026, 2, 1),
+        )
+        po.refresh_from_db()
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+        )
+        url = f"/purchase-order/{po.id}/"
+        first = {"id": str(detail.id), "received_qty": 3, "received_date": "2026-02-01"}
+        self.assertEqual(
+            self.client.patch(url, {"order_details": [first]}, format="json").status_code, 200
+        )
+        with patch(
+            "apps.purchasing.services.purchasing_service.timezone.localdate",
+            return_value=date(2026, 3, 1),
+        ):
+            increment = {"id": str(detail.id), "received_qty": 6}
+            self.assertEqual(
+                self.client.patch(url, {"order_details": [increment]}, format="json").status_code,
+                200,
+            )
+        redated = {"id": str(detail.id), "received_date": "2026-03-02"}
+        self.assertEqual(
+            self.client.patch(url, {"order_details": [redated]}, format="json").status_code, 400
+        )
+        self.assertEqual(
+            list(
+                ProductCogs.objects.filter(reference_number=po.purchase_order_number)
+                .order_by("transaction_date")
+                .values_list("transaction_date", flat=True)
+            ),
+            [date(2026, 2, 1), date(2026, 3, 1)],
+        )
+        detail.refresh_from_db()
+        self.assertEqual(detail.received_date, date(2026, 3, 1))
+
+    def test_receipt_into_closed_buyers_period_requires_an_open_date(self):
+        buyer = BusinessEntityFactory(company=self.company)
+        PeriodCloseFactory(company=self.company, business_entity=buyer, period="2026-02")
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            buying_entity=buyer,
+            status=PurchaseOrder.POStatus.DELIVERED,
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=10,
+        )
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/",
+            {
+                "order_details": [
+                    {"id": str(detail.id), "received_qty": 3, "received_date": "2026-02-01"}
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertFalse(ProductCogs.objects.filter(purchase_order_detail=detail).exists())
+
+    def test_completed_po_cannot_move_received_stock_to_another_variant(self):
+        po = PurchaseOrderFactory(
+            warehouse=self.warehouse,
+            company=self.company,
+            status=PurchaseOrder.POStatus.COMPLETED,
+        )
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=3,
+            received_qty=3,
+            updated_qty=3,
+        )
+        other_variant = ProductVariantFactory(product=self.product, company=self.company)
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/",
+            {
+                "order_details": [
+                    {"id": str(detail.id), "product_variant_id": str(other_variant.id)}
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        detail.refresh_from_db()
+        self.assertEqual(detail.product_variant_id, self.product_variant.id)
+
     def test_delivery_fee_idr_in_list_response(self):
         """delivery_fee_idr should be delivery_fee * exchange_rate in list response"""
         po = PurchaseOrderFactory(
@@ -93,6 +225,139 @@ class PurchaseOrderAPITest(TestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         po_data = next(r for r in response.data["results"] if r["id"] == str(po.id))
         self.assertEqual(po_data["delivery_fee_idr"], 675000)
+
+    def test_delivered_po_can_record_zero_actual_freight_without_changing_estimate(self) -> None:
+        po = PurchaseOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            status=PurchaseOrder.POStatus.DELIVERED,
+            cbm=Decimal("1.000"),
+            shipping_fee_per_cbm=Decimal("100.00"),
+            shipping_fee=Decimal("100.00"),
+        )
+        url = f"/purchase-order/{po.id}/"
+        self.assertIsNone(self.client.get(url).data.get("actual_shipping_fee"))
+
+        response = self.client.patch(url, {"actual_shipping_fee": "0.00"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        saved = self.client.get(url).data
+        self.assertEqual(saved.get("actual_shipping_fee"), "0.00")
+        self.assertEqual(saved["shipping_fee"], "100.00")
+
+    def test_actual_freight_can_be_entered_on_completion_and_is_then_frozen(self) -> None:
+        po = PurchaseOrderFactory(
+            company=self.company, warehouse=self.warehouse, status=PurchaseOrder.POStatus.DELIVERED
+        )
+        url = f"/purchase-order/{po.id}/"
+        close = {"status": PurchaseOrder.POStatus.COMPLETED, "actual_shipping_fee": "50.25"}
+        for _ in range(2):
+            response = self.client.patch(url, close, format="json")
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+
+        rejected = self.client.patch(url, {"actual_shipping_fee": "20.00"}, format="json")
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(url).data.get("actual_shipping_fee"), "50.25")
+
+    def test_advance_status_uses_the_actual_freight_from_the_request(self):
+        po = PurchaseOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            status=PurchaseOrder.POStatus.DELIVERED,
+        )
+        response = self.client.post(
+            f"/purchase-order/{po.id}/advance_status/",
+            {"status": PurchaseOrder.POStatus.COMPLETED, "actual_shipping_fee": "0.00"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["actual_shipping_fee"], "0.00")
+
+    def test_actual_freight_rejects_negative_amounts_and_edits_before_delivery(self) -> None:
+        for po_status, amount in (
+            (PurchaseOrder.POStatus.DRAFT, "20.00"),
+            (PurchaseOrder.POStatus.DELIVERED, "-0.01"),
+        ):
+            with self.subTest(po_status=po_status):
+                po = PurchaseOrderFactory(
+                    company=self.company, warehouse=self.warehouse, status=po_status
+                )
+                response = self.client.patch(
+                    f"/purchase-order/{po.id}/", {"actual_shipping_fee": amount}, format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_po_buyer_defaults_only_when_the_company_has_one_legal_entity(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company)
+        data = {
+            "warehouse_id": str(self.warehouse.id),
+            "order_details": [
+                {"product_variant_id": str(self.product_variant.id), "ordered_qty": 4}
+            ],
+        }
+        for expected in (str(buyer.id), None):
+            if expected is None:
+                BusinessEntityFactory(company=self.company)
+            response = self.client.post("/purchase-order/", data, format="json")
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+            read = self.client.get(f"/purchase-order/{response.data['id']}/")
+            self.assertEqual(read.data["buying_entity_id"], expected)
+
+    def test_po_buyer_rejects_an_entity_or_brand_outside_the_company(self) -> None:
+        foreign = BusinessEntityFactory()
+        bad_brand = BusinessEntityFactory(company=self.company, brand=foreign.brand)
+        po = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)
+        for buyer in (foreign, bad_brand):
+            with self.subTest(buyer=buyer.pk):
+                response = self.client.patch(
+                    f"/purchase-order/{po.id}/", {"buying_entity_id": str(buyer.id)}, format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIsNone(
+                    self.client.get(f"/purchase-order/{po.id}/").data.get("buying_entity_id")
+                )
+
+    def test_receipt_keeps_the_draft_buyers_identity_after_ordering(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company)
+        other = BusinessEntityFactory(company=self.company)
+        po = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)
+        detail = PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=4,
+        )
+        url = f"/purchase-order/{po.id}/"
+        draft_edit = self.client.patch(url, {"buying_entity_id": str(buyer.id)}, format="json")
+        self.assertEqual(draft_edit.status_code, status.HTTP_200_OK, draft_edit.data)
+
+        service = PurchaseOrderService()
+        service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.ORDERED})
+        rejected = self.client.patch(url, {"buying_entity_id": str(other.id)}, format="json")
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(url).data["buying_entity_id"], str(buyer.id))
+
+        service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.SHIPPED})
+        service.update_purchase_order(
+            po,
+            {
+                "status": PurchaseOrder.POStatus.DELIVERED,
+                "order_details": [
+                    {"id": str(detail.id), "received_qty": 4, "received_date": "2026-03-01"}
+                ],
+            },
+        )
+        layer = ProductCogs.objects.get(reference_number=po.purchase_order_number)
+        self.assertEqual(layer.buying_entity_id, buyer.id)
+
+    def test_historical_draft_without_buyer_defaults_on_ordering_when_unambiguous(self) -> None:
+        po = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)
+        buyer = BusinessEntityFactory(company=self.company)
+
+        PurchaseOrderService().update_purchase_order(po, {"status": PurchaseOrder.POStatus.ORDERED})
+
+        self.assertEqual(
+            self.client.get(f"/purchase-order/{po.id}/").data["buying_entity_id"], str(buyer.id)
+        )
 
     def test_last_price_fields_in_po_detail_response(self):
         """last_unit_price_foreign and last_currency appear in PO detail response"""

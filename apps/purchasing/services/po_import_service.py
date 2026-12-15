@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from django.core.exceptions import ValidationError
 from django.db import connection, transaction
+from django.db.models import Q
 
 from core.parsers.import_purchase_orders_parser import ParsedPoSheet
 from core.utils import round_money_to_int
@@ -76,7 +78,11 @@ class PurchaseOrderImportService:
             ProductVariantWarehouse,
             StockMovement,
         )
-        from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
+        from apps.purchasing.models import (
+            PurchaseOrder,
+            PurchaseOrderDetail,
+            PurchaseOrderFreightAdjustment,
+        )
 
         # ------------------------------------------------------------------ #
         # Step 1: Generate all PO numbers up-front                           #
@@ -92,6 +98,23 @@ class PurchaseOrderImportService:
             sheet_po_numbers.append(po_number)
 
         all_po_numbers = sheet_po_numbers
+        existing_po_ids = list(
+            PurchaseOrder.objects.select_for_update()
+            .filter(purchase_order_number__in=all_po_numbers, company=company)
+            .values_list("id", flat=True)
+        )
+        if PurchaseOrderFreightAdjustment.objects.filter(
+            purchase_order_id__in=existing_po_ids
+        ).exists():
+            raise ValidationError(
+                "Cannot replace a purchase order with a posted freight adjustment."
+            )
+        if (
+            PurchaseOrder.objects.filter(pk__in=existing_po_ids)
+            .filter(Q(allocated_shipping_fee__isnull=False) | Q(actual_shipping_fee__isnull=False))
+            .exists()
+        ):
+            raise ValidationError("Cannot replace a purchase order with recorded freight.")
 
         # ------------------------------------------------------------------ #
         # Step 2: Idempotency — delete existing data for these PO numbers    #
@@ -113,12 +136,6 @@ class PurchaseOrderImportService:
             warehouse=warehouse,
         ).delete()
 
-        existing_po_ids = list(
-            PurchaseOrder.objects.filter(
-                purchase_order_number__in=all_po_numbers,
-                company=company,
-            ).values_list("id", flat=True)
-        )
         if existing_po_ids:
             PurchaseOrderDetail.objects.filter(purchase_order_id__in=existing_po_ids).delete()
 
@@ -215,7 +232,7 @@ class PurchaseOrderImportService:
                     warehouse=warehouse,
                     company=company,
                     reference_number=po_number,
-                    purchase_date=po_date,
+                    transaction_date=po_date,
                     price_rmb=unit_price_rmb,
                     exchange_rate=exchange_rate,
                     cogs_amount=round_money_to_int(unit_price_base),

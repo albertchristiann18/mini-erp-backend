@@ -207,7 +207,10 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            po = service.update_purchase_order(po, {"status": new_status}, changed_by=request.user)
+            data = {"status": new_status}
+            if "actual_shipping_fee" in request.data:
+                data["actual_shipping_fee"] = request.data["actual_shipping_fee"]
+            po = service.update_purchase_order(po, data, changed_by=request.user)
             return Response(PurchaseOrderReadSerializer(po).data, status=status.HTTP_200_OK)
         except ValidationError as e:
             return _validation_error_response(e)

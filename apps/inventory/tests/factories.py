@@ -21,7 +21,7 @@ class ProductCogsFactory(factory.django.DjangoModelFactory):
     product_variant = factory.SubFactory(ProductVariantFactory)  # type: ignore[no-untyped-call]
     warehouse = factory.SubFactory(WarehouseFactory)  # type: ignore[no-untyped-call]
     reference_number = "PO-TEST-001"
-    purchase_date = "2026-03-01"
+    transaction_date = "2026-03-01"
     price_rmb = Decimal("1000.0000")
     exchange_rate = 2200
     cogs_amount = factory.LazyAttribute(lambda o: int(o.price_rmb * o.exchange_rate))  # type: ignore[no-untyped-call]
@@ -37,7 +37,7 @@ class ProductVariantWarehouseFactory(factory.django.DjangoModelFactory):
 
     product_variant = factory.SubFactory(ProductVariantFactory)  # type: ignore[no-untyped-call]
     warehouse = factory.SubFactory(WarehouseFactory)  # type: ignore[no-untyped-call]
-    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    company = factory.SelfAttribute("warehouse.company")  # type: ignore[no-untyped-call]
     incoming_qty = 0
     outgoing_qty = 0
     physical_qty = 0

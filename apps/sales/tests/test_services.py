@@ -161,7 +161,7 @@ class CogsConsumptionServiceTest(TestCase):
         )
         self.service = CogsConsumptionService()
 
-    def _create_cogs_layer(self, qty, cogs_amount, purchase_date="2026-01-01"):
+    def _create_cogs_layer(self, qty, cogs_amount, transaction_date="2026-01-01"):
         return ProductCogsFactory(
             product_variant=self.variant,
             warehouse=self.warehouse,
@@ -169,7 +169,7 @@ class CogsConsumptionServiceTest(TestCase):
             original_qty=qty,
             remaining_qty=qty,
             cogs_amount=cogs_amount,
-            purchase_date=purchase_date,
+            transaction_date=transaction_date,
         )
 
     def _create_so_item(self, qty):
@@ -1072,6 +1072,25 @@ class SalesImportServiceTest(TestCase):
         )
         self.variant_map: dict[str, str] = {self.variant.sku_variant_code: str(self.variant.id)}
 
+    def test_replacement_preserves_sales_when_exact_inventory_cost_exists(self):
+        from apps.sales.services.sales_import_service import SalesImportService
+
+        existing_sale = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
+        self.cogs_layer.original_cost = Decimal("5000000.01")
+        self.cogs_layer.remaining_cost = Decimal("5000000.01")
+        self.cogs_layer.save(update_fields=["original_cost", "remaining_cost"])
+
+        with self.assertRaisesMessage(
+            ValidationError, "Sales replacement would rewrite FIFO costs"
+        ):
+            SalesImportService().import_sales(
+                self.company, self.warehouse, self.variant_map, [self._make_order()]
+            )
+
+        existing_sale.refresh_from_db()
+        self.cogs_layer.refresh_from_db()
+        self.assertEqual(self.cogs_layer.remaining_cost, Decimal("5000000.01"))
+
     def _make_order(
         self,
         order_number: str = "PKG-001",
@@ -1366,7 +1385,7 @@ class SalesImportServiceTest(TestCase):
             original_qty=5,
             remaining_qty=5,
             cogs_amount=40000,
-            purchase_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            transaction_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
         layer2 = ProductCogsFactory(
             product_variant=self.variant,
@@ -1375,7 +1394,7 @@ class SalesImportServiceTest(TestCase):
             original_qty=10,
             remaining_qty=10,
             cogs_amount=60000,
-            purchase_date=datetime(2026, 2, 1, tzinfo=timezone.utc),
+            transaction_date=datetime(2026, 2, 1, tzinfo=timezone.utc),
         )
 
         parsed = self._make_order(order_number="PKG-FIFO", status="COMPLETED", qty=8, price=100000)

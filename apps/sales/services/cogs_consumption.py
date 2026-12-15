@@ -14,7 +14,7 @@ class CogsConsumptionService:
     ) -> list[SalesOrderCogsDetail]:
         """
         Consume FIFO layers for a sales order item.
-        Queries ProductCogs for variant+warehouse ordered by purchase_date ASC, cdate ASC.
+        Queries ProductCogs for variant+warehouse ordered by transaction_date ASC, cdate ASC.
         Deducts from oldest layer first, creates SalesOrderCogsDetail records.
         """
         if SalesOrderCogsDetail.objects.filter(sales_order_item=sales_order_item).exists():
@@ -31,7 +31,7 @@ class CogsConsumptionService:
                 remaining_qty__gt=0,
                 is_active=True,
             )
-            .order_by("purchase_date", "cdate")
+            .order_by("transaction_date", "cdate")
         )
 
         total_available = sum(layer.remaining_qty for layer in cogs_layers)
@@ -50,16 +50,16 @@ class CogsConsumptionService:
                 break
 
             consume_qty = min(remaining_to_consume, layer.remaining_qty)
-            layer.remaining_qty -= consume_qty
-            layer.save(update_fields=["remaining_qty", "udate"])
-
-            layer_total_cogs = layer.cogs_amount * consume_qty
+            layer_total_cogs = layer.take_cost(consume_qty)
+            layer.save(update_fields=["remaining_qty", "remaining_cost", "udate"])
             cogs_detail = SalesOrderCogsDetail(
                 company_id=sales_order_item.sales_order.company.pk,
                 sales_order_item=sales_order_item,
                 product_cogs=layer,
                 quantity_consumed=consume_qty,
-                cogs_per_unit=layer.cogs_amount,
+                cogs_per_unit=(layer_total_cogs / consume_qty).quantize(
+                    Decimal("0.01"), rounding=ROUND_FLOOR
+                ),
                 total_cogs=layer_total_cogs,
             )
             details.append(cogs_detail)
@@ -78,6 +78,14 @@ class CogsConsumptionService:
 
         return details
 
+    @staticmethod
+    def _restore_layer_cost(detail: SalesOrderCogsDetail, quantity: int, cost: Decimal) -> None:
+        layer = ProductCogs.objects.select_for_update().get(pk=detail.product_cogs.pk)
+        if layer.remaining_cost is not None:
+            layer.remaining_cost += cost
+        layer.remaining_qty += quantity
+        layer.save(update_fields=["remaining_qty", "remaining_cost", "udate"])
+
     @transaction.atomic
     def reverse_fifo(self, sales_order_item: SalesOrderItem) -> None:
         """
@@ -87,9 +95,7 @@ class CogsConsumptionService:
         cogs_details = list(sales_order_item.cogs_details.select_related("product_cogs").all())
 
         for detail in cogs_details:
-            cogs_layer = ProductCogs.objects.select_for_update().get(id=detail.product_cogs.pk)
-            cogs_layer.remaining_qty += detail.quantity_consumed
-            cogs_layer.save(update_fields=["remaining_qty", "udate"])
+            self._restore_layer_cost(detail, detail.quantity_consumed, detail.total_cogs)
 
         SalesOrderCogsDetail.objects.filter(sales_order_item=sales_order_item).delete()
 
@@ -106,7 +112,7 @@ class CogsConsumptionService:
         """
         cogs_details = list(
             sales_order_item.cogs_details.select_related("product_cogs").order_by(
-                "-product_cogs__purchase_date", "-product_cogs__cdate"
+                "-product_cogs__transaction_date", "-product_cogs__cdate"
             )
         )
 
@@ -118,18 +124,19 @@ class CogsConsumptionService:
                 break
 
             reverse_qty = min(remaining_to_reverse, detail.quantity_consumed)
-
-            cogs_layer = ProductCogs.objects.select_for_update().get(id=detail.product_cogs.pk)
-            cogs_layer.remaining_qty += reverse_qty
-            cogs_layer.save(update_fields=["remaining_qty", "udate"])
-
-            total_reversed_cogs += detail.cogs_per_unit * reverse_qty
+            retained_qty = detail.quantity_consumed - reverse_qty
+            retained_cost = ProductCogs.cost_of_first_units(
+                detail.total_cogs, detail.quantity_consumed, retained_qty
+            )
+            reversed_cost = detail.total_cogs - retained_cost
+            self._restore_layer_cost(detail, reverse_qty, reversed_cost)
+            total_reversed_cogs += reversed_cost
 
             if reverse_qty == detail.quantity_consumed:
                 detail.delete()
             else:
-                detail.quantity_consumed -= reverse_qty
-                detail.total_cogs = detail.cogs_per_unit * detail.quantity_consumed
+                detail.quantity_consumed = retained_qty
+                detail.total_cogs = retained_cost
                 detail.save(update_fields=["quantity_consumed", "total_cogs", "udate"])
 
             remaining_to_reverse -= reverse_qty

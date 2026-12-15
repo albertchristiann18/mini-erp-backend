@@ -1,5 +1,6 @@
 import io
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -20,17 +21,22 @@ from apps.catalog.tests.factories import (
     ProductPhotoFactory,
     ProductVariantFactory,
 )
+from apps.finance.services.period_service import period_for
+from apps.finance.tests.factories import PeriodCloseFactory
 from apps.inventory.models import (
+    ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
 )
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import (
+    ProductCogsFactory,
     ProductVariantWarehouseFactory,
     StockMovementFactory,
 )
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.tests.factories import PurchaseOrderFactory
-from core.factories import CompanyFactory, UserFactory, WarehouseFactory
+from core.factories import CompanyFactory, UserFactory, UserProfileFactory, WarehouseFactory
 from core.permissions import IsStaffOrReadOnly as StaffPerm
 from core.utils import generate_ulid
 
@@ -132,6 +138,171 @@ class CompanyScopedViewsTest(APITestCase):
             with self.subTest(endpoint=endpoint):
                 response = self.client.post(reverse(endpoint), payload, format="json")
                 self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class CostedStockAdjustmentAPITest(APITestCase):
+    def setUp(self):
+        self.company = CompanyFactory()
+        self.user = UserFactory(is_staff=True)
+        UserProfileFactory(user=self.user, company=self.company, role="admin")
+        self.client.force_authenticate(user=self.user)
+        self.owner = BusinessEntityFactory(company=self.company)
+        self.variant = ProductVariantFactory(
+            company=self.company, product__company=self.company, product__business_entity=self.owner
+        )
+        self.stock = ProductVariantWarehouseFactory(
+            product_variant=self.variant, warehouse__company=self.company, physical_qty=5
+        )
+
+    def layer(self, received: date, cost: str, quantity: int, owner=None, **fields):
+        return ProductCogsFactory(
+            company=self.company,
+            product_variant=self.variant,
+            warehouse=self.stock.warehouse,
+            buying_entity=owner,
+            transaction_date=received,
+            cogs_amount=Decimal(cost),
+            original_qty=quantity,
+            remaining_qty=quantity,
+            **fields,
+        )
+
+    def adjustment(self, action: str, qty: int, **fields):
+        return {
+            "variant_id": str(self.variant.id),
+            "warehouse_id": str(self.stock.warehouse_id),
+            "type": action,
+            "qty": qty,
+            **fields,
+        }
+
+    def post_adjustments(self, *adjustments):
+        return self.client.post("/inventory/adjust-costed/", list(adjustments), format="json")
+
+    def test_costed_increase_reconstructs_an_owned_layer_before_existing_stock(self):
+        self.layer(date(2026, 2, 1), "20.25", 5, self.owner)
+        response = self.post_adjustments(self.adjustment("set", 7, unit_cost="10.75"))
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.physical_qty, 7)
+        layer = ProductCogs.objects.get(is_manually_costed=True)
+        self.assertEqual(layer.transaction_date, date(2026, 1, 31))
+        self.assertEqual(layer.buying_entity, self.owner)
+        self.assertEqual(layer.remaining_qty, 2)
+        self.assertEqual(layer.cogs_amount, Decimal("10.75"))
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.inventory_value, Decimal("21.50"))
+        self.assertEqual(movement.cdate.date(), timezone.now().date())
+        self.assertEqual(
+            movement.valuation_by_entity,
+            [{"entity_id": str(self.owner.id), "quantity": 2, "amount": "21.50"}],
+        )
+        summary = self.client.get("/inventory-summary/")
+        self.assertEqual(
+            summary.data["products"][0]["variants"][0]["latest_layer_unit_cost"], "20.25"
+        )
+
+    def test_costed_increase_rejects_an_inactive_owner_or_stock_target(self):
+        self.owner.is_active = False
+        self.owner.save(update_fields=["is_active"])
+        increase = self.adjustment("add", 1, unit_cost="10.75")
+        self.assertEqual(self.post_adjustments(increase).status_code, 400)
+
+        self.owner.is_active = True
+        self.owner.save(update_fields=["is_active"])
+        self.stock.warehouse.is_active = False
+        self.stock.warehouse.save(update_fields=["is_active"])
+        self.assertEqual(self.post_adjustments(increase).status_code, 400)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.physical_qty, 5)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_endorse_consumes_oldest_layers_and_preserves_exact_owner_values(self):
+        oldest = self.layer(date(2026, 1, 1), "10.75", 2, self.owner)
+        unowned = self.layer(date(2026, 1, 2), "5.15", 1)
+        newest = self.layer(
+            date(2026, 1, 3),
+            "20.20",
+            2,
+            BusinessEntityFactory(company=self.company),
+            original_cost=Decimal("40.41"),
+            remaining_cost=Decimal("40.41"),
+        )
+        response = self.post_adjustments(
+            self.adjustment("min", 4, reason="endorse", note="Promotional samples")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.physical_qty, 1)
+        for layer, remaining in ((oldest, 0), (unowned, 0), (newest, 1)):
+            layer.refresh_from_db()
+            self.assertEqual(layer.remaining_qty, remaining)
+        self.assertEqual(newest.remaining_cost, Decimal("20.21"))
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.quantity, -4)
+        self.assertEqual(movement.reason, "endorse")
+        self.assertEqual(movement.note, "Promotional samples")
+        self.assertEqual(movement.inventory_value, Decimal("-46.85"))
+        self.assertCountEqual(
+            movement.valuation_by_entity,
+            [
+                {"entity_id": str(self.owner.id), "quantity": -2, "amount": "-21.50"},
+                {"entity_id": None, "quantity": -1, "amount": "-5.15"},
+                {"entity_id": str(newest.buying_entity_id), "quantity": -1, "amount": "-20.20"},
+            ],
+        )
+
+    def test_costed_batch_rolls_back_when_a_reduction_lacks_valued_stock(self):
+        foreign_layer = self.layer(date(2026, 1, 1), "10.75", 5, BusinessEntityFactory())
+        response = self.post_adjustments(
+            self.adjustment("add", 1, unit_cost="1.00"),
+            self.adjustment("min", 2, reason="adjustment"),
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.stock.refresh_from_db()
+        foreign_layer.refresh_from_db()
+        self.assertEqual(self.stock.physical_qty, 5)
+        self.assertEqual(foreign_layer.remaining_qty, 5)
+        self.assertEqual(ProductCogs.objects.count(), 1)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_costed_adjustment_rejects_missing_and_invalid_directional_fields(self):
+        for fields in (
+            self.adjustment("add", 1),
+            self.adjustment("add", 1, unit_cost="1.001"),
+            self.adjustment("add", 2, unit_cost="5000000000000000.00"),
+            self.adjustment("set", 4),
+            self.adjustment("min", 1, reason="endorse", unit_cost="2.00"),
+            self.adjustment("min", -1, reason="adjustment"),
+            self.adjustment("add", 1, unit_cost="1.00", warehouse_id=str(generate_ulid())),
+        ):
+            with self.subTest(fields=fields):
+                response = self.post_adjustments(fields)
+                self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_costed_reduction_rejects_an_affected_owner_with_a_closed_period(self):
+        layer_owner = BusinessEntityFactory(company=self.company)
+        layer = self.layer(date(2026, 1, 1), "10.75", 5, layer_owner)
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=layer_owner,
+            period=period_for(self.company, timezone.now()),
+            is_opening=False,
+        )
+
+        response = self.post_adjustments(self.adjustment("min", 1, reason="adjustment"))
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "period_closed")
+        layer.refresh_from_db()
+        self.stock.refresh_from_db()
+        self.assertEqual(layer.remaining_qty, 5)
+        self.assertEqual(self.stock.physical_qty, 5)
+        self.assertFalse(StockMovement.objects.exists())
 
 
 class AvgSalesViewTest(APITestCase):

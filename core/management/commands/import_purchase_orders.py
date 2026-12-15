@@ -10,6 +10,7 @@ from argparse import ArgumentParser
 from typing import Any
 
 import openpyxl
+from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
 from apps.purchasing.services.po_import_service import PurchaseOrderImportService
@@ -125,13 +126,16 @@ class Command(BaseCommand):
 
         # 7. Call service
         service = PurchaseOrderImportService()
-        result = service.import_purchase_orders(
-            company=company,
-            warehouse=warehouse,
-            supplier=supplier,
-            parsed_sheets=parsed_sheets,
-            variant_map=variant_map,
-        )
+        try:
+            result = service.import_purchase_orders(
+                company=company,
+                warehouse=warehouse,
+                supplier=supplier,
+                parsed_sheets=parsed_sheets,
+                variant_map=variant_map,
+            )
+        except ValidationError as error:
+            raise CommandError(" ".join(error.messages)) from error
 
         # 8. Print summary
         self.stdout.write(self.style.SUCCESS("\nImport complete:"))

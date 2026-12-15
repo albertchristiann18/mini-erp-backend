@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.core.validators import MinValueValidator
 from django.db import models
 from django_ulid.models import ULIDField
 
@@ -95,6 +96,9 @@ class PurchaseOrder(DefaultModel):
     warehouse = models.ForeignKey(
         Warehouse, on_delete=models.CASCADE
     )  # delivered to which warehouse
+    buying_entity = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, null=True, blank=True
+    )
     supplier_name = models.CharField(max_length=255, blank=True, null=True)
     supplier = models.ForeignKey(
         Supplier,
@@ -138,6 +142,16 @@ class PurchaseOrder(DefaultModel):
     shipping_fee = models.DecimalField(
         max_digits=18, decimal_places=2, default=0, blank=True, null=True
     )  # IDR
+    actual_shipping_fee = models.DecimalField(
+        max_digits=18,
+        decimal_places=2,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )  # IDR
+    allocated_shipping_fee = models.DecimalField(max_digits=18, decimal_places=2, null=True)
+    allocated_delivery_fee = models.DecimalField(max_digits=18, decimal_places=2, null=True)
+    allocated_commission_fee = models.DecimalField(max_digits=18, decimal_places=2, null=True)
     procure_amount = models.DecimalField(
         max_digits=18, decimal_places=2, blank=True, null=True
     )  # IDR
@@ -224,7 +238,7 @@ class PurchaseOrder(DefaultModel):
     def get_editable_fields(cls, status: str) -> dict[str, list[str]]:
         if status == cls.POStatus.DRAFT:
             return {
-                "header": list(cls._ALL_EDITABLE_HEADER),
+                "header": [*cls._ALL_EDITABLE_HEADER, "buying_entity_id"],
                 "order_detail": list(cls._ALL_EDITABLE_ORDER_DETAIL),
             }
         elif status == cls.POStatus.ORDERED:
@@ -243,7 +257,8 @@ class PurchaseOrder(DefaultModel):
             return {
                 "header": [
                     f for f in cls._ALL_EDITABLE_HEADER if f not in cls._LOCKED_FROM_DELIVERED
-                ],
+                ]
+                + ["actual_shipping_fee"],
                 "order_detail": ["received_qty", "remarks"],
             }
         elif status == cls.POStatus.COMPLETED:
@@ -288,6 +303,24 @@ class PurchaseOrder(DefaultModel):
             )
             return round_decimal(val)
         return Decimal("0.0")
+
+
+class PurchaseOrderFreightAdjustment(DefaultModel):
+    id = ULIDField(
+        primary_key=True,
+        default=generate_ulid,
+        editable=False,
+        db_column="purchase_order_freight_adjustment_id",
+    )
+    purchase_order = models.OneToOneField(
+        PurchaseOrder, on_delete=models.PROTECT, related_name="freight_adjustment"
+    )
+    occurred_at = models.DateTimeField()
+    amount = models.DecimalField(
+        max_digits=18,
+        decimal_places=2,
+        help_text="Actual less capitalized freight. A positive amount reduces retained earnings.",
+    )
 
 
 class PurchaseOrderDetail(DefaultModel):

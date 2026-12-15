@@ -56,13 +56,8 @@ class SalesImportService:
 
         Returns a SalesImportResult summary.
         """
-        # Suppress trg_generate_so_number trigger so explicit order_numbers are preserved.
-        # SET LOCAL reverts automatically when the transaction ends.
-        with connection.cursor() as cur:
-            cur.execute("SET LOCAL session_replication_role = 'replica'")
-
         # Inline imports to avoid circular dependency at module load time
-        from django.db.models import F, IntegerField, OuterRef, Subquery, Sum
+        from django.db.models import F, IntegerField, OuterRef, Q, Subquery, Sum
         from django.db.models.functions import Coalesce
 
         from apps.catalog.models import ProductVariant
@@ -74,6 +69,26 @@ class SalesImportService:
         from apps.sales.models import SalesOrder, SalesOrderItem
         from apps.sales.services.cogs_consumption import CogsConsumptionService
         from apps.sales.services.sales_service import business_entity_ids_by_variant
+
+        if (
+            ProductCogs.objects.filter(company=company)
+            .filter(Q(original_cost__isnull=False) | Q(remaining_cost__isnull=False))
+            .exists()
+            or StockMovement.objects.filter(
+                company=company,
+                movement_type=StockMovement.MovementType.ADJUSTMENT,
+                inventory_value__isnull=False,
+            ).exists()
+        ):
+            raise ValidationError(
+                "Sales replacement would rewrite FIFO costs or valued stock adjustments. "
+                "Run the historical import in a company without valued stock changes."
+            )
+
+        # Suppress trg_generate_so_number trigger so explicit order_numbers are preserved.
+        # SET LOCAL reverts automatically when the transaction ends.
+        with connection.cursor() as cur:
+            cur.execute("SET LOCAL session_replication_role = 'replica'")
 
         # ------------------------------------------------------------------
         # Step 1: Idempotency reset (ORM, no raw SQL)
