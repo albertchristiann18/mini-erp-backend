@@ -2,10 +2,13 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.core.exceptions import ValidationError
 from django.test import TestCase
+from django.utils import timezone
 
 from apps.catalog.tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory
 from apps.inventory.models import (
+    MAX_STOCK_QUANTITY,
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
@@ -16,6 +19,7 @@ from apps.inventory.tests.factories import (
     ProductVariantWarehouseFactory,
     StockMovementFactory,
 )
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
@@ -1651,7 +1655,75 @@ class AdjustStockBatchServiceTest(TestCase):
         )
         self.service = InventoryService()
 
+    def test_rejected_costed_additions_preserve_stock_and_fifo_value(self) -> None:
+        BusinessEntityFactory(company=self.company)
+        received_date = timezone.localdate()
+        layer = ProductCogsFactory(
+            company=self.company,
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            transaction_date=received_date,
+            original_qty=10,
+            remaining_qty=10,
+            original_cost=Decimal("100.01"),
+            remaining_cost=Decimal("100.01"),
+        )
+        update = {
+            "warehouse_id": str(self.warehouse.pk),
+            "variant_id": str(self.product_variant.pk),
+            "type": "add",
+            "qty": 2,
+            "unit_cost": Decimal("10.00"),
+        }
+        cases = [
+            ({"type": "replace"}, "Use add, min or set with a nonnegative whole quantity"),
+            (
+                {"warehouse_id": None},
+                "All items in a batch adjustment must target the same warehouse",
+            ),
+            ({"qty": MAX_STOCK_QUANTITY}, "The resulting stock quantity is too large"),
+            ({"note": 42}, "Adjustment notes are too long or are invalid"),
+            ({"unit_cost": Decimal("10.001")}, "nonnegative unit cost with up to two decimals"),
+            ({"reason": "adjustment"}, "A reduction reason applies only when stock decreases"),
+            ({"received_date": received_date}, "Use a received date before existing layers"),
+            (
+                {"unit_cost": Decimal("5000000000000000.00")},
+                "total cost of the new stock is too large",
+            ),
+        ]
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesMessage(ValidationError, message):
+                    self.service.adjust_stock_batch(
+                        [{**update, **changes}], company_id=str(self.company.pk), costed=True
+                    )
+
+        self.pvw.refresh_from_db()
+        persisted_layer = ProductCogs.objects.get(
+            product_variant=self.product_variant, warehouse=self.warehouse
+        )
+        self.assertEqual(self.pvw.physical_qty, 10)
+        self.assertEqual(persisted_layer.pk, layer.pk)
+        self.assertEqual(persisted_layer.remaining_qty, 10)
+        self.assertEqual(persisted_layer.remaining_cost, Decimal("100.01"))
+        self.assertFalse(
+            StockMovement.objects.filter(
+                product_variant=self.product_variant, warehouse=self.warehouse
+            ).exists()
+        )
+
     def test_costed_reduction_consumes_the_remaining_fifo_cent(self):
+        inactive_layer = ProductCogsFactory(
+            company=self.company,
+            product_variant=self.product_variant,
+            warehouse=self.warehouse,
+            transaction_date=date(2026, 2, 1),
+            is_active=False,
+            original_qty=3,
+            remaining_qty=3,
+            original_cost=Decimal("60.00"),
+            remaining_cost=Decimal("60.00"),
+        )
         layer = ProductCogsFactory(
             company=self.company,
             product_variant=self.product_variant,
@@ -1672,11 +1744,44 @@ class AdjustStockBatchServiceTest(TestCase):
 
         self.service.adjust_stock_batch([update], company_id=str(self.company.id), costed=True)
 
+        inactive_layer.refresh_from_db()
         layer.refresh_from_db()
         self.pvw.refresh_from_db()
+        self.assertEqual(inactive_layer.remaining_qty, 3)
+        self.assertEqual(inactive_layer.remaining_cost, Decimal("60.00"))
         self.assertEqual(layer.remaining_cost, Decimal("0.00"))
         self.assertEqual(self.pvw.physical_qty, 7)
         self.assertEqual(StockMovement.objects.get().inventory_value, Decimal("-30.01"))
+
+    def test_costed_addition_cannot_overflow_available_stock_across_warehouses(self) -> None:
+        BusinessEntityFactory(company=self.company)
+        other_stock = ProductVariantWarehouseFactory(
+            company=self.company,
+            warehouse=WarehouseFactory(company=self.company),
+            product_variant=self.product_variant,
+            physical_qty=MAX_STOCK_QUANTITY - 10,
+        )
+        update = {
+            "warehouse_id": str(self.warehouse.pk),
+            "variant_id": str(self.product_variant.pk),
+            "type": "add",
+            "qty": 1,
+            "unit_cost": Decimal("10.00"),
+        }
+
+        with self.assertRaisesMessage(
+            ValidationError, "The resulting available stock quantity is too large."
+        ):
+            self.service.adjust_stock_batch([update], company_id=str(self.company.pk), costed=True)
+
+        self.pvw.refresh_from_db()
+        other_stock.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 10)
+        self.assertEqual(other_stock.physical_qty, MAX_STOCK_QUANTITY - 10)
+        self.assertFalse(ProductCogs.objects.filter(product_variant=self.product_variant).exists())
+        self.assertFalse(
+            StockMovement.objects.filter(product_variant=self.product_variant).exists()
+        )
 
     def test_add_increases_stock(self):
         result = self.service.adjust_stock_batch(
