@@ -29,7 +29,9 @@ class AccountsPayableServiceTest(TestCase):
         self.company = CompanyFactory()
 
     def test_create_payable_from_po(self):
-        po = PurchaseOrderFactory(company=self.company, total_amount=2000000)
+        po = PurchaseOrderFactory(
+            company=self.company, total_order_amount=2000000, total_amount=2100000
+        )
         ap = self.service.create_payable_from_po(po)
         self.assertEqual(ap.total_amount, 2000000)
         self.assertEqual(ap.paid_amount, 0)

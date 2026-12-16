@@ -15,6 +15,18 @@ from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 from rest_framework.views import APIView
 
+from apps.finance.models import PurchaseOrderFinanceAction
+from apps.finance.serializers import (
+    PurchaseOrderAmountSerializer,
+    PurchaseOrderCashSerializer,
+    PurchaseOrderRefundSerializer,
+)
+from apps.finance.services.purchase_order_finance_service import (
+    available_supplier_credits,
+    record_freight_payment,
+    record_supplier_refund,
+    write_off_supplier_credit,
+)
 from apps.purchasing.models import (
     ProductSupplier,
     PurchaseOrder,
@@ -23,16 +35,19 @@ from apps.purchasing.models import (
 )
 from apps.purchasing.serializers import (
     PURCHASE_ORDER_ATTACHMENT_FIELDS,
+    CompletionPreviewSerializer,
     ProductSupplierSerializer,
     PurchaseOrderCreateSerializer,
     PurchaseOrderListSerializer,
     PurchaseOrderReadSerializer,
     PurchaseOrderUpdateSerializer,
+    ShortReceiptChoiceSerializer,
     SupplierSerializer,
 )
 from apps.purchasing.services import purchasing_service
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
-from core.permissions import IsStaffOrReadOnly
+from apps.purchasing.services.short_receipt_service import preview_short_receipts
+from core.permissions import IsFinanceRoleOrReadOnly, IsStaffOrReadOnly
 from core.private_media import local_file_response
 from core.utils import round_money_to_int
 
@@ -44,6 +59,13 @@ def _validation_error_response(e: ValidationError) -> Response:
     if hasattr(e, "message_dict"):
         return Response(e.message_dict, status=status.HTTP_400_BAD_REQUEST)
     return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _finance_action_response(recorded: PurchaseOrderFinanceAction) -> Response:
+    return Response(
+        {"id": str(recorded.pk), "amount": f"{recorded.amount:.2f}"},
+        status=status.HTTP_201_CREATED,
+    )
 
 
 class PurchaseOrderPagination(PageNumberPagination):
@@ -210,6 +232,12 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             data = {"status": new_status}
             if "actual_shipping_fee" in request.data:
                 data["actual_shipping_fee"] = request.data["actual_shipping_fee"]
+            if "short_receipts" in request.data:
+                choices = ShortReceiptChoiceSerializer(
+                    data=request.data["short_receipts"], many=True
+                )
+                choices.is_valid(raise_exception=True)
+                data["short_receipts"] = choices.validated_data
             po = service.update_purchase_order(po, data, changed_by=request.user)
             return Response(PurchaseOrderReadSerializer(po).data, status=status.HTTP_200_OK)
         except ValidationError as e:
@@ -241,14 +269,62 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         service = PurchaseOrderService()
         missing = service.check_purchase_order_requirements(po, target_status)
         warnings = service.get_transition_warnings(po, target_status)
+        completion = {}
+        if target_status == PurchaseOrder.POStatus.COMPLETED:
+            serializer = CompletionPreviewSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            completion["short_receipts"] = preview_short_receipts(
+                po, serializer.validated_data.get("order_details", [])
+            )
         return Response(
             {
                 "can_transition": len(missing) == 0,
                 "target_status": target_status,
                 "missing_fields": missing,
                 "warnings": warnings,
+                **completion,
             }
         )
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="record-freight-payment",
+        permission_classes=[IsFinanceRoleOrReadOnly],
+    )
+    def record_freight_payment(self, request: Request, pk: str | None = None) -> Response:
+        po = self.get_object()
+        serializer = PurchaseOrderCashSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return _finance_action_response(record_freight_payment(po, serializer.validated_data))
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="record-supplier-refund",
+        permission_classes=[IsFinanceRoleOrReadOnly],
+    )
+    def record_supplier_refund(self, request: Request, pk: str | None = None) -> Response:
+        po = self.get_object()
+        serializer = PurchaseOrderRefundSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return _finance_action_response(record_supplier_refund(po, serializer.validated_data))
+
+    @action(detail=True, methods=["get"], url_path="available-supplier-credits")
+    def available_supplier_credits(self, request: Request, pk: str | None = None) -> Response:
+        return Response({"credits": available_supplier_credits(self.get_object())})
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="write-off-supplier-credit",
+        permission_classes=[IsFinanceRoleOrReadOnly],
+    )
+    def write_off_supplier_credit(self, request: Request, pk: str | None = None) -> Response:
+        po = self.get_object()
+        serializer = PurchaseOrderAmountSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return _finance_action_response(write_off_supplier_credit(po, serializer.validated_data))
 
     @action(detail=False, methods=["get"], url_path="summary")
     def summary(self, request: Request) -> Response:

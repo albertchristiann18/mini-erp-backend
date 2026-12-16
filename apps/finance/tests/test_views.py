@@ -3,6 +3,7 @@ from decimal import Decimal
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import fitz
 from django.contrib.auth.models import User
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -78,7 +79,10 @@ class AccountsPayableAPITest(APITestCase):
         download_client = APIClient()
         bearer = {"HTTP_AUTHORIZATION": f"Bearer {AccessToken.for_user(self.user)}"}
         other_bearer = {"HTTP_AUTHORIZATION": f"Bearer {AccessToken.for_user(other_profile.user)}"}
-        proof = b"payment proof bytes"
+        doc = fitz.open()
+        doc.new_page()
+        proof = doc.tobytes()
+        doc.close()
 
         with local_media_api(AccountsPayableViewSet):
             response = self.client.post(
@@ -105,7 +109,9 @@ class AccountsPayableAPITest(APITestCase):
             self.assertEqual(download.status_code, status.HTTP_200_OK)
             self.assertEqual(b"".join(download.streaming_content), proof)
             self.assertEqual(download["Content-Type"], "application/pdf")
-            self.assertEqual(download["Content-Disposition"], 'attachment; filename="proof.pdf"')
+            self.assertRegex(
+                download["Content-Disposition"], r'^attachment; filename="[0-9a-f]{32}\.pdf"$'
+            )
             self.assertEqual(download["Cache-Control"], "private, no-store")
             self.assertEqual(
                 download_client.get(proof_url).status_code, status.HTTP_401_UNAUTHORIZED
@@ -127,7 +133,7 @@ class AccountsPayableAPITest(APITestCase):
             no_company = download_client.get(proof_url, HTTP_AUTHORIZATION=f"Bearer {profileless}")
             self.assertEqual(no_company.status_code, status.HTTP_404_NOT_FOUND)
 
-            stored_name = "finance/payment_proofs/proof.pdf"
+            stored_name = payable.payments.get(pk=payment_id).proof_file.name
             public_download = download_client.get(default_storage.url(stored_name))
             self.assertEqual(public_download.status_code, status.HTTP_404_NOT_FOUND)
             default_storage.delete(stored_name)

@@ -1,8 +1,10 @@
+from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from django.conf import settings
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 from rest_framework import serializers
 
 from apps.finance.models import (
@@ -84,13 +86,59 @@ class AccountsPayableSerializer(serializers.ModelSerializer):
         ]
 
 
-class RecordPaymentSerializer(serializers.Serializer):
+class OffsetDateTimeField(serializers.DateTimeField):
+    def to_internal_value(self, value: Any) -> datetime:
+        try:
+            parsed = parse_datetime(value) if isinstance(value, str) else None
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.utcoffset() is None:
+            raise serializers.ValidationError("Enter an ISO 8601 timestamp with a UTC offset.")
+        return cast(datetime, super().to_internal_value(parsed))
+
+
+class PurchaseOrderAmountSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
+    request_id = serializers.CharField(max_length=128)
+
+
+class PurchaseOrderCashSerializer(PurchaseOrderAmountSerializer):
+    cash_account_id = serializers.CharField()
+    occurred_at = OffsetDateTimeField()
+
+
+class PurchaseOrderRefundSerializer(PurchaseOrderCashSerializer):
+    detail_id = serializers.CharField()
+
+
+class SelectedSupplierCreditSerializer(serializers.Serializer):
+    source_po_id = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
+
+
+class RecordPaymentSerializer(PurchaseOrderCashSerializer):
+    cash_account_id = serializers.CharField(required=False)
+    occurred_at = OffsetDateTimeField(required=False)
+    request_id = serializers.CharField(max_length=128, required=False)
     payment_date = serializers.DateField()
-    payment_method = serializers.ChoiceField(choices=PaymentRecord.PaymentMethod.choices)
+    payment_method = serializers.ChoiceField(
+        choices=PaymentRecord.PaymentMethod.choices, required=False
+    )
+    supplier_credits = SelectedSupplierCreditSerializer(many=True, required=False)
     reference_number = serializers.CharField(required=False, default="")
     proof_file = serializers.FileField(required=False)
     note = serializers.CharField(required=False, default="")
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if {"request_id", "occurred_at", "cash_account_id", "supplier_credits"} & attrs.keys():
+            missing = [field for field in ("request_id", "occurred_at") if field not in attrs]
+            if missing:
+                raise serializers.ValidationError(
+                    {field: "This field is required." for field in missing}
+                )
+        elif "payment_method" not in attrs:
+            raise serializers.ValidationError({"payment_method": "This field is required."})
+        return attrs
 
 
 class AccountsReceivableSerializer(serializers.ModelSerializer):

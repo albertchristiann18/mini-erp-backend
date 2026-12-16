@@ -10,11 +10,18 @@ from django.utils import timezone
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
+from apps.finance.models import PurchaseOrderFinanceAction
 from apps.finance.services.period_service import COMPANY_TZ, assert_period_open
+from apps.finance.services.purchase_order_finance_service import lock_open_purchase_order_period
 from apps.inventory.models import ProductVariantWarehouse, Warehouse
 from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
+from apps.purchasing.services.short_receipt_service import (
+    ReceiptResolution,
+    completion_decisions,
+    post_completion_entries,
+)
 from core.models import Company
 
 if TYPE_CHECKING:
@@ -504,6 +511,13 @@ class PurchaseOrderService:
             from_queryset=PurchaseOrder.objects.filter(company=po.company).select_for_update()
         )
         old_status = po.status
+        if "supplier" in data and data["supplier"] != po.supplier:
+            from apps.finance.models import PaymentRecord
+
+            if PaymentRecord.objects.filter(
+                company=po.company, accounts_payable__purchase_order=po
+            ).exists():
+                raise ValidationError({"supplier_id": "Supplier is locked after a payment."})
         new_status: str | None = data.get("status")
         new_has_discount = data.get("has_discount")
         ordering = old_status == PurchaseOrder.POStatus.DRAFT and new_status == (
@@ -518,6 +532,15 @@ class PurchaseOrderService:
                     if requested_buyer is not None or ordering
                     else None
                 )
+                if (
+                    data["buying_entity"] != po.buying_entity
+                    and PurchaseOrderFinanceAction.objects.filter(
+                        company=po.company, purchase_order=po
+                    ).exists()
+                ):
+                    raise ValidationError(
+                        {"buying_entity_id": "The buying entity is locked after a finance posting."}
+                    )
             elif str(requested_buyer) != str(stored_buyer):
                 raise ValidationError(
                     {"buying_entity_id": "The buying entity is locked after ordering."}
@@ -547,6 +570,9 @@ class PurchaseOrderService:
         closing = old_status == PurchaseOrder.POStatus.DELIVERED and new_status == (
             PurchaseOrder.POStatus.COMPLETED
         )
+        short_receipts = data.pop("short_receipts", None)
+        if short_receipts is not None and not closing:
+            raise ValidationError({"short_receipts": "Resolve short receipts at completion."})
         receiving = (new_status or old_status) == PurchaseOrder.POStatus.DELIVERED or closing
         warehouse_id = data.get("warehouse_id")
         if warehouse_id and str(warehouse_id) != str(po.warehouse.pk):
@@ -702,6 +728,17 @@ class PurchaseOrderService:
                     }
                 )
 
+        has_discount = data.get("has_discount", po.has_discount)
+        decisions = (
+            completion_decisions(
+                po, order_details, short_receipts, has_discount, data.get("supplier", po.supplier)
+            )
+            if short_receipts is not None
+            else []
+        )
+        closing_at = timezone.now() if decisions else None
+        if closing_at is not None:
+            lock_open_purchase_order_period(po, closing_at)
         inventory_service = InventoryService()
         if receiving:
             first_delivery = (
@@ -728,7 +765,6 @@ class PurchaseOrderService:
                 if pending:
                     order_details = [*order_details, *pending]
                     data["order_details"] = order_details
-            has_discount = data.get("has_discount", po.has_discount)
             receipts = self._build_delivery_inventory_data(
                 order_details, existing_details_map, po, delivery_date, has_discount
             )
@@ -786,7 +822,16 @@ class PurchaseOrderService:
                     freight_bill=actual if closing and actual is not None else estimate,
                     value_fee_bills=value_fee_bills,
                     has_discount=has_discount,
+                    closing_at=closing_at,
                 )
+            if closing_at is not None:
+                targets = {
+                    str(decision.balance.detail.pk): decision.balance.net_paid
+                    for decision in decisions
+                    if decision.resolution == ReceiptResolution.SPREAD
+                }
+                adjustments = inventory_service.settle_po_goods_cost(po, targets)
+                post_completion_entries(po, decisions, adjustments, closing_at)
             if receipts:
                 variant_ids = [str(item["product_variant_id"]) for item in receipts]
                 company_id = str(po.company.id)
@@ -1207,10 +1252,16 @@ class PurchaseOrderService:
             po.save(update_fields=update_fields)
 
         # Sync AP total_amount if it exists
-        try:
-            ap = po.payable
-            if ap.total_amount != po.total_amount:
-                ap.total_amount = po.total_amount
-                ap.save(update_fields=["total_amount", "udate"])
-        except Exception:
-            pass  # AP may not exist yet (DRAFT status)
+        from apps.finance.models import AccountsPayable
+
+        ap = (
+            AccountsPayable.objects.select_for_update()
+            .filter(company=po.company, purchase_order=po)
+            .first()
+        )
+        if ap is None:
+            return
+        payable_total = po.total_order_amount if ap.excludes_shipping_freight else po.total_amount
+        if ap.total_amount != payable_total:
+            ap.total_amount = payable_total
+            ap.save(update_fields=["total_amount", "udate"])
