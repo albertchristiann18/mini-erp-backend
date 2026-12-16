@@ -78,8 +78,31 @@ jobs:
           DB_HOST: localhost
           DB_PORT: 5432
 
+  workflow-changes:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changes
+        shell: bash
+        run: |
+          # Compare the merge base with the PR head.
+          changed_files=$(git diff --name-only --no-renames HEAD^1...HEAD^2 -- .github/workflows/)
+          if [[ -n "$changed_files" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   workflow-security:
     name: GitHub Actions checks
+    needs: workflow-changes
+    if: ${{ needs['workflow-changes'].outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -98,15 +121,19 @@ jobs:
   ci-passed:
     name: ci-passed
     runs-on: ubuntu-latest
-    needs: [lint, pytest, workflow-security]
+    needs: [lint, pytest, workflow-changes, workflow-security]
     if: ${{ always() }}
     steps:
-      - name: Require every CI job to succeed
+      - name: Require applicable CI jobs to succeed
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           PYTEST_RESULT: ${{ needs.pytest.result }}
+          WORKFLOW_CHANGES_RESULT: ${{ needs['workflow-changes'].result }}
+          EXPECTED_WORKFLOW_CHANGES_RESULT: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
           WORKFLOW_SECURITY_RESULT: ${{ needs['workflow-security'].result }}
+          EXPECTED_WORKFLOW_SECURITY_RESULT: ${{ (github.event_name != 'pull_request' || needs['workflow-changes'].outputs.changed == 'false') && 'skipped' || 'success' }}
         run: >-
           test "$LINT_RESULT" = success &&
           test "$PYTEST_RESULT" = success &&
-          test "$WORKFLOW_SECURITY_RESULT" = success
+          test "$WORKFLOW_CHANGES_RESULT" = "$EXPECTED_WORKFLOW_CHANGES_RESULT" &&
+          test "$WORKFLOW_SECURITY_RESULT" = "$EXPECTED_WORKFLOW_SECURITY_RESULT"
