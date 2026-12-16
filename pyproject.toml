@@ -48,7 +48,9 @@ omit = [
 ]
 
 [tool.coverage.report]
-precision = 2
+fail_under = 90
+# Keep a one-statement shortfall from rounding up to the coverage floor.
+precision = 6
 show_missing = true
 
 [tool.ruff]
