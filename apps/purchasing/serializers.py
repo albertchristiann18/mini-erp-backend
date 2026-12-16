@@ -4,6 +4,7 @@ from typing import Any
 from django.conf import settings
 from django.urls import reverse
 from rest_framework import serializers
+from rest_framework.exceptions import NotFound
 
 from apps.catalog.models import ProductVariant
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
@@ -17,7 +18,9 @@ from apps.purchasing.models import (
     Supplier,
 )
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
+from apps.purchasing.services.short_receipt_service import ReceiptResolution
 from core.models import Company
+from core.selectors import get_or_not_found
 from core.utils import compress_pdf_iterative
 
 PURCHASE_ORDER_ATTACHMENT_FIELDS = (
@@ -504,10 +507,28 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
 PDF_COMPRESS_THRESHOLD_MB = 2.0
 
 
+class ProposedReceiptSerializer(serializers.Serializer):
+    id = serializers.CharField()
+    received_qty = serializers.IntegerField(min_value=0, max_value=2147483647)
+
+
+class CompletionPreviewSerializer(serializers.Serializer):
+    order_details = ProposedReceiptSerializer(many=True, required=False)
+
+
+class ShortReceiptChoiceSerializer(serializers.Serializer):
+    detail_id = serializers.CharField()
+    resolution = serializers.ChoiceField(choices=ReceiptResolution.choices)
+    credit_amount = serializers.DecimalField(
+        max_digits=18, decimal_places=2, min_value=Decimal(0), required=False
+    )
+
+
 class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
     """Serializer for updating Purchase Orders and Details"""
 
     order_details = PurchaseOrderDetailSerializer(many=True, required=False)
+    short_receipts = ShortReceiptChoiceSerializer(many=True, required=False, write_only=True)
     warehouse_id = serializers.CharField(write_only=True, required=False)
     buying_entity_id = serializers.CharField(required=False, allow_null=True)
     supplier_id = serializers.CharField(required=False, allow_null=True, write_only=True)
@@ -549,6 +570,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "commission_fee_rmb",
             "delivery_order_number",
             "order_details",
+            "short_receipts",
             "purchase_order_invoice_file",
             "delivery_order_file",
             "delivery_order_invoice_file",
@@ -583,11 +605,18 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
         supplier_id = attrs.pop("supplier_id", None)
         if supplier_id is not None:
             try:
-                supplier = Supplier.objects.get(id=supplier_id)
-                attrs["supplier"] = supplier
-                attrs["supplier_name"] = supplier.name
-            except Supplier.DoesNotExist:
-                raise serializers.ValidationError({"supplier_id": "Supplier not found."})
+                supplier = get_or_not_found(
+                    Supplier.objects.all(),
+                    "Supplier not found.",
+                    id=supplier_id,
+                    company=self.instance.company,
+                )
+            except NotFound as error:
+                if "short_receipts" in attrs:
+                    raise
+                raise serializers.ValidationError({"supplier_id": "Supplier not found."}) from error
+            attrs["supplier"] = supplier
+            attrs["supplier_name"] = supplier.name
 
         current_status = self.instance.status
         new_status = attrs.get("status")
@@ -638,6 +667,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
                 "supplier",
                 "actual_shipping_fee",
                 "buying_entity_id",
+                "short_receipts",
             ):
                 continue
             if value is not None and field not in editable_header_set:

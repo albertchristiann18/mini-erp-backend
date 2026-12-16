@@ -1,7 +1,7 @@
 import logging
 from calendar import monthrange
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -1013,75 +1013,74 @@ class InventoryService:
         self,
         po: PurchaseOrder,
         variances: list[Decimal],
-        layers: list[tuple[ProductCogs, PurchaseOrderDetail]] | None,
         has_discount: bool,
+        occurred_at: datetime,
     ) -> list[Decimal]:
         capitalized = [Decimal("0.00")] * len(variances)
-        if not any(variances):
-            return capitalized
-        occurred_at = timezone.now()
         if po.buying_entity is not None:
-            assert_period_open(po.buying_entity, occurred_at)
-        if any(variance > 0 for variance in variances):
-            if layers is None:
-                layers = self._po_freight_layers(po)
-            remaining = [
-                (layer, detail)
-                for layer, detail in layers
-                if layer.is_active and layer.remaining_qty > 0
+            entity = BusinessEntity.objects.select_for_update().get(pk=po.buying_entity.pk)
+            assert_period_open(entity, occurred_at)
+        layers = self._po_freight_layers(po)
+        remaining = [
+            (layer, detail)
+            for layer, detail in layers
+            if layer.is_active and layer.remaining_qty > 0
+        ]
+        if remaining:
+            quantities = [layer.remaining_qty for layer, _ in remaining]
+            value_weights = [
+                self._receipt_value_weight(
+                    {
+                        "ordered_qty": detail.ordered_qty,
+                        "discounted_total_price_base": (
+                            detail.discounted_total_price_base
+                            if has_discount and detail.discounted_total_price_base is not None
+                            else detail.total_price_base
+                        ),
+                        "unit_price_base": detail.unit_price_base,
+                    },
+                    layer.remaining_qty,
+                )
+                for layer, detail in remaining
             ]
-            if remaining:
-                quantities = [layer.remaining_qty for layer, _ in remaining]
-                freight_weights = self._freight_weights(
-                    [(layer.product_variant, layer.remaining_qty) for layer, _ in remaining]
+            capitalized = [variances[0], *(max(Decimal("0.00"), v) for v in variances[1:])]
+            frozen = [
+                layer.cost_of_first_units(
+                    layer.allocated_shipping_fee,
+                    layer.original_qty,
+                    layer.original_qty - layer.remaining_qty,
                 )
-                value_weights = [
-                    self._receipt_value_weight(
-                        {
-                            "ordered_qty": detail.ordered_qty,
-                            "discounted_total_price_base": (
-                                detail.discounted_total_price_base
-                                if has_discount and detail.discounted_total_price_base is not None
-                                else detail.total_price_base
-                            ),
-                            "unit_price_base": detail.unit_price_base,
-                        },
-                        layer.remaining_qty,
-                    )
-                    for layer, detail in remaining
-                ]
-                capitalized = [max(Decimal("0.00"), variance) for variance in variances]
-                shares = [
-                    self._allocate_fee_cents(amount, weights, quantities)
-                    for amount, weights in zip(
-                        capitalized, [freight_weights, value_weights, value_weights]
-                    )
-                ]
-                for (layer, _), fees in zip(remaining, zip(*shares)):
-                    added = sum(fees, Decimal("0.00"))
-                    if not added:
-                        continue
-                    for field, fee in zip(PO_FEE_FIELDS, fees):
-                        setattr(layer, field, getattr(layer, field) + fee)
-                    original_cost = layer.original_cost
-                    if original_cost is None:
-                        original_cost = layer.cogs_amount * layer.original_qty
-                    layer.original_cost = original_cost + added
-                    layer.remaining_cost = layer.inventory_cost + added
-                    if (
-                        max(abs(layer.original_cost), abs(layer.remaining_cost))
-                        > MAX_PO_LAYER_VALUE
-                    ):
-                        raise ValidationError(
-                            f"Landed inventory value is too large for PO {po.pk}."
-                        )
-                    layer.cogs_amount = (layer.remaining_cost / layer.remaining_qty).quantize(
-                        Decimal("0.01"), rounding=ROUND_FLOOR
-                    )
-                ProductCogs.objects.bulk_update(
-                    [layer for layer, _ in remaining],
-                    [*PO_FEE_FIELDS, "original_cost", "remaining_cost", "cogs_amount"],
+                for layer, _ in remaining
+            ]
+            target = sum(layer.allocated_shipping_fee for layer, _ in layers) + variances[0]
+            target -= sum(frozen)
+            target -= sum(
+                layer.allocated_shipping_fee
+                for layer, _ in layers
+                if not layer.is_active or layer.remaining_qty <= 0
+            )
+            freight_targets = self._allocate_fee_cents(target, [], quantities)
+            freight_shares = [
+                value + sold - layer.allocated_shipping_fee
+                for (layer, _), sold, value in zip(remaining, frozen, freight_targets)
+            ]
+            shares = [
+                self._allocate_fee_cents(amount, weights, quantities)
+                for amount, weights in zip(capitalized[1:], [value_weights, value_weights])
+            ]
+            for (layer, _), fees in zip(remaining, zip(freight_shares, *shares)):
+                added = sum(fees, Decimal("0.00"))
+                if not any(fees):
+                    continue
+                for field, fee in zip(PO_FEE_FIELDS, fees):
+                    setattr(layer, field, getattr(layer, field) + fee)
+                self._adjust_remaining_layer_cost(
+                    layer, added, f"Landed inventory value is too large for PO {po.pk}."
                 )
+            ProductCogs.objects.bulk_update(
+                [layer for layer, _ in remaining],
+                [*PO_FEE_FIELDS, "original_cost", "remaining_cost", "cogs_amount"],
+            )
 
         adjustment = sum(
             (variance - value for variance, value in zip(variances, capitalized)), Decimal("0.00")
@@ -1097,6 +1096,78 @@ class InventoryService:
             )
         return capitalized
 
+    @staticmethod
+    def _adjust_remaining_layer_cost(
+        layer: ProductCogs, adjustment: Decimal, limit_error: str
+    ) -> None:
+        original = layer.original_cost
+        if original is None:
+            original = layer.cogs_amount * layer.original_qty
+        layer.original_cost = original + adjustment
+        layer.remaining_cost = layer.inventory_cost + adjustment
+        if max(abs(layer.original_cost), abs(layer.remaining_cost)) > MAX_PO_LAYER_VALUE:
+            raise ValidationError(limit_error)
+        layer.cogs_amount = (layer.remaining_cost / layer.remaining_qty).quantize(
+            Decimal("0.01"), rounding=ROUND_FLOOR
+        )
+
+    @transaction.atomic
+    def settle_po_goods_cost(
+        self, po: PurchaseOrder, paid_targets: dict[str, Decimal]
+    ) -> dict[str, Decimal]:
+        if not paid_targets:
+            return {}
+        layers_by_detail: dict[str, list[ProductCogs]] = defaultdict(list)
+        for layer, detail in self._po_freight_layers(po):
+            layers_by_detail[str(detail.pk)].append(layer)
+        adjustments = {}
+        changed = []
+        for detail_id, paid in paid_targets.items():
+            original_goods = Decimal("0.00")
+            remaining = []
+            remaining_goods = []
+            for layer in layers_by_detail[detail_id]:
+                gross = layer.original_cost
+                if gross is None:
+                    gross = layer.cogs_amount * layer.original_qty
+                goods = max(
+                    Decimal("0.00"), gross - sum(getattr(layer, key) for key in PO_FEE_FIELDS)
+                )
+                original_goods += goods
+                if layer.is_active and layer.remaining_qty > 0:
+                    previously_removed = layer.original_qty - layer.remaining_qty
+                    removed = layer.cost_of_first_units(
+                        goods, layer.original_qty, previously_removed
+                    )
+                    remaining.append(layer)
+                    remaining_goods.append(min(goods - removed, layer.inventory_cost))
+
+            if not remaining:
+                continue
+            change = max(paid - original_goods, -sum(remaining_goods, Decimal("0.00")))
+            if not change:
+                adjustments[detail_id] = Decimal("0.00")
+                continue
+            weights = (
+                [Decimal(layer.remaining_qty) for layer in remaining]
+                if change > 0
+                else remaining_goods
+            )
+            shares = allocate_largest_remainder(int(change.scaleb(2)), weights)
+            for layer, cents in zip(remaining, shares):
+                self._adjust_remaining_layer_cost(
+                    layer,
+                    Decimal(cents).scaleb(-2),
+                    f"Goods inventory value is too large for PO {po.pk}.",
+                )
+                changed.append(layer)
+            adjustments[detail_id] = change
+        if changed:
+            ProductCogs.objects.bulk_update(
+                changed, ["original_cost", "remaining_cost", "cogs_amount"]
+            )
+        return adjustments
+
     @transaction.atomic
     def update_cogs_on_po(
         self,
@@ -1107,6 +1178,7 @@ class InventoryService:
         freight_bill: Decimal | None = None,
         value_fee_bills: tuple[Decimal, Decimal] | None = None,
         has_discount: bool | None = None,
+        closing_at: datetime | None = None,
     ) -> None:
         """Update COGS when PO status changes.
 
@@ -1120,6 +1192,7 @@ class InventoryService:
             freight_bill: Estimate on receipt, or net actual bill on completion
             value_fee_bills: PO delivery and commission totals when edited in this request
             has_discount: Effective discount setting when edited during settlement
+            closing_at: Shared posting timestamp when the PO is explicitly settled
         """
         closing = new_status == PurchaseOrder.POStatus.COMPLETED
         if not closing and (new_status != PurchaseOrder.POStatus.DELIVERED or not data):
@@ -1299,11 +1372,15 @@ class InventoryService:
             booked = [amount - released for amount, released in zip(stored_fees, released_fees)]
 
         quantities = [quantity for _, quantity in new_receipts]
-        freight_weights = self._freight_weights(
-            [
-                (map_product_variant[str(item["product_variant_id"])], quantity)
-                for item, quantity in new_receipts
-            ]
+        freight_weights = (
+            []
+            if closing
+            else self._freight_weights(
+                [
+                    (map_product_variant[str(item["product_variant_id"])], quantity)
+                    for item, quantity in new_receipts
+                ]
+            )
         )
         exchange_rate = Decimal(str(po.exchange_rate or 1))
         total_item_amount = Decimal(str(po.total_item_amount or 0))
@@ -1319,6 +1396,8 @@ class InventoryService:
         ]
         variances = [bill - amount for bill, amount in zip(bills, booked)]
         allocatable = [max(Decimal("0.00"), variance) for variance in variances]
+        if closing:
+            allocatable[0] = Decimal("0.00")
         if not closing:
             freight_fraction = (
                 Decimal(sum(quantities)) / po.total_ordered_qty
@@ -1401,7 +1480,10 @@ class InventoryService:
         if closing:
             outstanding = [variance - amount for variance, amount in zip(variances, capitalized)]
             settled = self._settle_remaining_freight(
-                po, outstanding, layers, po.has_discount if has_discount is None else has_discount
+                po,
+                outstanding,
+                po.has_discount if has_discount is None else has_discount,
+                closing_at or timezone.now(),
             )
             capitalized = [amount + extra for amount, extra in zip(capitalized, settled)]
         update_fields = []

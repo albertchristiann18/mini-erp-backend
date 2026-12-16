@@ -22,6 +22,7 @@ class AccountsPayable(DefaultModel):
         "purchasing.PurchaseOrder", on_delete=models.CASCADE, related_name="payable"
     )
     total_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    excludes_shipping_freight = models.BooleanField(default=False)
     paid_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(
         max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID
@@ -240,3 +241,73 @@ class RecapTransaction(DefaultModel):
 
     def __str__(self) -> str:
         return f"{self.direction} {self.category} {self.amount} at {self.occurred_at}"
+
+
+class PurchaseOrderFinanceAction(DefaultModel):
+    """Idempotent finance action against a PO, with links to its cash and payable records."""
+
+    class Kind(models.TextChoices):
+        GOODS_PAYMENT = "GOODS_PAYMENT", "Goods payment"
+        FREIGHT_PAYMENT = "FREIGHT_PAYMENT", "Freight payment"
+        SUPPLIER_REFUND = "SUPPLIER_REFUND", "Supplier refund"
+        CREDIT_WRITE_OFF = "CREDIT_WRITE_OFF", "Supplier credit write-off"
+
+    id = ULIDField(primary_key=True, default=generate_ulid, editable=False)
+    purchase_order = models.ForeignKey(
+        "purchasing.PurchaseOrder", on_delete=models.CASCADE, related_name="finance_actions"
+    )
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    request_id = models.CharField(max_length=128)
+    payload_hash = models.CharField(max_length=64)
+    occurred_at = models.DateTimeField()
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    payment = models.OneToOneField(
+        PaymentRecord, on_delete=models.CASCADE, null=True, related_name="finance_action"
+    )
+    recap = models.OneToOneField(
+        RecapTransaction, on_delete=models.RESTRICT, null=True, related_name="po_finance_action"
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "request_id"], name="unique_po_finance_request"
+            ),
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="po_finance_amount_gt_0"),
+        ]
+
+
+class PurchaseOrderUpcomingEntry(DefaultModel):
+    """Signed Upcoming amount and any change to spendable supplier credit."""
+
+    class Kind(models.TextChoices):
+        GOODS_PAYMENT = "GOODS_PAYMENT", "Goods payment"
+        FREIGHT_PAYMENT = "FREIGHT_PAYMENT", "Freight payment"
+        SUPPLIER_REFUND = "SUPPLIER_REFUND", "Supplier refund"
+        CREDIT_CONFIRMED = "CREDIT_CONFIRMED", "Credit confirmed"
+        CREDIT_OUT = "CREDIT_OUT", "Credit transferred out"
+        CREDIT_IN = "CREDIT_IN", "Credit transferred in"
+        CREDIT_WRITE_OFF = "CREDIT_WRITE_OFF", "Supplier credit write-off"
+        SHORT_RECEIPT_LOSS = "SHORT_RECEIPT_LOSS", "Short receipt loss"
+        GOODS_SPREAD = "GOODS_SPREAD", "Goods spread into inventory"
+
+    id = ULIDField(primary_key=True, default=generate_ulid, editable=False)
+    purchase_order = models.ForeignKey(
+        "purchasing.PurchaseOrder", on_delete=models.CASCADE, related_name="upcoming_entries"
+    )
+    detail = models.ForeignKey(
+        "purchasing.PurchaseOrderDetail", on_delete=models.RESTRICT, null=True
+    )
+    action = models.ForeignKey(
+        PurchaseOrderFinanceAction,
+        on_delete=models.CASCADE,
+        null=True,
+        related_name="upcoming_entries",
+    )
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    occurred_at = models.DateTimeField()
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    credit_delta = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        indexes = [models.Index(fields=["purchase_order", "occurred_at"])]

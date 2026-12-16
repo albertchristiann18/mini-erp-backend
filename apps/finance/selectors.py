@@ -61,10 +61,15 @@ def list_cash_accounts(company: Company, entity_id: str | None = None) -> QueryS
     return qs
 
 
-def get_company_cash_account(company: Company, account_id: object) -> CashAccount:
+def get_company_cash_account(
+    company: Company, account_id: object, *, lock: bool = False
+) -> CashAccount:
     """The company's CashAccount, else 404 (unknown, other company, or malformed id)."""
+    accounts = CashAccount.objects.select_related("business_entity")
+    if lock:
+        accounts = accounts.select_for_update(of=("self",))
     return get_or_not_found(
-        CashAccount.objects.select_related("business_entity"),
+        accounts,
         "Cash account not found",
         id=account_id,
         company=company,

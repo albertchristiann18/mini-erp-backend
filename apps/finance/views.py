@@ -101,18 +101,35 @@ class AccountsPayableViewSet(viewsets.ModelViewSet):
         )
         return local_file_response(payment.proof_file, as_attachment=True)
 
-    @action(detail=True, methods=["post"], url_path="record-payment")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="record-payment",
+        permission_classes=[IsStaffOrReadOnly | IsFinanceRoleOrReadOnly],
+    )
     def record_payment(self, request: Request, pk: str | None = None) -> Response:
         """POST /accounts-payable/{id}/record-payment/"""
-        payable = self.get_object()
         serializer = RecordPaymentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        permission = (
+            IsFinanceRoleOrReadOnly()
+            if "request_id" in serializer.validated_data
+            else IsStaffOrReadOnly()
+        )
+        if not permission.has_permission(request, self):
+            self.permission_denied(request)
+        payable = self.get_object()
 
         try:
             service = AccountsPayableService()
             payment = service.record_payment(payable, serializer.validated_data)
+            amount = (
+                f"{payment.amount:.2f}"
+                if "request_id" in serializer.validated_data
+                else payment.amount
+            )
             return Response(
-                {"id": str(payment.id), "amount": payment.amount},
+                {"id": str(payment.id), "amount": amount},
                 status=status.HTTP_201_CREATED,
             )
         except ValidationError as e:

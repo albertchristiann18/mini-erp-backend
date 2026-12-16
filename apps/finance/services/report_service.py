@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from django.db.models import F, Sum
+from django.db.models import Case, F, Sum, Value, When
 from django.db.models.functions import Coalesce
 
 from apps.catalog.models import ProductVariant
@@ -125,7 +125,14 @@ class ReportService:
                 accounts_payable__company_id=company_id,
                 payment_date__gte=start_date,
                 payment_date__lte=end_date,
-            ).aggregate(total=Sum("amount"))["total"]
+            ).aggregate(
+                total=Sum(
+                    Case(
+                        When(finance_action__isnull=True, then=F("amount")),
+                        default=Coalesce(F("finance_action__recap__amount"), Value(Decimal("0"))),
+                    )
+                )
+            )["total"]
             or 0
         )
 
