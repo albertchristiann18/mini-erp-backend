@@ -36,6 +36,7 @@ from apps.finance.serializers import (
     CogsReportSerializer,
     CompanyCutoffSerializer,
     DashboardKPISerializer,
+    HeldShopeeOrderFixSerializer,
     IncomeStatementSerializer,
     OpeningsPeriodSerializer,
     OpeningsUploadSerializer,
@@ -46,6 +47,7 @@ from apps.finance.serializers import (
     RecapWriteSerializer,
     RecordPaymentSerializer,
     SettleReceivableSerializer,
+    ShopeeOrderUploadSerializer,
     StockMovementReportSerializer,
     SubcategorySerializer,
 )
@@ -54,6 +56,11 @@ from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
 from apps.finance.services.recap_service import create_recap, delete_recap, update_recap
 from apps.finance.services.report_service import ReportService
+from apps.finance.services.shopee_order_upload_service import (
+    fix_held_orders,
+    list_held_orders,
+    upload_orders,
+)
 from apps.finance.services.stock_report_service import StockReportService
 from apps.finance.services.subcategory_service import (
     create_subcategory,
@@ -71,6 +78,40 @@ from core.private_media import local_file_response
 from core.selectors import get_or_not_found
 
 MAX_OPENINGS_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024  # Multipart fields and framing.
+
+
+class HeldShopeeOrderView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        return Response(list_held_orders(request.user.profile.company))
+
+
+class HeldShopeeOrderFixView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def post(self, request: Request) -> Response:
+        serializer = HeldShopeeOrderFixSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(fix_held_orders(request.user.profile.company, **serializer.validated_data))
+
+
+class ShopeeOrderUploadView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+    parser_classes = [MultiPartParser]
+
+    def post(self, request: Request) -> Response:
+        try:
+            length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return Response({"file": "Provide a valid upload content length."}, status=411)
+        if length > MAX_OPENINGS_REQUEST_BYTES:
+            return Response({"file": "The upload request exceeds the supported size."}, status=413)
+        serializer = ShopeeOrderUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(upload_orders(request.user.profile.company, **serializer.validated_data))
 
 
 class AccountsPayableViewSet(viewsets.ModelViewSet):

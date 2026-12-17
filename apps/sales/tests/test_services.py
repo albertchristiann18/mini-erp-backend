@@ -396,6 +396,66 @@ class SalesReturnServiceTest(TestCase):
         self.cogs_layer.refresh_from_db()
         self.assertEqual(self.cogs_layer.remaining_qty, cogs_remaining_after_confirm + 3)
 
+    def test_imported_return_restores_stock_and_cost_without_reducing_receivable(self) -> None:
+        from apps.finance.services.accounts_payable_service import AccountsPayableService
+        from apps.finance.services.period_service import PeriodClosed, period_for
+        from apps.finance.tests.factories import PeriodCloseFactory
+        from apps.marketplace.tests.factories import (
+            BusinessEntityFactory,
+            MarketplaceConnectionFactory,
+        )
+
+        so = self._create_confirmed_so(10)
+        item = so.items.first()
+        item.business_entity = BusinessEntityFactory(company=self.company)
+        item.save()
+        so.sales_channel = MarketplaceConnectionFactory(company=self.company)
+        so.save()
+        AccountsPayableService().create_receivable_from_so(so)
+        ar = so.receivable
+        original_amount = ar.expected_amount
+        ret = self.return_service.create_return(
+            so,
+            {
+                "reason": "Defective",
+                "items": [{"sales_order_item_id": str(item.id), "quantity": 3}],
+            },
+        )
+        ret.status = SalesReturn.ReturnStatus.APPROVED
+        ret.refund_date = timezone.now()
+        ret.save()
+
+        close = PeriodCloseFactory(
+            company=self.company,
+            business_entity=item.business_entity,
+            period=period_for(self.company, timezone.now()),
+            is_opening=False,
+        )
+        with self.assertRaises(PeriodClosed):
+            self.return_service.receive_return(ret)
+        self.pvw.refresh_from_db()
+        self.cogs_layer.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 90)
+        self.assertEqual(self.cogs_layer.remaining_qty, 90)
+        close.delete()
+
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=so.sales_channel.business_entity,
+            period=period_for(self.company, timezone.now()),
+            is_opening=False,
+        )
+
+        self.return_service.receive_return(ret)
+
+        self.pvw.refresh_from_db()
+        self.cogs_layer.refresh_from_db()
+        ar.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, 93)
+        self.assertEqual(self.cogs_layer.remaining_qty, 93)
+        self.assertEqual(ret.items.first().reversed_cogs_total, Decimal("150000"))
+        self.assertEqual(ar.expected_amount, original_amount)
+
 
 class SalesOrderFullLifecycleTest(TestCase):
     def setUp(self):

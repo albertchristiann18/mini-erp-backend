@@ -1,8 +1,10 @@
 from typing import Any
 
+from django.shortcuts import get_object_or_404
 from rest_framework import serializers
 
 from apps.finance.selectors import get_company_cash_account
+from apps.inventory.models import Warehouse
 from apps.marketplace.models import (
     Brand,
     BusinessEntity,
@@ -28,6 +30,16 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
     )
 
     cash_account_id = serializers.CharField(required=False, allow_null=True)
+    default_warehouse_id = serializers.CharField(required=False, allow_null=True)
+
+    def validate_default_warehouse_id(self, value: str | None) -> str | None:
+        if value is not None:
+            warehouse = get_object_or_404(
+                Warehouse, company=self.context["request"].user.profile.company, pk=value
+            )
+            if not warehouse.is_active:
+                raise serializers.ValidationError("Warehouse must be active")
+        return value
 
     def validate_business_entity_id(self, value: BusinessEntity) -> BusinessEntity:
         profile = getattr(self.context["request"].user, "profile", None)
@@ -62,6 +74,7 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
             "is_active",
             "business_entity_id",
             "cash_account_id",
+            "default_warehouse_id",
             "shopee_seller_username",
             "shopee_shop_id",
             "tiktok_shop_id",

@@ -1,9 +1,11 @@
 from collections.abc import Iterable
+from datetime import datetime
 from decimal import Decimal
 from typing import Dict, List
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
@@ -309,6 +311,48 @@ class SalesOrderService:
 
 class SalesReturnService:
     @transaction.atomic
+    def correct_refund_date(self, sales_return: SalesReturn, refund_date: datetime) -> SalesReturn:
+        from apps.finance.services.period_service import assert_period_open
+        from apps.marketplace.models import BusinessEntity
+
+        sales_return = SalesReturn.objects.select_related(
+            "sales_order__sales_channel__business_entity"
+        ).get(pk=sales_return.pk)
+        channel = sales_return.sales_order.sales_channel
+        entity_ids = list(
+            sales_return.sales_order.items.filter(company=sales_return.company)
+            .exclude(business_entity_id=None)
+            .values_list("business_entity_id", flat=True)
+            .distinct()
+        )
+        if len(entity_ids) > 1:
+            raise ValidationError("Imported return has multiple business entities.")
+        if not entity_ids and (
+            channel is None
+            or channel.company != sales_return.company
+            or channel.business_entity.company != sales_return.company
+        ):
+            raise ValidationError("Imported return has an invalid sales channel or entity.")
+        entity = (
+            BusinessEntity.objects.select_for_update()
+            .filter(
+                pk=entity_ids[0] if entity_ids else channel.business_entity.pk if channel else None,
+                company=sales_return.company,
+            )
+            .first()
+        )
+        if entity is None:
+            raise ValidationError("Imported return has an invalid business entity.")
+        sales_return = SalesReturn.objects.select_for_update().get(pk=sales_return.pk)
+        if sales_return.refund_date is None:
+            raise ValidationError("Return has no imported refund date.")
+        assert_period_open(entity, sales_return.refund_date)
+        assert_period_open(entity, refund_date)
+        sales_return.refund_date = refund_date
+        sales_return.save(update_fields=["refund_date", "udate"])
+        return sales_return
+
+    @transaction.atomic
     def create_return(self, sales_order: SalesOrder, data: dict) -> SalesReturn:
         """Create return + items. Validates qty doesn't exceed original - already returned."""
         items_data = data.pop("items", [])
@@ -366,6 +410,26 @@ class SalesReturnService:
         → RECEIVED
         Restores stock, partially reverses COGS, creates stock movements.
         """
+        sales_return = SalesReturn.objects.select_related("sales_order__sales_channel").get(
+            pk=sales_return.pk
+        )
+        entity = None
+        if sales_return.refund_date is not None:
+            from apps.marketplace.models import BusinessEntity
+
+            entity_ids = set(
+                sales_return.items.values_list("sales_order_item__business_entity_id", flat=True)
+            )
+            if len(entity_ids) != 1 or None in entity_ids:
+                raise ValidationError("Imported return item has no valid business entity.")
+            entity = (
+                BusinessEntity.objects.select_for_update()
+                .filter(pk=next(iter(entity_ids)), company=sales_return.company)
+                .first()
+            )
+            if entity is None:
+                raise ValidationError("Imported return item has no valid business entity.")
+        sales_return = SalesReturn.objects.select_for_update().get(pk=sales_return.pk)
         if sales_return.status == SalesReturn.ReturnStatus.RECEIVED:
             raise ValidationError("This return has already been received.")
         if sales_return.status != SalesReturn.ReturnStatus.APPROVED:
@@ -380,8 +444,42 @@ class SalesReturnService:
         so = sales_return.sales_order
 
         return_items = list(
-            sales_return.items.select_related("sales_order_item", "product_variant").all()
+            sales_return.items.select_related(
+                "company",
+                "sales_order_item__company",
+                "sales_order_item__sales_order",
+                "sales_order_item__business_entity",
+                "product_variant",
+            ).all()
         )
+
+        if sales_return.refund_date is not None:
+            from apps.finance.services.period_service import assert_period_open
+            from apps.sales.models import SalesOrderCogsDetail
+
+            if entity is None:
+                raise ValidationError("Imported return changed while receiving; retry.")
+            if not return_items or any(
+                item.company != sales_return.company
+                or item.sales_order_item.company != sales_return.company
+                or item.sales_order_item.sales_order != so
+                or item.sales_order_item.business_entity != entity
+                for item in return_items
+            ):
+                raise ValidationError("Imported return item has a different business entity.")
+            assert_period_open(entity, sales_return.return_date)
+            consumed = dict(
+                SalesOrderCogsDetail.objects.filter(
+                    sales_order_item_id__in=[item.sales_order_item.pk for item in return_items]
+                )
+                .values_list("sales_order_item_id")
+                .annotate(total=Sum("quantity_consumed"))
+            )
+            for return_item in return_items:
+                item_id = return_item.sales_order_item.pk
+                consumed[item_id] = consumed.get(item_id, 0) - return_item.quantity
+                if consumed[item_id] < 0:
+                    raise ValidationError("Imported return has insufficient consumed FIFO stock.")
 
         for return_item in return_items:
             # Partial COGS reversal
@@ -426,16 +524,17 @@ class SalesReturnService:
 
         # Update AR expected_amount after return
         so.refresh_from_db()
-        try:
-            ar = so.receivable
-            # Calculate total refund from this return's items
-            total_refund = sum(
-                (ri.quantity * ri.sales_order_item.selling_price for ri in return_items),
-                Decimal("0"),
-            )
-            ar.expected_amount -= total_refund
-            ar.save(update_fields=["expected_amount", "udate"])
-        except Exception:
-            pass  # AR may not exist
+        if sales_return.refund_date is None:
+            try:
+                ar = so.receivable
+                # Calculate total refund from this return's items
+                total_refund = sum(
+                    (ri.quantity * ri.sales_order_item.selling_price for ri in return_items),
+                    Decimal("0"),
+                )
+                ar.expected_amount -= total_refund
+                ar.save(update_fields=["expected_amount", "udate"])
+            except Exception:
+                pass  # AR may not exist
 
         return sales_return

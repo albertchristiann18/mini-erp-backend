@@ -44,6 +44,13 @@ class MarketplaceConnectionViewSet(viewsets.ModelViewSet):
             self.permission_denied(
                 request, message="Only an admin can set a channel's cash account"
             )
+        sets_warehouse = (
+            request.method not in SAFE_METHODS and "default_warehouse_id" in request.data
+        )
+        if sets_warehouse and (profile is None or profile.role != UserProfile.ROLE_ADMIN):
+            self.permission_denied(
+                request, message="Only an admin can set a channel's default warehouse"
+            )
 
     def get_queryset(self) -> QuerySet[MarketplaceConnection]:
         profile = getattr(self.request.user, "profile", None)

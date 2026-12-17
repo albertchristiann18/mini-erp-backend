@@ -15,10 +15,11 @@ from apps.sales.serializers import (
     SalesOrderListSerializer,
     SalesOrderUpdateSerializer,
     SalesReturnCreateSerializer,
+    SalesReturnRefundDateSerializer,
     SalesReturnSerializer,
 )
 from apps.sales.services.sales_service import SalesOrderService, SalesReturnService
-from core.permissions import IsStaffOrReadOnly
+from core.permissions import IsFinanceRoleOrReadOnly, IsStaffOrReadOnly
 
 
 class SalesOrderViewSet(viewsets.ModelViewSet):
@@ -173,3 +174,23 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
             return Response(SalesReturnSerializer(sales_return).data, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(
+        detail=True,
+        methods=["patch"],
+        url_path="refund-date",
+        permission_classes=[IsFinanceRoleOrReadOnly],
+    )
+    def refund_date(self, request: Request, pk: Any = None) -> Response:
+        sales_return = self.get_object()
+        serializer = SalesReturnRefundDateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            sales_return = SalesReturnService().correct_refund_date(
+                sales_return, serializer.validated_data["refund_date"]
+            )
+            return Response(SalesReturnSerializer(sales_return).data)
+        except ValidationError:
+            return Response(
+                {"error": "Unable to correct refund date."}, status=status.HTTP_400_BAD_REQUEST
+            )

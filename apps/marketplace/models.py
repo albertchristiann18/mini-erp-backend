@@ -55,6 +55,13 @@ class MarketplaceConnection(TimeStampedModel):
         blank=True,
         related_name="sales_channels",
     )
+    default_warehouse = models.ForeignKey(
+        "inventory.Warehouse",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="sales_channels",
+    )
     shopee_seller_username = models.CharField(max_length=255, blank=True, default="")
     shopee_shop = models.OneToOneField(
         "shopee.ShopeeShop",
