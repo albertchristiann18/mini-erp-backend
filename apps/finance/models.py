@@ -7,6 +7,47 @@ from core.models import DefaultModel
 from core.utils import generate_ulid
 
 
+class HistoricalCogsOrder(DefaultModel):
+    business_entity = models.ForeignKey("marketplace.BusinessEntity", on_delete=models.PROTECT)
+    order_id = models.CharField(max_length=255)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "business_entity", "order_id"], name="uniq_hc_order"
+            )
+        ]
+
+
+class HistoricalCogsCost(DefaultModel):
+    business_entity = models.ForeignKey("marketplace.BusinessEntity", on_delete=models.PROTECT)
+    sku = models.CharField(max_length=255)
+    cost = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "business_entity", "sku"], name="uniq_hc_sku"
+            )
+        ]
+
+
+class HistoricalCogsCoverage(DefaultModel):
+    business_entity = models.ForeignKey("marketplace.BusinessEntity", on_delete=models.PROTECT)
+    start = models.DateTimeField()
+    end = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "business_entity", "start", "end"], name="uniq_hc_coverage"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(start__lt=models.F("end")), name="hc_coverage_order"
+            ),
+        ]
+
+
 class HeldShopeeOrder(DefaultModel):
     channel = models.ForeignKey("marketplace.MarketplaceConnection", on_delete=models.PROTECT)
     marketplace_order_number = models.CharField(max_length=255)
