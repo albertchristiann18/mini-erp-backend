@@ -22,6 +22,16 @@ from core.models import Company
 from core.serializers import RoundedMoneyField
 
 
+class ShopeeOrderUploadSerializer(serializers.Serializer):
+    channel = serializers.CharField()
+    file = serializers.FileField()
+
+
+class HeldShopeeOrderFixSerializer(serializers.Serializer):
+    sku = serializers.CharField(max_length=255)
+    product = serializers.CharField(max_length=255)
+
+
 class PaymentRecordSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     accounts_payable = serializers.CharField(source="accounts_payable_id", read_only=True)

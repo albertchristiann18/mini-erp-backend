@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
+from apps.finance.serializers import OffsetDateTimeField
 from apps.sales.models import (
     SalesOrder,
     SalesOrderCogsDetail,
@@ -175,6 +176,10 @@ class SalesReturnItemSerializer(serializers.ModelSerializer):
         read_only_fields = ["reversed_cogs_total", "product_variant"]
 
 
+class SalesReturnRefundDateSerializer(serializers.Serializer):
+    refund_date = OffsetDateTimeField()
+
+
 class SalesReturnSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     sales_order = serializers.CharField(read_only=True)
@@ -189,13 +194,14 @@ class SalesReturnSerializer(serializers.ModelSerializer):
             "status",
             "reason",
             "return_date",
+            "refund_date",
             "refund_amount",
             "note",
             "items",
             "cdate",
             "udate",
         ]
-        read_only_fields = ["id", "return_number", "return_date", "cdate", "udate"]
+        read_only_fields = ["id", "return_number", "return_date", "refund_date", "cdate", "udate"]
 
 
 class SalesOrderDetailSerializer(serializers.ModelSerializer):

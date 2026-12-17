@@ -66,6 +66,83 @@ class SalesOrderAPITest(APITestCase):
         self.assertEqual(SalesOrder.objects.count(), 1)
         self.assertEqual(SalesOrderItem.objects.count(), 1)
 
+    def test_correct_refund_date_is_scoped_to_company(self) -> None:
+        from apps.finance.services.period_service import period_for
+        from apps.finance.tests.factories import PeriodCloseFactory
+        from apps.marketplace.tests.factories import (
+            BusinessEntityFactory,
+            MarketplaceConnectionFactory,
+        )
+
+        channel = MarketplaceConnectionFactory(company=self.company)
+        order = SalesOrderFactory(
+            company=self.company, warehouse=self.warehouse, sales_channel=channel
+        )
+        SalesOrderItemFactory(
+            sales_order=order,
+            company=self.company,
+            product_variant=self.product_variant,
+            business_entity=channel.business_entity,
+        )
+        sales_return = SalesReturnFactory(sales_order=order, refund_date=timezone.now())
+        other_return = SalesReturnFactory(refund_date=timezone.now())
+        new_date = "2026-01-15T12:00:00Z"
+
+        no_refund_date = SalesReturnFactory(sales_order=order, refund_date=None)
+        response = self.client.patch(
+            f"/sales-returns/{no_refund_date.pk}/refund-date/",
+            {"refund_date": new_date},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {"error": "Unable to correct refund date."})
+
+        response = self.client.patch(
+            f"/sales-returns/{other_return.pk}/refund-date/",
+            {"refund_date": new_date},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        response = self.client.patch(
+            f"/sales-returns/{sales_return.pk}/refund-date/",
+            {"refund_date": new_date},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        sales_return.refresh_from_db()
+        self.assertEqual(sales_return.refund_date, dt.datetime.fromisoformat(new_date))
+
+        later_date = "2026-03-15T12:00:00Z"
+        close = PeriodCloseFactory(
+            company=self.company,
+            business_entity=channel.business_entity,
+            period=period_for(self.company, sales_return.refund_date),
+            is_opening=False,
+        )
+        channel.business_entity = BusinessEntityFactory(company=self.company)
+        channel.save()
+        response = self.client.patch(
+            f"/sales-returns/{sales_return.pk}/refund-date/",
+            {"refund_date": later_date},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        sales_return.refresh_from_db()
+        self.assertEqual(sales_return.refund_date, dt.datetime.fromisoformat(new_date))
+
+        channel.business_entity = close.business_entity
+        channel.save()
+        close.period = period_for(self.company, dt.datetime.fromisoformat(later_date))
+        close.save()
+        response = self.client.patch(
+            f"/sales-returns/{sales_return.pk}/refund-date/",
+            {"refund_date": later_date},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        sales_return.refresh_from_db()
+        self.assertEqual(sales_return.refund_date, dt.datetime.fromisoformat(new_date))
+
     def test_list_sales_orders(self):
         SalesOrderFactory(warehouse=self.warehouse, company=self.company)
         SalesOrderFactory(warehouse=self.warehouse, company=self.company)

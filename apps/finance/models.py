@@ -7,6 +7,20 @@ from core.models import DefaultModel
 from core.utils import generate_ulid
 
 
+class HeldShopeeOrder(DefaultModel):
+    channel = models.ForeignKey("marketplace.MarketplaceConnection", on_delete=models.PROTECT)
+    marketplace_order_number = models.CharField(max_length=255)
+    payload = models.JSONField()
+    resolved_variants = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["channel", "marketplace_order_number"], name="unique_held_shopee_order"
+            )
+        ]
+
+
 class AccountsPayable(DefaultModel):
     """Tracks PO payment status. Auto-created when PO moves to ORDERED."""
 
