@@ -35,6 +35,66 @@ class ShopeeIncomeUploadAPITest(APITestCase):
         self.profile = UserProfileFactory(role="finance")
         self.client.force_authenticate(user=self.profile.user)
 
+    def test_adjustment_upload_posts_known_fee_and_holds_unknown_on_replay(self) -> None:
+        channel = MarketplaceConnectionFactory(company=self.profile.company)
+        channel.cash_account = CashAccountFactory(
+            company=self.profile.company, business_entity=channel.business_entity
+        )
+        channel.save(update_fields=["cash_account"])
+        PeriodCloseFactory(
+            company=self.profile.company,
+            business_entity=channel.business_entity,
+            period="2025-12",
+            is_opening=True,
+        )
+        order = SalesOrderFactory(
+            company=self.profile.company,
+            sales_channel=channel,
+            marketplace_order_number="ADJUSTED",
+            confirmed_date=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+        SalesOrderItemFactory(sales_order=order, business_entity=channel.business_entity)
+        book = Workbook()
+        book.active.title = "Penghasilan"
+        book.active.append(
+            ["No. Pesanan", "Tanggal Dana Dilepaskan", "Harga Produk", "Total Penghasilan"]
+        )
+        sheet = book.create_sheet("Adjustment")
+        sheet.append(
+            [
+                "Tanggal Penyesuaian Dibuat",
+                "Tipe Penyesuaian | Deskripsi",
+                "Biaya Penyesuaian",
+                "No. Pesanan Terhubung",
+            ]
+        )
+        sheet.append(["2026-04-03", "Biaya Komisi AMS", -12, "ADJUSTED"])
+        sheet.append(["2026-04-03", "Unknown fee", -5, "ADJUSTED"])
+        sheet.append(["Total Biaya"])
+        data = BytesIO()
+        book.save(data)
+        for _ in range(2):
+            response = self.client.post(
+                URL,
+                {
+                    "channel": str(channel.pk),
+                    "file": SimpleUploadedFile("income.xlsx", data.getvalue()),
+                },
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+            rows = RecapTransaction.objects.filter(company=self.profile.company, is_system=True)
+            self.assertEqual(rows.count(), 1)
+            row = rows.get()
+            self.assertEqual(row.category, "MARKETING")
+            self.assertEqual(row.shopee_income_entry.sales_order, order)
+            self.assertEqual(row.amount, Decimal("12"))
+            self.assertEqual(row.direction, "OUT")
+            self.assertEqual(row.occurred_at, datetime(2026, 4, 2, 17, tzinfo=timezone.utc))
+            hold = ShopeeIncomeEntry.objects.get(channel=channel, applied=False)
+            self.assertEqual(hold.hold_details[0]["type"], "unknown_adjustment")
+            self.assertFalse(hold.recap_rows.exists())
+
     def test_aggregate_posting_overflow_rolls_back(self) -> None:
         channel = MarketplaceConnectionFactory(company=self.profile.company)
         channel.cash_account = CashAccountFactory(
