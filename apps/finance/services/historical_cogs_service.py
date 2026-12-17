@@ -27,13 +27,14 @@ class HistoricalCogsWorkbookError(ValueError):
     pass
 
 
-def lookup_historical_cogs(
+def lookup_shopee_historical_cogs(
     company: Company,
     entity: BusinessEntity,
     order_id: str,
     paid_at: datetime | None,
     skus: list[str],
 ) -> HistoricalCogsResult:
+    """Look up Shopee orders against buyer-paid coverage intervals."""
     if not BusinessEntity.objects.filter(pk=entity.pk, company=company).exists():
         raise ValueError("Entity does not belong to company")
     scope = {"company": company, "business_entity": entity}
@@ -87,16 +88,21 @@ def _number(value: object) -> Decimal:
         raise ValueError("Invalid amount") from error
 
 
-def _rows(path: str, name: str, headers: dict[int, str]) -> Iterator[tuple[object, ...]]:
+def _rows(
+    path: str, name: str, headers: dict[int, str], required: set[int]
+) -> Iterator[tuple[object, ...]]:
     try:
         book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
     except (BadZipFile, InvalidFileException, OSError, ValueError, KeyError) as error:
         raise HistoricalCogsWorkbookError(f"Invalid {name} workbook") from error
     try:
+        formula_book = load_workbook(path, read_only=True, data_only=False, keep_links=False)
         names = [n for n in book.sheetnames if n.strip().casefold() == name.casefold()]
         if len(names) != 1:
             raise HistoricalCogsWorkbookError(f"Missing or ambiguous {name} sheet")
         rows = iter(book[names[0]].iter_rows(max_col=max(headers) + 1))
+        formula_rows = iter(formula_book[names[0]].iter_rows(max_col=max(headers) + 1))
+        next(formula_rows, ())
         header = tuple(cell.value for cell in next(rows, ()))
         if any(
             len(header) <= i
@@ -105,10 +111,18 @@ def _rows(path: str, name: str, headers: dict[int, str]) -> Iterator[tuple[objec
             for i, label in headers.items()
         ):
             raise HistoricalCogsWorkbookError(f"Invalid {name} sheet header")
-        for row in rows:
-            yield tuple(object() if cell.data_type == "e" else cell.value for cell in row)
+        for row, formula_row in zip(rows, formula_rows, strict=True):
+            yield tuple(
+                object()
+                if cell.data_type == "e"
+                or (i in required and cell.value is None and formula_row[i].data_type == "f")
+                else cell.value
+                for i, cell in enumerate(row)
+            )
     finally:
         book.close()
+        if "formula_book" in locals():
+            formula_book.close()
 
 
 def import_historical_cogs(
@@ -128,7 +142,10 @@ def import_historical_cogs(
     orders: set[str] = set()
     for row_number, row in enumerate(
         _rows(
-            register, "COGS Sales", {0: "SKU", 1: "Order ID", 2: "COGS", 3: "Qty", 4: "Marketplace"}
+            register,
+            "COGS Sales",
+            {0: "SKU", 1: "Order ID", 2: "COGS", 3: "Qty", 4: "Marketplace"},
+            {0, 1, 4},
         ),
         start=2,
     ):
@@ -147,7 +164,7 @@ def import_historical_cogs(
             raise HistoricalCogsWorkbookError(f"Invalid COGS Sales row {row_number}") from error
     values: dict[str, Decimal] = {}
     for row_number, row in enumerate(
-        _rows(costs, "Master SKU Variant", {6: "SKU VARIANT CODE", 13: "COGS"}), start=2
+        _rows(costs, "Master SKU Variant", {6: "SKU VARIANT CODE", 13: "COGS"}, {6, 13}), start=2
     ):
         if row[6] is None and row[13] is None:
             continue
