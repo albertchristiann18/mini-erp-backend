@@ -15,7 +15,11 @@ from apps.finance.tests.factories import (
     RecapTransactionFactory,
     SubcategoryFactory,
 )
-from apps.marketplace.tests.factories import BrandFactory, BusinessEntityFactory
+from apps.marketplace.tests.factories import (
+    BrandFactory,
+    BusinessEntityFactory,
+    MarketplaceConnectionFactory,
+)
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 WIB = ZoneInfo("Asia/Jakarta")
@@ -277,6 +281,37 @@ class RecapTransferTest(RecapBase):
         self.assertIsNone(out.subcategory_id)
         self.assertEqual(response.data["id"], str(out.id))
         self.assertIsNone(response.data["report_line"])
+
+    def test_shopee_withdrawal_warns_without_rejecting(self) -> None:
+        MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, cash_account=self.wallet
+        )
+        response = self.transfer(
+            cash_account=str(self.wallet.id), to_account=str(self.bank.id), amount="10.00"
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["warnings"][0]["code"], "shopee_withdrawal_exceeds_expected")
+
+    def test_bank_transfer_has_no_warning(self) -> None:
+        response = self.transfer(amount="2000000.00")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("warnings", response.data)
+
+    def test_shopee_withdrawal_within_balance_has_no_warning(self) -> None:
+        MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, cash_account=self.wallet
+        )
+        PeriodCloseBalanceFactory(
+            company=self.company,
+            period_close=self.opening,
+            cash_account=self.wallet,
+            amount=Decimal("100.00"),
+        )
+        response = self.transfer(
+            cash_account=str(self.wallet.id), to_account=str(self.bank.id), amount="50.00"
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("warnings", response.data)
 
     def test_transfer_accounts_must_share_the_entity_and_differ(self) -> None:
         elsewhere = CashAccountFactory(company=self.company)

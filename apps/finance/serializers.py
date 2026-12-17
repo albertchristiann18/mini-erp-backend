@@ -27,6 +27,11 @@ class ShopeeOrderUploadSerializer(serializers.Serializer):
     file = serializers.FileField()
 
 
+class ShopeeIncomeHoldResolveSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=255, trim_whitespace=True)
+    category = serializers.ChoiceField(choices=RecapCategory.choices, required=False)
+
+
 class HeldShopeeOrderFixSerializer(serializers.Serializer):
     sku = serializers.CharField(max_length=255)
     product = serializers.CharField(max_length=255)

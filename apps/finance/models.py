@@ -226,6 +226,8 @@ class PeriodCloseBalance(DefaultModel):
 
 class RecapCategory(models.TextChoices):
     SALES = "SALES", "Sales"
+    MARKETPLACE_FEE = "MARKETPLACE_FEE", "Marketplace fee"
+    TAX = "TAX", "Tax"
     OTHERS = "OTHERS", "Others"
     EQUITY = "EQUITY", "Equity"
     LOAN = "LOAN", "Loan"
@@ -260,6 +262,32 @@ class Subcategory(DefaultModel):
         return f"{self.category}/{self.name}"
 
 
+class ShopeeIncomeEntry(DefaultModel):
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="shopee_income_entry_id"
+    )
+    channel = models.ForeignKey("marketplace.MarketplaceConnection", on_delete=models.PROTECT)
+    business_entity = models.ForeignKey("marketplace.BusinessEntity", on_delete=models.PROTECT)
+    source_key = models.CharField(max_length=261)
+    order_number = models.CharField(max_length=255)
+    occurred_at = models.DateTimeField()
+    payload = models.JSONField()
+    hold_details = models.JSONField(default=list, blank=True)
+    applied = models.BooleanField(default=False)
+    historical_cogs = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    resolution_reason = models.TextField(blank=True, default="")
+    sales_order = models.ForeignKey(
+        "sales.SalesOrder", on_delete=models.PROTECT, null=True, blank=True
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["channel", "source_key"], name="unique_shopee_income_source"
+            )
+        ]
+
+
 class RecapTransaction(DefaultModel):
     """One cash movement in or out of one Cash Account; the entity is its account's."""
 
@@ -282,6 +310,13 @@ class RecapTransaction(DefaultModel):
     direction = models.CharField(max_length=3, choices=Direction.choices)
     amount = models.DecimalField(max_digits=18, decimal_places=2)  # always positive
     is_system = models.BooleanField(default=False)
+    shopee_income_entry = models.ForeignKey(
+        ShopeeIncomeEntry,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="recap_rows",
+    )
     transfer_pair = models.OneToOneField(
         "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )

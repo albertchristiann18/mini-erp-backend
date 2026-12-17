@@ -2,19 +2,49 @@ from dataclasses import dataclass
 from typing import Any
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
 from apps.finance.models import RecapCategory, RecapTransaction, Subcategory
-from apps.finance.selectors import get_company_cash_account
+from apps.finance.selectors import _opening_balance, get_company_cash_account
 from apps.finance.services.openings_service import require_openings
-from apps.finance.services.period_service import assert_period_open
+from apps.finance.services.period_service import assert_period_open, period_for
+from apps.marketplace.models import MarketplaceConnection
 from core.models import Company
 from core.selectors import get_or_not_found
 
 IN = RecapTransaction.Direction.IN
 OUT = RecapTransaction.Direction.OUT
 TRANSFER_FIELDS = {"amount", "occurred_at", "label"}
+
+
+def shopee_withdrawal_warning(row: RecapTransaction) -> dict[str, str] | None:
+    if row.category != RecapCategory.TRANSFER:
+        return None
+    if row.direction == IN:
+        pair = row.transfer_pair
+        if pair is None:
+            return None
+        row = pair
+    if not MarketplaceConnection.objects.filter(
+        company=row.company, cash_account=row.cash_account, platform="SHOPEE", is_active=True
+    ).exists():
+        return None
+    before = Q(occurred_at__lt=row.occurred_at) | (
+        Q(occurred_at=row.occurred_at)
+        & (Q(cdate__lt=row.cdate) | Q(cdate=row.cdate, id__lte=row.id))
+    )
+    balance = _opening_balance(
+        row.company, row.cash_account, period_for(row.company, row.occurred_at), before
+    )
+    if balance < 0:
+        return {
+            "code": "shopee_withdrawal_exceeds_expected",
+            "cash_account": str(row.cash_account.id),
+            "expected_amount": str(balance + row.amount),
+        }
+    return None
 
 
 @dataclass(frozen=True)
@@ -37,6 +67,8 @@ RULES: dict[str, CategoryRule] = {
     RecapCategory.LOAN_INTEREST: CategoryRule("LOAN_INTEREST", (OUT,), True),
     RecapCategory.EQUIPMENT: CategoryRule("EQUIPMENT", (OUT,), True),
     RecapCategory.TRANSFER: CategoryRule(None, (IN, OUT), True),
+    RecapCategory.MARKETPLACE_FEE: CategoryRule("MARKETPLACE_FEE", (OUT,), False),
+    RecapCategory.TAX: CategoryRule("TAX", (OUT,), False),
 }
 
 
