@@ -35,23 +35,44 @@ def lookup_shopee_historical_cogs(
     skus: list[str],
 ) -> HistoricalCogsResult:
     """Look up Shopee orders against buyer-paid coverage intervals."""
+    return lookup_shopee_historical_cogs_batch(company, entity, [(order_id, paid_at, skus)])[0]
+
+
+def lookup_shopee_historical_cogs_batch(
+    company: Company,
+    entity: BusinessEntity,
+    requests: list[tuple[str, datetime | None, list[str]]],
+) -> list[HistoricalCogsResult]:
     if not BusinessEntity.objects.filter(pk=entity.pk, company=company).exists():
         raise ValueError("Entity does not belong to company")
     scope = {"company": company, "business_entity": entity}
-    covered = (
-        paid_at is not None
-        and timezone.is_aware(paid_at)
-        and HistoricalCogsCoverage.objects.filter(
-            **scope, start__lte=paid_at, end__gt=paid_at
-        ).exists()
+    intervals = list(HistoricalCogsCoverage.objects.filter(**scope).values_list("start", "end"))
+    found = set(
+        HistoricalCogsOrder.objects.filter(
+            **scope, order_id__in=[_order_id(order_id) for order_id, _, _ in requests]
+        ).values_list("order_id", flat=True)
     )
-    found = HistoricalCogsOrder.objects.filter(**scope, order_id=_order_id(order_id)).exists()
     costs = dict(
-        HistoricalCogsCost.objects.filter(**scope, sku__in=skus).values_list("sku", "cost")
+        HistoricalCogsCost.objects.filter(
+            **scope, sku__in={sku for _, _, skus in requests for sku in skus}
+        ).values_list("sku", "cost")
     )
-    return HistoricalCogsResult(
-        "found" if found else "absent" if covered else "unverified", costs, set(skus) - costs.keys()
-    )
+    return [
+        HistoricalCogsResult(
+            "found"
+            if _order_id(order_id) in found
+            else "absent"
+            if (
+                paid_at is not None
+                and timezone.is_aware(paid_at)
+                and any(start <= paid_at < end for start, end in intervals)
+            )
+            else "unverified",
+            {sku: costs[sku] for sku in skus if sku in costs},
+            set(skus) - costs.keys(),
+        )
+        for order_id, paid_at, skus in requests
+    ]
 
 
 def _text(value: object) -> str:

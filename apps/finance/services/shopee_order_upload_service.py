@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
 from apps.catalog.models import ProductVariant
-from apps.finance.models import AccountsReceivable, HeldShopeeOrder, PeriodClose
+from apps.finance.models import AccountsReceivable, HeldShopeeOrder, PeriodClose, ShopeeIncomeEntry
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.openings_service import (
     OPENINGS_REQUIRED,
@@ -678,6 +678,27 @@ def _apply_orders(
     result: dict = {"created": created, "updated": updated, "held": held_count, "mismatches": 0}
     if warnings:
         result["warnings"] = warnings
+    from apps.finance.services.shopee_income_upload_service import retry_unknown_income_holds
+
+    retry_keys = set(
+        ShopeeIncomeEntry.objects.filter(
+            company=company,
+            channel_id__in=channels,
+            order_number__in=[number for _, number in groups],
+            applied=False,
+            hold_details__contains=[{"type": "unknown_order"}],
+        ).values_list("channel_id", "order_number")
+    )
+    for channel_id in channels:
+        numbers = [
+            number
+            for group_channel, number in groups
+            if group_channel == channel_id and (channel_id, number) in retry_keys
+        ]
+        if numbers:
+            transaction.on_commit(
+                partial(retry_unknown_income_holds, company, str(channel_id), numbers), robust=True
+            )
     return result
 
 

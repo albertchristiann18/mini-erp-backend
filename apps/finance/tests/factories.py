@@ -10,16 +10,36 @@ from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
     CashAccount,
+    HistoricalCogsCost,
+    HistoricalCogsCoverage,
+    HistoricalCogsOrder,
     PaymentRecord,
     PeriodClose,
     PeriodCloseBalance,
     RecapCategory,
     RecapTransaction,
+    ShopeeIncomeEntry,
     Subcategory,
 )
+from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from apps.sales.tests.factories import SalesOrderFactory
 from core.factories import CompanyFactory
+
+
+class HistoricalCoverageFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = HistoricalCogsCoverage
+
+
+class HistoricalCostFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = HistoricalCogsCost
+
+
+class HistoricalOrderFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = HistoricalCogsOrder
 
 
 class AccountsPayableFactory(factory.django.DjangoModelFactory):
@@ -53,6 +73,21 @@ class AccountsReceivableFactory(factory.django.DjangoModelFactory):
     expected_amount = 500000
     settled_amount = 0
     status = AccountsReceivable.SettlementStatus.PENDING
+
+
+class ShopeeIncomeEntryFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ShopeeIncomeEntry
+
+    company = factory.SubFactory(CompanyFactory)
+    channel = factory.SubFactory(
+        MarketplaceConnectionFactory, company=factory.SelfAttribute("..company")
+    )
+    business_entity = factory.SelfAttribute("channel.business_entity")
+    source_key = factory.Sequence(lambda n: f"order:synthetic-{n}")
+    order_number = factory.Sequence(lambda n: f"synthetic-{n}")
+    occurred_at = factory.LazyFunction(timezone.now)
+    payload = factory.LazyFunction(dict)
 
 
 class SubcategoryFactory(factory.django.DjangoModelFactory):

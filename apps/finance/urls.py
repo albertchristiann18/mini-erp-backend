@@ -12,6 +12,9 @@ from apps.finance.views import (
     OpeningsViewSet,
     RecapViewSet,
     ReportViewSet,
+    ShopeeIncomeHoldResolveView,
+    ShopeeIncomeHoldsView,
+    ShopeeIncomeUploadView,
     ShopeeOrderUploadView,
     SubcategoryViewSet,
 )
@@ -29,6 +32,12 @@ urlpatterns = [
     path("finance/held-orders/", HeldShopeeOrderView.as_view()),
     path("finance/held-orders/fix/", HeldShopeeOrderFixView.as_view()),
     path("finance/uploads/shopee/pesanan/", ShopeeOrderUploadView.as_view()),
+    path("finance/uploads/shopee/penghasilan/", ShopeeIncomeUploadView.as_view()),
+    path("finance/uploads/shopee/penghasilan/holds/", ShopeeIncomeHoldsView.as_view()),
+    path(
+        "finance/uploads/shopee/penghasilan/holds/<str:hold_id>/resolve/",
+        ShopeeIncomeHoldResolveView.as_view(),
+    ),
     path("finance/cutoff/", CompanyCutoffView.as_view()),
     path("finance/scopes/", FinanceScopesView.as_view()),
     *router.urls,

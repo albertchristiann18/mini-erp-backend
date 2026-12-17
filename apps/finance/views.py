@@ -3,6 +3,7 @@ from typing import Any
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db.models import ProtectedError, QuerySet
 from django.http import FileResponse, Http404
 from rest_framework import status, viewsets
@@ -47,6 +48,7 @@ from apps.finance.serializers import (
     RecapWriteSerializer,
     RecordPaymentSerializer,
     SettleReceivableSerializer,
+    ShopeeIncomeHoldResolveSerializer,
     ShopeeOrderUploadSerializer,
     StockMovementReportSerializer,
     SubcategorySerializer,
@@ -54,8 +56,18 @@ from apps.finance.serializers import (
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
-from apps.finance.services.recap_service import create_recap, delete_recap, update_recap
+from apps.finance.services.recap_service import (
+    create_recap,
+    delete_recap,
+    shopee_withdrawal_warning,
+    update_recap,
+)
 from apps.finance.services.report_service import ReportService
+from apps.finance.services.shopee_income_resolution_service import resolve_income_hold
+from apps.finance.services.shopee_income_upload_service import (
+    list_income_holds,
+    upload_income,
+)
 from apps.finance.services.shopee_order_upload_service import (
     fix_held_orders,
     list_held_orders,
@@ -69,6 +81,7 @@ from apps.finance.services.subcategory_service import (
 )
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.selectors import get_company_entity
+from core.models import Company
 from core.permissions import (
     IsAdminRoleOrReadOnly,
     IsFinanceRoleOrReadOnly,
@@ -111,7 +124,37 @@ class ShopeeOrderUploadView(APIView):
             return Response({"file": "The upload request exceeds the supported size."}, status=413)
         serializer = ShopeeOrderUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        return Response(upload_orders(request.user.profile.company, **serializer.validated_data))
+        return Response(self.upload(request.user.profile.company, **serializer.validated_data))
+
+    def upload(self, company: Company, channel: str, file: UploadedFile) -> dict[str, Any]:
+        return upload_orders(company, channel, file)
+
+
+class ShopeeIncomeUploadView(ShopeeOrderUploadView):
+    def upload(self, company: Company, channel: str, file: UploadedFile) -> dict[str, Any]:
+        return upload_income(company, channel, file)
+
+
+class ShopeeIncomeHoldsView(APIView):
+    def get(self, request: Request) -> Response:
+        permission = IsFinanceRoleOrReadOnly()
+        if (
+            not permission.has_permission(request, self)
+            or request.user.profile.role not in permission.write_roles
+        ):
+            self.permission_denied(request)
+        return Response(list_income_holds(request.user.profile.company))
+
+
+class ShopeeIncomeHoldResolveView(APIView):
+    permission_classes = [IsAdminRoleOrReadOnly]
+
+    def post(self, request: Request, hold_id: str) -> Response:
+        serializer = ShopeeIncomeHoldResolveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(
+            resolve_income_hold(request.user.profile.company, hold_id, **serializer.validated_data)
+        )
 
 
 class AccountsPayableViewSet(viewsets.ModelViewSet):
@@ -452,13 +495,21 @@ class RecapViewSet(viewsets.ViewSet):
         serializer = RecapWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         row = create_recap(request.user.profile.company, serializer.validated_data)
-        return Response(RecapRowSerializer(row).data, status=status.HTTP_201_CREATED)
+        data = RecapRowSerializer(row).data
+        warning = shopee_withdrawal_warning(row)
+        if warning:
+            data["warnings"] = [warning]
+        return Response(data, status=status.HTTP_201_CREATED)
 
     def partial_update(self, request: Request, pk: str) -> Response:
         serializer = RecapWriteSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         row = update_recap(self._row(request, pk), serializer.validated_data)
-        return Response(RecapRowSerializer(row).data)
+        data = RecapRowSerializer(row).data
+        warning = shopee_withdrawal_warning(row)
+        if warning:
+            data["warnings"] = [warning]
+        return Response(data)
 
     def destroy(self, request: Request, pk: str) -> Response:
         delete_recap(self._row(request, pk))
