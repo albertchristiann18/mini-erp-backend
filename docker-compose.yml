@@ -46,6 +46,7 @@ services:
 
   setup:
     build: *backend-build
+    image: mini-erp-backend
     environment:
       <<: *backend-environment
       INITIAL_ADMIN_USERNAME: '${INITIAL_ADMIN_USERNAME:?Set INITIAL_ADMIN_USERNAME}'
@@ -75,6 +76,7 @@ services:
 
   backend:
     build: *backend-build
+    image: mini-erp-backend
     environment:
       <<: *backend-environment
       DJANGO_SETTINGS_MODULE: core.settings_local_compose
