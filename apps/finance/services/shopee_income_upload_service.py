@@ -188,6 +188,7 @@ def income_row_from_payload(payload: dict[str, Any]) -> IncomeRow:
         tax=Decimal(payload["tax"]),
         return_cost=Decimal(payload["return_cost"]),
         unknown={name: Decimal(value) for name, value in payload["unknown"].items()},
+        fee_items={name: Decimal(value) for name, value in payload.get("fee_items", {}).items()},
     )
 
 
@@ -368,7 +369,12 @@ def _apply_income_rows(
             payload = _json_value(asdict(row))
             entry = existing.get(key)
             if entry and entry.applied:
-                if entry.payload != payload:
+                comparable_payload = payload
+                if isinstance(row, IncomeRow) and "fee_items" not in entry.payload:
+                    comparable_payload = {
+                        key: value for key, value in payload.items() if key != "fee_items"
+                    }
+                if entry.payload != comparable_payload:
                     conflict = APIException({"rejected_reason": "conflicting_correction"})
                     conflict.status_code = 409
                     raise conflict

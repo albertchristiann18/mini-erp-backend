@@ -1,6 +1,6 @@
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from itertools import chain
@@ -33,6 +33,7 @@ class IncomeRow:
     tax: Decimal
     return_cost: Decimal
     unknown: dict[str, Decimal]
+    fee_items: dict[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -193,6 +194,7 @@ def read_income(file: UploadedFile) -> tuple[list[IncomeRow], list[AdjustmentRow
                         )
                     }
                     unknown = {}
+                    fee_items: dict[str, Decimal] = {}
                     gross_name = (
                         "Harga Produk" if "Harga Produk" in headers else "Harga Asli Produk"
                     )
@@ -275,6 +277,28 @@ def read_income(file: UploadedFile) -> tuple[list[IncomeRow], list[AdjustmentRow
                                     unknown[name] = amount
                             else:
                                 totals[category] += amount
+                                if category == "marketplace_fee":
+                                    fee_group = (
+                                        group
+                                        if group
+                                        in (
+                                            "Biaya Platform",
+                                            "Biaya Gratis Ongkir XTRA",
+                                            "Biaya Layanan",
+                                            "Biaya Lainnya",
+                                        )
+                                        else {
+                                            "Biaya Administrasi": "Biaya Platform",
+                                            "Biaya Proses Pesanan": "Biaya Platform",
+                                            "Biaya Layanan": "Biaya Layanan",
+                                            "Biaya Transaksi": "Biaya Layanan",
+                                            "Premi": "Biaya Lainnya",
+                                            "Biaya Program Hemat Biaya Kirim": "Biaya Lainnya",
+                                        }[name]
+                                    )
+                                    fee_items[fee_group] = (
+                                        fee_items.get(fee_group, Decimal(0)) + amount
+                                    )
                     _required(get(gross_name))
                     _required(get("Total Penghasilan"))
                     item = IncomeRow(
@@ -289,6 +313,7 @@ def read_income(file: UploadedFile) -> tuple[list[IncomeRow], list[AdjustmentRow
                         tax=totals["tax"],
                         return_cost=totals["return_cost"],
                         unknown=unknown,
+                        fee_items=fee_items,
                     )
                     if item.order_number in income and income[item.order_number] != item:
                         raise ValidationError({"file": "Conflicting duplicate income order."})

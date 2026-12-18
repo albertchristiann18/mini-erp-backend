@@ -22,6 +22,7 @@ from apps.finance.models import (
     RecapTransaction,
     Subcategory,
 )
+from apps.finance.report_selectors import pnl_report
 from apps.finance.selectors import (
     list_cash_accounts,
     list_finance_scopes,
@@ -47,6 +48,7 @@ from apps.finance.serializers import (
     RecapRowSerializer,
     RecapWriteSerializer,
     RecordPaymentSerializer,
+    ReportQuerySerializer,
     SettleReceivableSerializer,
     ShopeeIncomeHoldResolveSerializer,
     ShopeeOrderUploadSerializer,
@@ -91,6 +93,23 @@ from core.private_media import local_file_response
 from core.selectors import get_or_not_found
 
 MAX_OPENINGS_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024  # Multipart fields and framing.
+
+
+class PnlReportView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request, report: str) -> Response:
+        query = ReportQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        result = pnl_report(
+            request.user.profile.company, query.validated_data, details=report == "sales-expenses"
+        )
+        if report == "income-statement":
+            result.pop("channels")
+            result.pop("expenses")
+        else:
+            result.pop("lines")
+        return Response(result)
 
 
 class HeldShopeeOrderView(APIView):
