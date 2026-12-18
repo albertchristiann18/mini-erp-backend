@@ -100,6 +100,28 @@ def resolve_scope(company: Company, scope: str) -> QuerySet[BusinessEntity]:
     raise ValidationError({"scope": "Use entity:<id>, brand:<id> or company"})
 
 
+def period_header(company: Company, scope: str, period: str, entities: list) -> dict[str, Any]:
+    start, end = period_bounds(company, period)
+    closes = {
+        c["business_entity"]: c["closed_at"]
+        for c in PeriodClose.objects.filter(business_entity__in=entities)
+        .filter(closed_period_q(period))
+        .values("business_entity", "closed_at")
+    }
+    return {
+        "scope": scope,
+        "period": {"start": start.isoformat(), "end": end.isoformat()},
+        "statuses": [
+            {
+                "entity": str(entity.id),
+                "status": PeriodClose.Status.CLOSED if entity.id in closes else PERIOD_OPEN,
+                "closed_at": closes.get(entity.id),
+            }
+            for entity in entities
+        ],
+    }
+
+
 def _signed() -> Case:
     return Case(
         When(direction=RecapTransaction.Direction.IN, then=F("amount")),
@@ -178,23 +200,8 @@ def recap_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
         total_in=_money_sum("amount", filter=Q(direction=RecapTransaction.Direction.IN)),
         total_out=_money_sum("amount", filter=Q(direction=RecapTransaction.Direction.OUT)),
     )
-    closes = {
-        c["business_entity"]: c["closed_at"]
-        for c in PeriodClose.objects.filter(business_entity__in=entities)
-        .filter(closed_period_q(period))
-        .values("business_entity", "closed_at")
-    }
     listing: dict[str, Any] = {
-        "scope": params["scope"],
-        "period": {"start": start.isoformat(), "end": end.isoformat()},
-        "statuses": [
-            {
-                "entity": str(entity.id),
-                "status": PeriodClose.Status.CLOSED if entity.id in closes else PERIOD_OPEN,
-                "closed_at": closes.get(entity.id),
-            }
-            for entity in entities
-        ],
+        **period_header(company, params["scope"], period, entities),
         "totals": {"in": str(totals["total_in"]), "out": str(totals["total_out"])},
         "opening": None,
         "closing": None,

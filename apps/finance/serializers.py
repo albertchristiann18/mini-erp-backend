@@ -416,9 +416,12 @@ class RecapBalanceRowSerializer(RecapRowSerializer):
         read_only_fields = fields
 
 
-class RecapQuerySerializer(serializers.Serializer):
+class ReportQuerySerializer(serializers.Serializer):
     scope = serializers.CharField()
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class RecapQuerySerializer(ReportQuerySerializer):
     date_from = serializers.DateField(required=False)
     date_to = serializers.DateField(required=False)
     account = serializers.CharField(required=False)

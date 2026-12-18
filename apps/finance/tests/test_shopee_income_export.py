@@ -64,9 +64,37 @@ def test_income_groups_and_duplicate_sku():
     rows, adjustments = read_income(file)
     assert len(rows) == 1
     assert rows[0].marketplace_fee == Decimal(-10)
+    assert rows[0].fee_items == {"Biaya Platform": Decimal(-10)}
     assert rows[0].marketing == Decimal(-7)
     assert rows[0].return_cost == 0
     assert adjustments == []
+
+
+def test_flat_fee_columns_preserve_groups():
+    file = workbook(
+        [
+            [
+                "No. Pesanan",
+                "Tanggal Dana Dilepaskan",
+                "Harga Produk",
+                "Biaya Administrasi",
+                "Biaya Proses Pesanan",
+                "Biaya Layanan",
+                "Biaya Transaksi",
+                "Premi",
+                "Biaya Program Hemat Biaya Kirim",
+                "Total Penghasilan",
+            ],
+            ["ABC", "2026-01-01", 100, -1, -2, -3, -4, -5, -6, 79],
+        ]
+    )
+    rows, _ = read_income(file)
+    assert rows[0].fee_items == {
+        "Biaya Platform": Decimal(-3),
+        "Biaya Layanan": Decimal(-7),
+        "Biaya Lainnya": Decimal(-11),
+    }
+    assert rows[0].marketplace_fee == Decimal(-21)
 
 
 def test_named_tax_and_ams_override_other_fees_group():
