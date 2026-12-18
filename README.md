@@ -20,40 +20,15 @@ Make sure these are installed before you start:
 | **kubectl** | Command line tool for Kubernetes | [kubernetes.io/docs/reference/kubectl/](https://kubernetes.io/docs/reference/kubectl/) |
 ---
 
-## Run the published images locally
+## Run the app from this checkout
 
-Use Docker Compose from the backend checkout. Get the full commit SHA from each successful GitHub image publication run. Select the backend and frontend SHAs independently. If GHCR requires authentication, sign in to `ghcr.io` with credentials that can pull both packages.
-
-Keep a private `.env` file outside the checkout, for example `$HOME/.config/mini-erp-local/.env`. Restrict the file to your account (`chmod 600`) and replace every placeholder. Single quotes make password characters such as `$` literal in the file. Create the uploads directory first and use its absolute path.
-
-```dotenv
-BACKEND_SHA=<published backend commit SHA>
-FRONTEND_SHA=<published frontend commit SHA>
-POSTGRES_PASSWORD='<choose a PostgreSQL bootstrap password>'
-APP_DB_PASSWORD='<choose a different Django database password>'
-DJANGO_SECRET_KEY='<generate a random secret, for example with openssl rand -hex 32>'
-INITIAL_ADMIN_USERNAME=admin
-INITIAL_ADMIN_PASSWORD='<choose an app password>'
-UPLOADS_DIR=/Users/yourname/mini-erp-local/uploads
-```
+Copy `.env.example` to `.env` and replace the placeholders. Docker Compose interpolates the whole file, so every required value (`POSTGRES_PASSWORD`, `APP_DB_PASSWORD`, `DJANGO_SECRET_KEY`, `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD`, `UPLOADS_DIR`, `DB_USER`, `DB_PASSWORD`) must be in `.env` for any `docker compose` command. Use different `POSTGRES_PASSWORD` and `APP_DB_PASSWORD` values. Create the `UPLOADS_DIR` directory first.
 
 ```bash
-docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml config --quiet
-docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml pull
-docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml up -d
-docker compose --env-file "$HOME/.config/mini-erp-local/.env" -f docker-compose.local.yml ps -a
+docker compose up -d
 ```
 
-Open [http://localhost:3000](http://localhost:3000) and sign in with the initial admin credentials. The app uses the API at `http://localhost:8000`. Both ports listen on loopback, and PostgreSQL stays on the Compose network. PostgreSQL initializes the application database with a separate database owner for Django. The `setup` service uses that owner to migrate the schema and create an app admin and company. It must exit successfully before Django starts. Check `logs db` and `logs setup` with the same Compose options if startup fails. If PostgreSQL initialization failed on a brand-new empty volume, fix the error and retry with a fresh volume. Keep volumes that contain application data.
-
-Uploads go into `UPLOADS_DIR`. To replace the containers, use `down` without `--volumes` and then `up -d` with the same project, env file, and upload directory. Keep both database passwords and the Django secret for the existing database. Startup preserves the existing app admin and password. Local startup uses no R2 credentials or demo data.
-
-### Verify the published stack
-
-1. With both app ports free, add `--project-name mini-erp-local-check` to the commands and use a separate env file and empty uploads directory. Verify `setup` exited with code `0`, then sign in, confirm the inventory starts empty, and create a product with an image and a purchase order with an attachment. Check that the image renders and that the downloaded file matches the upload.
-2. Copy each private file's API URL. It should return `401` without a token and `404` with a token from a user in another company. Use the packaged app to verify the same files are available to their owner.
-3. Run `down` without `--volumes`, change the initial admin password in the check env file, then run `up -d`. Sign in with the original password and confirm the product, image, order, and attachment still match.
-4. Stop the check project. Use a different temporary project name and a Compose override that sets `services.setup.command` to `["sh", "-c", "exit 1"]`. Verify `up -d` fails and `ps -a` shows the backend did not start. Remove the failure override to retry normal startup.
+This builds `setup` and `backend` from the checkout, starts PostgreSQL (`db`, new volume `app_db_data`, no host port), migrates, creates the first admin only when none exists, and serves the API on `http://localhost:8000`. No demo data. Browser origins come from `CORS_ALLOWED_ORIGINS` in `.env` (comma-separated; unset uses the local 5173 and 3000 origins). Check `docker compose logs setup` if startup fails.
 
 ## ⚙️ Setup (Development)
 
@@ -89,27 +64,14 @@ DJANGO_SUPERUSER_PASSWORD=changeme123
 
 ---
 
-### 2️⃣ Start PostgreSQL via Docker
+### 2️⃣ Start the test PostgreSQL via Docker
 
 ```bash
-docker compose up -d
+docker compose up -d db_test
 ```
 
-This will:
+A bare `docker compose up -d` starts all services, including `db_test` on `127.0.0.1:5433`. `docker compose up -d db_test` starts only `db_test` (throwaway PostgreSQL 15 on `127.0.0.1:5433`, no volume, user and password from `DB_USER` and `DB_PASSWORD` in `.env`). `db_test` is the throwaway PostgreSQL 15 for pytest.
 
-* Start the **Postgres** container
-* Run the **migrate** service
-* Apply all Django migrations
-* Automatically create a superuser
-  (based on values inside `.env`)
-
-You do **NOT** need to run migrations manually.
-
-You can confirm everything ran:
-
-```bash
-docker compose logs migrate
-```
 
 ---
 
@@ -264,17 +226,13 @@ minikube service django-app-service --url
 
 ### Run Unit Tests
 
-There are two ways to run unit tests:
+Start the throwaway test database, then run pytest against it (`DB_HOST=localhost`, `DB_PORT=5433` in `.env`):
 
-#### 1. Locally (using local database)
 ```bash
+docker compose up -d db_test
 uv run pytest
 ```
 
-#### 2. Using Docker (isolated environment)
-```bash
-docker compose -f docker-compose.test.yml run --rm test uv run pytest --reuse-db
-```
 
 ### standard for datetime format
 ISO 8601

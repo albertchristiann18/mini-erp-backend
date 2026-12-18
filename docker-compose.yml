@@ -1,45 +1,100 @@
-x-db-name: &db_name mini_erp
-x-db-user: &db_user postgres
-x-db-password: &db_password postgres
+x-backend-build: &backend-build
+  context: .
+  target: runtime
+x-backend-environment: &backend-environment
+  DEBUG: 'false'
+  SECRET_KEY: '${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}'
+  DB_HOST: db
+  DB_PORT: '5432'
+  DB_NAME: mini_erp
+  DB_USER: mini_erp
+  DB_PASSWORD: &app-db-password '${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}'
+  MEDIA_STORAGE: local
+  LOCAL_UPLOAD_ROOT: /app/uploads
+  CORS_ALLOWED_ORIGINS: '${CORS_ALLOWED_ORIGINS:-}'
 
 services:
   db:
     image: postgres:15
-    container_name: db
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
     environment:
-      POSTGRES_DB: *db_name
-      POSTGRES_USER: *db_user
-      POSTGRES_PASSWORD: *db_password
-    ports:
-      - "5433:5432"
+      POSTGRES_DB: mini_erp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: '${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}'
+      APP_DB_PASSWORD: *app-db-password
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres -d mini_erp" ]
-      interval: 10s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
-
-  migrate:
-    container_name: migration
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, mini_erp, -d, mini_erp]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     volumes:
-      - .:/app
-      - /app/.venv
-    build: .
-    env_file:
-      - .env
+      - app_db_data:/var/lib/postgresql/data
+      - type: bind
+        source: ./deploy/init-local-db.sh
+        target: /docker-entrypoint-initdb.d/init-local-db.sh
+        read_only: true
+        bind:
+          create_host_path: false
+
+  db_test:
+    image: postgres:15
     environment:
-      DB_HOST: db
-      DB_PORT: "5432"
-      DB_NAME: *db_name
-      DB_USER: *db_user
-      DB_PASSWORD: *db_password
+      POSTGRES_DB: mini_erp
+      POSTGRES_USER: '${DB_USER:?Set DB_USER}'
+      POSTGRES_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
+    ports:
+      - '127.0.0.1:5433:5432'
+
+  setup:
+    build: *backend-build
+    environment:
+      <<: *backend-environment
+      INITIAL_ADMIN_USERNAME: '${INITIAL_ADMIN_USERNAME:?Set INITIAL_ADMIN_USERNAME}'
+      INITIAL_ADMIN_PASSWORD: '${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD}'
     depends_on:
       db:
         condition: service_healthy
-    restart: "no"
-    entrypoint: [ "bash", "/app/entrypoint.sh" ]
+    restart: 'no'
+    command:
+      - sh
+      - -ec
+      - |
+        uv run --no-sync python manage.py migrate --noinput
+        exec uv run --no-sync python manage.py shell -c '
+        import os
+        from io import StringIO
+        from core.models import UserProfile
+        from core.services.user_service import create_user
+
+        if not UserProfile.objects.filter(role=UserProfile.ROLE_ADMIN).exists():
+            create_user(
+                username=os.environ["INITIAL_ADMIN_USERNAME"],
+                password=os.environ["INITIAL_ADMIN_PASSWORD"],
+                stdout=StringIO(),
+            )
+        '
+
+  backend:
+    build: *backend-build
+    environment:
+      <<: *backend-environment
+      DJANGO_SETTINGS_MODULE: core.settings_local_compose
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - '127.0.0.1:8000:8000'
+    volumes:
+      - type: bind
+        source: ./deploy/local_settings.py
+        target: /app/core/settings_local_compose.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: '${UPLOADS_DIR:?Set UPLOADS_DIR}'
+        target: /app/uploads
+        bind:
+          create_host_path: false
 
 volumes:
-  postgres_data:
+  app_db_data:
