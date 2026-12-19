@@ -15,6 +15,11 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.finance.cogs_register_selectors import (
+    cogs_endorse_listing,
+    cogs_sales_listing,
+    cogs_sales_rows,
+)
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
@@ -35,7 +40,9 @@ from apps.finance.serializers import (
     BalanceSheetSerializer,
     CashAccountSerializer,
     CashFlowSerializer,
+    CogsQuerySerializer,
     CogsReportSerializer,
+    CogsSalesQuerySerializer,
     CompanyCutoffSerializer,
     DashboardKPISerializer,
     HeldShopeeOrderFixSerializer,
@@ -93,6 +100,25 @@ from core.private_media import local_file_response
 from core.selectors import get_or_not_found
 
 MAX_OPENINGS_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024  # Multipart fields and framing.
+
+
+class CogsRegisterView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request, register: str) -> Response:
+        query_class = CogsSalesQuerySerializer if register == "sales" else CogsQuerySerializer
+        query = query_class(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        selector = cogs_sales_listing if register == "sales" else cogs_endorse_listing
+        listing = selector(request.user.profile.company, query.validated_data)
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(listing.pop("rows"), request)
+        if register == "sales":
+            statuses = {item["entity"]: item["status"] for item in listing["statuses"]}
+            page = cogs_sales_rows(page, statuses)
+        response = paginator.get_paginated_response(page)
+        response.data.update(listing)
+        return response
 
 
 class PnlReportView(APIView):

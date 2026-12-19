@@ -1,13 +1,16 @@
 from collections import defaultdict
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.db.models import Case, DecimalField, F, Q, Sum, When
+from django.db.models.query import QuerySet
 
 from apps.finance.models import PeriodClose, RecapCategory, RecapTransaction, ShopeeIncomeEntry
 from apps.finance.selectors import period_header, resolve_scope
 from apps.finance.services.period_service import period_bounds
 from apps.inventory.models import StockMovement
+from apps.marketplace.models import BusinessEntity
 from apps.sales.models import SalesOrderItem, SalesReturn, SalesReturnItem
 from core.models import Company
 
@@ -25,36 +28,54 @@ def _money(amount: Decimal) -> str:
     return str(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> dict[str, Any]:
-    entities = list(resolve_scope(company, params["scope"]))
-    entity_ids = {str(entity.id) for entity in entities}
-    start, end = period_bounds(company, params["period"])
-    opening_ends = {
+def confirmed_sale_cogs(item: SalesOrderItem, returned_cogs: Decimal | None) -> Decimal:
+    if item.sales_order.cancelled_date:
+        return sum(
+            (
+                Decimal(entry["total_cost"])
+                for entry in item.sales_order.cancellation_cogs
+                if entry["item_id"] == str(item.id)
+            ),
+            ZERO,
+        )
+    return item.actual_cogs_total + (returned_cogs or ZERO)
+
+
+def _income_entries(
+    company: Company, entities: list[BusinessEntity], start: datetime, end: datetime
+) -> QuerySet[ShopeeIncomeEntry]:
+    return ShopeeIncomeEntry.objects.filter(
+        company=company,
+        business_entity__in=entities,
+        applied=True,
+        occurred_at__gt=start,
+        occurred_at__lte=end,
+    ).select_related("sales_order", "business_entity", "channel")
+
+
+def sales_opening_ends(company: Company, entities: list[BusinessEntity]) -> dict[str, datetime]:
+    return {
         str(close.business_entity.pk): period_bounds(company, close.period)[1]
         for close in PeriodClose.objects.filter(
             company=company, business_entity__in=entities, is_opening=True
         ).select_related("business_entity")
     }
-    values: dict[str, dict[str, Decimal]] = {
-        str(entity.id): defaultdict(Decimal) for entity in entities
-    }
-    channels: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def channel(entity: str, channel_id: str) -> dict[str, Any]:
-        return channels.setdefault(
-            (entity, channel_id),
-            {
-                "channel": channel_id,
-                "entity": entity,
-                "gross": ZERO,
-                "refunds": ZERO,
-                "seller_vouchers": ZERO,
-                "marketplace_fee": ZERO,
-                "fee_items": defaultdict(Decimal),
-                "pph22": ZERO,
-                "return_cost": ZERO,
-            },
-        )
+
+def sales_postings(
+    company: Company,
+    entities: list[BusinessEntity],
+    start: datetime,
+    end: datetime,
+    *,
+    income_entries: QuerySet[ShopeeIncomeEntry] | None = None,
+) -> dict[tuple[str, str], dict[str, Decimal]]:
+    entity_ids = {str(entity.id) for entity in entities}
+    opening_ends = sales_opening_ends(company, entities)
+    postings: dict[tuple[str, str], dict[str, Decimal]] = {}
+
+    def channel(entity: str, channel_id: str) -> dict[str, Decimal]:
+        return postings.setdefault((entity, channel_id), defaultdict(Decimal))
 
     items = (
         SalesOrderItem.objects.filter(
@@ -80,18 +101,8 @@ def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> di
         card = channel(
             entity, str(order.sales_channel.pk if order.sales_channel else order.source_platform)
         )
-        card["gross"] += item.line_total
-        cost = item.actual_cogs_total + (item.returned_cogs or ZERO)
-        if order.cancelled_date:
-            cost = sum(
-                (
-                    Decimal(entry["total_cost"])
-                    for entry in order.cancellation_cogs
-                    if entry["item_id"] == str(item.id)
-                ),
-                ZERO,
-            )
-        values[entity]["cogs"] += cost
+        card["confirmed_gross"] += item.line_total
+        card["confirmed_cogs"] += confirmed_sale_cogs(item, item.returned_cogs)
 
     cancelled = SalesOrderItem.objects.filter(
         company=company,
@@ -111,10 +122,11 @@ def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> di
             and order.confirmed_date <= opening_ends[entity]
         ):
             continue
-        channel(
+        card = channel(
             entity, str(order.sales_channel.pk if order.sales_channel else order.source_platform)
-        )["gross"] -= cancelled_item.line_total
-        values[entity]["cogs"] -= sum(
+        )
+        card["cancellation_gross"] -= cancelled_item.line_total
+        card["cancellation_cogs"] -= sum(
             (
                 Decimal(entry["total_cost"])
                 for entry in order.cancellation_cogs
@@ -178,12 +190,97 @@ def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> di
         sales_return__return_date__gt=start,
         sales_return__return_date__lte=end,
         sales_return__status=SalesReturn.ReturnStatus.RECEIVED,
-    ).select_related("sales_order_item__business_entity"):
+    ).select_related(
+        "sales_order_item__business_entity", "sales_order_item__sales_order__sales_channel"
+    ):
         if return_item.sales_order_item.business_entity is None:
             continue
-        values[str(return_item.sales_order_item.business_entity.pk)]["cogs"] -= (
-            return_item.reversed_cogs_total
+        order = return_item.sales_order_item.sales_order
+        channel(
+            str(return_item.sales_order_item.business_entity.pk),
+            str(order.sales_channel.pk if order.sales_channel else order.source_platform),
+        )["returned_cogs"] -= return_item.reversed_cogs_total
+
+    if income_entries is None:
+        income_entries = _income_entries(company, entities, start, end)
+    for entry in income_entries:
+        entity = str(entry.business_entity.pk)
+        if (
+            "marketplace_fee" in entry.payload
+            and entry.sales_order
+            and entry.sales_order.confirmed_date
+            and entity in opening_ends
+            and entry.sales_order.confirmed_date <= opening_ends[entity]
+        ):
+            card = channel(entity, str(entry.channel.pk))
+            card["pre_go_live_release_gross"] += Decimal(entry.payload["gross"])
+            card["pre_go_live_release_cogs"] += entry.historical_cogs or ZERO
+    return postings
+
+
+def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> dict[str, Any]:
+    entities = list(resolve_scope(company, params["scope"]))
+    entity_ids = {str(entity.id) for entity in entities}
+    start, end = period_bounds(company, params["period"])
+    values: dict[str, dict[str, Decimal]] = {
+        str(entity.id): defaultdict(Decimal) for entity in entities
+    }
+    channels: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def channel(entity: str, channel_id: str) -> dict[str, Any]:
+        return channels.setdefault(
+            (entity, channel_id),
+            {
+                "channel": channel_id,
+                "entity": entity,
+                "gross": ZERO,
+                "refunds": ZERO,
+                "seller_vouchers": ZERO,
+                "marketplace_fee": ZERO,
+                "fee_items": defaultdict(Decimal),
+                "pph22": ZERO,
+                "return_cost": ZERO,
+            },
         )
+
+    income_entries = _income_entries(company, entities, start, end)
+    for (entity, channel_id), posting in sales_postings(
+        company, entities, start, end, income_entries=income_entries
+    ).items():
+        values[entity]["cogs"] += sum(
+            (
+                posting.get(key, ZERO)
+                for key in (
+                    "confirmed_cogs",
+                    "cancellation_cogs",
+                    "returned_cogs",
+                    "pre_go_live_release_cogs",
+                )
+            ),
+            ZERO,
+        )
+        if any(
+            key in posting
+            for key in (
+                "confirmed_gross",
+                "cancellation_gross",
+                "refunds",
+                "pre_go_live_release_gross",
+            )
+        ):
+            card = channel(entity, channel_id)
+            card["gross"] += sum(
+                (
+                    posting.get(key, ZERO)
+                    for key in (
+                        "confirmed_gross",
+                        "cancellation_gross",
+                        "pre_go_live_release_gross",
+                    )
+                ),
+                ZERO,
+            )
+            card["refunds"] += posting.get("refunds", ZERO)
 
     for movement in StockMovement.objects.filter(
         company=company,
@@ -195,26 +292,11 @@ def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> di
             if valuation["entity_id"] in entity_ids:
                 values[valuation["entity_id"]]["cogs"] -= Decimal(valuation["amount"])
 
-    for entry in ShopeeIncomeEntry.objects.filter(
-        company=company,
-        business_entity__in=entities,
-        applied=True,
-        occurred_at__gt=start,
-        occurred_at__lte=end,
-    ).select_related("sales_order", "business_entity", "channel"):
+    for entry in income_entries:
         payload = entry.payload
         if "marketplace_fee" not in payload:
             continue
         card = channel(str(entry.business_entity.pk), str(entry.channel.pk))
-        entity = str(entry.business_entity.pk)
-        if (
-            entry.sales_order
-            and entry.sales_order.confirmed_date
-            and entity in opening_ends
-            and entry.sales_order.confirmed_date <= opening_ends[entity]
-        ):
-            card["gross"] += Decimal(payload["gross"])
-            values[entity]["cogs"] += entry.historical_cogs or ZERO
         for key, source in (
             ("seller_vouchers", "seller_discounts"),
             ("marketplace_fee", "marketplace_fee"),
