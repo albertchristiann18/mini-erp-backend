@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, cast
 
@@ -419,6 +419,28 @@ class RecapBalanceRowSerializer(RecapRowSerializer):
 class ReportQuerySerializer(serializers.Serializer):
     scope = serializers.CharField()
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class CogsQuerySerializer(ReportQuerySerializer):
+    date_from = serializers.DateField(required=False)
+    date_to = serializers.DateField(required=False)
+    sku = serializers.CharField(required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if (
+            attrs.get("date_from")
+            and attrs.get("date_to")
+            and attrs["date_from"] > attrs["date_to"]
+        ):
+            raise serializers.ValidationError({"date_to": "Must be on or after date_from."})
+        if attrs.get("date_to") == date.max:
+            raise serializers.ValidationError({"date_to": "Date exceeds the supported range."})
+        return attrs
+
+
+class CogsSalesQuerySerializer(CogsQuerySerializer):
+    channel = serializers.CharField(required=False)
+    entity = serializers.CharField(required=False)
 
 
 class RecapQuerySerializer(ReportQuerySerializer):
