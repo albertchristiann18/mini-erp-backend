@@ -20,6 +20,7 @@ from apps.finance.cogs_register_selectors import (
     cogs_sales_listing,
     cogs_sales_rows,
 )
+from apps.finance.financial_position_report import financial_position_report
 from apps.finance.models import (
     AccountsPayable,
     AccountsReceivable,
@@ -119,6 +120,17 @@ class CogsRegisterView(APIView):
         response = paginator.get_paginated_response(page)
         response.data.update(listing)
         return response
+
+
+class FinancialPositionView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        query = ReportQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return Response(
+            financial_position_report(request.user.profile.company, query.validated_data)
+        )
 
 
 class PnlReportView(APIView):

@@ -8,6 +8,7 @@ from apps.finance.views import (
     CogsRegisterView,
     CompanyCutoffView,
     FinanceScopesView,
+    FinancialPositionView,
     HeldShopeeOrderFixView,
     HeldShopeeOrderView,
     OpeningsViewSet,
@@ -31,6 +32,7 @@ router.register(r"finance/recap", RecapViewSet, basename="recap")
 router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcategory")
 
 urlpatterns = [
+    path("finance/reports/financial-position/", FinancialPositionView.as_view()),
     path("finance/cogs-sales/", CogsRegisterView.as_view(), {"register": "sales"}),
     path("finance/cogs-endorse/", CogsRegisterView.as_view(), {"register": "endorse"}),
     path(
