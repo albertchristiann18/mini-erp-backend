@@ -218,7 +218,9 @@ def sales_postings(
     return postings
 
 
-def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> dict[str, Any]:
+def pnl_report(
+    company: Company, params: dict[str, Any], *, details: bool, round_lines: bool = True
+) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"]))
     entity_ids = {str(entity.id) for entity in entities}
     start, end = period_bounds(company, params["period"])
@@ -441,9 +443,14 @@ def pnl_report(company: Company, params: dict[str, Any], *, details: bool) -> di
             {
                 "key": key,
                 "label": label,
-                "amount": _money(sum((v[key] for v in values.values()), ZERO)),
+                "amount": (
+                    _money(sum((v[key] for v in values.values()), ZERO))
+                    if round_lines
+                    else sum((v[key] for v in values.values()), ZERO)
+                ),
                 "entities": [
-                    {"entity": entity, "amount": _money(v[key])} for entity, v in values.items()
+                    {"entity": entity, "amount": _money(v[key]) if round_lines else v[key]}
+                    for entity, v in values.items()
                 ],
             }
             for key, label in lines
