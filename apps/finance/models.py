@@ -171,7 +171,9 @@ class PeriodClose(DefaultModel):
     """An entity's closed period; the opening is the close of the period before go-live."""
 
     class Status(models.TextChoices):
+        OPEN = "OPEN", "Open"
         CLOSED = "CLOSED", "Closed"
+        STALE = "STALE", "Stale"
 
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="period_close_id"
@@ -401,3 +403,16 @@ class PurchaseOrderUpcomingEntry(DefaultModel):
 
     class Meta:
         indexes = [models.Index(fields=["purchase_order", "occurred_at"])]
+
+
+class ShopeeSaldoBalance(DefaultModel):
+    channel = models.ForeignKey("marketplace.MarketplaceConnection", on_delete=models.PROTECT)
+    occurred_at = models.DateTimeField()
+    balance = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["channel", "occurred_at"], name="uniq_shopee_saldo_time"
+            )
+        ]

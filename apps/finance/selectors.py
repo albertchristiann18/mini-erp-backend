@@ -100,21 +100,58 @@ def resolve_scope(company: Company, scope: str) -> QuerySet[BusinessEntity]:
     raise ValidationError({"scope": "Use entity:<id>, brand:<id> or company"})
 
 
-def period_header(company: Company, scope: str, period: str, entities: list) -> dict[str, Any]:
+def closed_entity_period(
+    company: Company, entity: BusinessEntity, period: str
+) -> PeriodClose | None:
+    return PeriodClose.objects.filter(
+        company=company,
+        business_entity=entity,
+        period=period,
+        status=PeriodClose.Status.CLOSED,
+        is_opening=False,
+    ).first()
+
+
+def period_header(
+    company: Company,
+    scope: str,
+    period: str,
+    entities: list,
+    *,
+    close: PeriodClose | None = None,
+    close_checked: bool = False,
+) -> dict[str, Any]:
     start, end = period_bounds(company, period)
+    bounds = {"start": start.isoformat(), "end": end.isoformat()}
+    if scope.startswith("entity:") and len(entities) == 1:
+        if close is None and not close_checked:
+            close = closed_entity_period(company, entities[0], period)
+        if close and isinstance(close.snapshot.get("period_bounds"), dict):
+            bounds = close.snapshot["period_bounds"]
     closes = {
         c["business_entity"]: c["closed_at"]
         for c in PeriodClose.objects.filter(business_entity__in=entities)
         .filter(closed_period_q(period))
         .values("business_entity", "closed_at")
     }
+    stale = set(
+        PeriodClose.objects.filter(
+            business_entity__in=entities, period=period, status=PeriodClose.Status.STALE
+        ).values_list("business_entity", flat=True)
+    )
     return {
         "scope": scope,
-        "period": {"start": start.isoformat(), "end": end.isoformat()},
+        "period": bounds,
         "statuses": [
             {
                 "entity": str(entity.id),
-                "status": PeriodClose.Status.CLOSED if entity.id in closes else PERIOD_OPEN,
+                "status": (
+                    PeriodClose.Status.CLOSED
+                    if entity.id in closes
+                    else PeriodClose.Status.STALE
+                    if entity.id in stale
+                    else PERIOD_OPEN
+                ),
                 "closed_at": closes.get(entity.id),
             }
             for entity in entities

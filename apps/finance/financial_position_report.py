@@ -93,7 +93,9 @@ def financial_position_cash(
     return list(balances.values()), rows
 
 
-def financial_position_report(company: Company, params: dict[str, Any]) -> dict[str, Any]:
+def financial_position_report(
+    company: Company, params: dict[str, Any], *, snapshot: dict[str, Any] | None = None
+) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"]))
     if not params["scope"].startswith("entity:"):
         raise ValidationError({"code": "entity_scope_required"})
@@ -115,7 +117,7 @@ def financial_position_report(company: Company, params: dict[str, Any]) -> dict[
         period=start.strftime("%Y-%m"),
         status=PeriodClose.Status.CLOSED,
     ).first()
-    snapshot = previous.snapshot if previous else {}
+    previous_snapshot = previous.snapshot if previous else {}
     cash, cash_rows = financial_position_cash(company, entity, previous, start, end)
     current = params["period"] == period_for(company, timezone.now())
     # shortcut: historical stock cutoffs unavailable, upgrade when period snapshots exist
@@ -143,10 +145,10 @@ def financial_position_report(company: Company, params: dict[str, Any]) -> dict[
             if row["key"] == "net_profit"
         )
     )
-    opening_re = Decimal(snapshot.get("retained_earnings", "0"))
+    opening_re = Decimal(previous_snapshot.get("retained_earnings", "0"))
     closing_re = opening_re + net_profit + adjustment
     amounts = {
-        key: Decimal(snapshot.get(key, "0"))
+        key: Decimal(previous_snapshot.get(key, "0"))
         for key in (
             "sales_receivable",
             "equipment",
@@ -159,7 +161,7 @@ def financial_position_report(company: Company, params: dict[str, Any]) -> dict[
     amounts["sales_receivable"] += sum((row["amount"] for row in sales_rows), Decimal("0"))
     groups: dict[str, dict[str, dict[str, Any]]] = {"loans": {}, "capital": {}}
     for key in groups:
-        for row in snapshot.get(key, []):
+        for row in previous_snapshot.get(key, []):
             name = row["who"].strip()
             group = groups[key].setdefault(name.casefold(), {"label": name, "amount": Decimal("0")})
             group["amount"] += Decimal(row["amount"])
@@ -258,6 +260,14 @@ def financial_position_report(company: Company, params: dict[str, Any]) -> dict[
             )
         )
     liabilities.append(line("retained_earnings", "Retained Earnings", closing_re))
+    if snapshot is not None:
+        snapshot.update({key: str(value) for key, value in amounts.items()})
+        snapshot["retained_earnings"] = str(closing_re)
+        for key in groups:
+            snapshot[key] = [
+                {"who": row["label"], "amount": str(row["amount"])}
+                for _, row in sorted(groups[key].items())
+            ]
     liability_total = (
         amounts["other_payable"]
         + sum((r["amount"] for r in groups["loans"].values()), Decimal("0"))
