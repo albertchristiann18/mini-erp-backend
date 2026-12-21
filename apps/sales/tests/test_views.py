@@ -2,13 +2,19 @@ import datetime as dt
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
+from apps.finance.models import AccountsReceivable, RecapTransaction
+from apps.finance.services.period_service import period_for
+from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder, SalesOrderItem, SalesReturn
+from apps.sales.services.sales_service import SalesOrderService
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory, SalesReturnFactory
 from core.factories import CompanyFactory, WarehouseFactory
 from core.utils import generate_ulid
@@ -21,7 +27,11 @@ class SalesOrderAPITest(APITestCase):
         self.client = APIClient()
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
-        self.product = ProductFactory(company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, platform="MANUAL"
+        )
+        self.product = ProductFactory(company=self.company, business_entity=self.entity)
         self.product_variant = ProductVariantFactory(product=self.product, company=self.company)
         self.pvw = ProductVariantWarehouseFactory(
             product_variant=self.product_variant,
@@ -63,8 +73,180 @@ class SalesOrderAPITest(APITestCase):
         }
         response = self.client.post("/sales-orders/", payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["sales_channel"], str(self.channel.id))
         self.assertEqual(SalesOrder.objects.count(), 1)
         self.assertEqual(SalesOrderItem.objects.count(), 1)
+
+    def test_manual_orders_split_and_validate_atomically(self):
+        entity = BusinessEntityFactory(company=self.company)
+        channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=entity, platform="MANUAL", display_name="Second"
+        )
+        product = ProductFactory(company=self.company, business_entity=entity)
+        variant = ProductVariantFactory(product=product, company=self.company)
+        payload = {
+            "warehouse_id": str(self.warehouse.id),
+            "order_date": timezone.now().isoformat(),
+            "items": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "quantity": 1,
+                    "selling_price": 100,
+                },
+                {"product_variant_id": str(variant.id), "quantity": 2, "selling_price": 200},
+            ],
+        }
+        payload["shipping_fee"] = 1
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("shipping_fee", response.data)
+        self.assertEqual(SalesOrder.objects.count(), 0)
+        payload["shipping_fee"] = 0
+        payload["sales_channel_id"] = str(MarketplaceConnectionFactory(platform="MANUAL").id)
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(SalesOrder.objects.count(), 0)
+        del payload["sales_channel_id"]
+        other = ProductVariantFactory()
+        payload["items"][1]["product_variant_id"] = str(other.id)
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(SalesOrder.objects.count(), 0)
+        payload["items"][1]["product_variant_id"] = str(variant.id)
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(response.data["orders"]), 2)
+        self.assertEqual(
+            {Decimal(order["subtotal"]) for order in response.data["orders"]},
+            {Decimal("100"), Decimal("400")},
+        )
+        self.assertEqual(
+            {order["sales_channel"] for order in response.data["orders"]},
+            {str(self.channel.id), str(channel.id)},
+        )
+        self.assertEqual(
+            set(SalesOrder.objects.values_list("sales_channel_id", flat=True)),
+            {self.channel.id, channel.id},
+        )
+        self.assertEqual(
+            set(SalesOrderItem.objects.values_list("business_entity_id", flat=True)),
+            {self.entity.id, entity.id},
+        )
+
+    def test_record_manual_payment_and_retry(self):
+        paid_at = timezone.now() - dt.timedelta(minutes=1)
+        order = SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            source_platform="MANUAL",
+            status="DELIVERED",
+            confirmed_date=paid_at - dt.timedelta(days=1),
+            net_revenue=100,
+        )
+        SalesOrderItemFactory(
+            sales_order=order, product_variant=self.product_variant, business_entity=self.entity
+        )
+        account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        payload = {"cash_account_id": str(account.id), "paid_at": paid_at.isoformat()}
+        url = f"/sales-orders/{order.pk}/record-payment/"
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "COMPLETED")
+        self.assertEqual(order.completed_date, paid_at)
+        self.assertEqual(AccountsReceivable.objects.get(sales_order=order).status, "SETTLED")
+        self.assertEqual(RecapTransaction.objects.get(cash_account=account).amount, Decimal("100"))
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(RecapTransaction.objects.filter(cash_account=account).count(), 1)
+        self.assertEqual(AccountsReceivable.objects.filter(sales_order=order).count(), 1)
+
+    def test_manual_payment_authorization_validation_and_closed_period(self):
+        paid_at = timezone.now() - dt.timedelta(minutes=1)
+        order = SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            source_platform="MANUAL",
+            status="DELIVERED",
+            confirmed_date=paid_at - dt.timedelta(days=1),
+            net_revenue=100,
+        )
+        SalesOrderItemFactory(
+            sales_order=order, product_variant=self.product_variant, business_entity=self.entity
+        )
+        account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        payload = {"cash_account_id": str(account.id), "paid_at": paid_at.isoformat()}
+        url = f"/sales-orders/{order.pk}/record-payment/"
+        self.user.profile.role = "viewer"
+        self.user.profile.save()
+        self.assertEqual(
+            self.client.post(url, payload, format="json").status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.user.is_staff = False
+        self.user.save()
+        self.assertEqual(
+            self.client.post(url, payload, format="json").status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.user.profile.role = "admin"
+        self.user.profile.save()
+        self.user.is_staff = True
+        self.user.save()
+        payload["cash_account_id"] = str(CashAccountFactory().id)
+        self.assertEqual(
+            self.client.post(url, payload, format="json").status_code, status.HTTP_404_NOT_FOUND
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/sales-orders/{order.pk}/", {"status": "COMPLETED"}, format="json"
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        payload["cash_account_id"] = str(account.id)
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period=period_for(self.company, paid_at),
+            is_opening=False,
+        )
+        self.assertEqual(
+            self.client.post(url, payload, format="json").status_code, status.HTTP_409_CONFLICT
+        )
+        self.assertFalse(AccountsReceivable.objects.filter(sales_order=order).exists())
+        self.assertFalse(RecapTransaction.objects.filter(cash_account=account).exists())
+
+    def test_stale_order_update_does_not_overwrite_payment(self):
+        order = SalesOrderFactory(company=self.company, status="DELIVERED")
+        stale_order = SalesOrder.objects.get(pk=order.pk)
+        paid_at = timezone.now()
+        SalesOrder.objects.filter(pk=order.pk).update(status="COMPLETED", completed_date=paid_at)
+        with self.assertRaises(ValidationError):
+            SalesOrderService().update_sales_order(stale_order, {"status": "RETURNED"})
+        order.refresh_from_db()
+        self.assertEqual(order.status, "COMPLETED")
+        self.assertEqual(order.completed_date, paid_at)
+
+    def test_manual_order_rejects_malformed_ids(self):
+        payload = {
+            "warehouse_id": "invalid",
+            "order_date": timezone.now().isoformat(),
+            "items": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "quantity": 1,
+                    "selling_price": 100,
+                }
+            ],
+        }
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("warehouse_id", response.data)
+        payload["warehouse_id"] = str(self.warehouse.pk)
+        payload["items"][0]["product_variant_id"] = "invalid"
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("items", response.data)
 
     def test_correct_refund_date_is_scoped_to_company(self) -> None:
         from apps.finance.services.period_service import period_for

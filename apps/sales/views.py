@@ -13,11 +13,13 @@ from apps.sales.serializers import (
     SalesOrderCreateSerializer,
     SalesOrderDetailSerializer,
     SalesOrderListSerializer,
+    SalesOrderPaymentSerializer,
     SalesOrderUpdateSerializer,
     SalesReturnCreateSerializer,
     SalesReturnRefundDateSerializer,
     SalesReturnSerializer,
 )
+from apps.sales.services.manual_payment_service import record_manual_payment
 from apps.sales.services.sales_service import SalesOrderService, SalesReturnService
 from core.permissions import IsFinanceRoleOrReadOnly, IsStaffOrReadOnly
 
@@ -68,15 +70,34 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            so = serializer.save()
-            return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_201_CREATED)
+            orders = serializer.save()
+            data = SalesOrderDetailSerializer(orders, many=True).data
+            return Response(
+                data[0] if len(data) == 1 else {"orders": data}, status=status.HTTP_201_CREATED
+            )
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                getattr(e, "message_dict", {"error": e.messages}),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     def retrieve(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         instance = self.get_object()
         serializer = SalesOrderDetailSerializer(instance)
         return Response(serializer.data)
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="record-payment",
+        permission_classes=[IsFinanceRoleOrReadOnly],
+    )
+    def record_payment(self, request: Request, pk: Any = None) -> Response:
+        order = self.get_object()
+        serializer = SalesOrderPaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        order = record_manual_payment(order, **serializer.validated_data)
+        return Response(SalesOrderDetailSerializer(order).data)
 
     def partial_update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         instance = self.get_object()
