@@ -66,7 +66,8 @@ class SalesOrderCogsDetailSerializer(serializers.ModelSerializer):
 class SalesOrderCreateSerializer(serializers.ModelSerializer):
     items = SalesOrderItemSerializer(many=True, write_only=True, required=True)
     warehouse_id = serializers.CharField(write_only=True)
-    company_id = serializers.CharField(write_only=True)
+    company_id = serializers.CharField(write_only=True, required=False)
+    sales_channel_id = serializers.CharField(write_only=True, required=False)
     marketplace_id = serializers.CharField(write_only=True, required=False, allow_null=True)
 
     class Meta:
@@ -74,6 +75,7 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
         fields = [
             "warehouse_id",
             "company_id",
+            "sales_channel_id",
             "marketplace_id",
             "source_platform",
             "marketplace_order_id",
@@ -92,9 +94,16 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
             "items",
         ]
 
-    def create(self, validated_data: dict) -> SalesOrder:
+    def create(self, validated_data: dict) -> list[SalesOrder]:
         service = SalesOrderService()
-        return service.create_sales_order(validated_data)
+        return service.create_manual_orders(
+            validated_data, self.context["request"].user.profile.company
+        )
+
+
+class SalesOrderPaymentSerializer(serializers.Serializer):
+    cash_account_id = serializers.CharField()
+    paid_at = OffsetDateTimeField()
 
 
 class SalesOrderUpdateSerializer(serializers.ModelSerializer):
@@ -211,6 +220,9 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
     warehouse = serializers.CharField(read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
     marketplace = serializers.CharField(read_only=True)
+    sales_channel = serializers.CharField(
+        source="sales_channel_id", read_only=True, allow_null=True
+    )
 
     class Meta:
         model = SalesOrder
@@ -218,6 +230,7 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
             "id",
             "order_number",
             "marketplace",
+            "sales_channel",
             "source_platform",
             "marketplace_order_id",
             "marketplace_order_number",

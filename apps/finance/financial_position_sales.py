@@ -2,12 +2,12 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TypedDict
 
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 
-from apps.finance.models import ShopeeIncomeEntry
+from apps.finance.models import AccountsReceivable, ShopeeIncomeEntry
 from apps.finance.report_selectors import sales_postings
 from apps.marketplace.models import BusinessEntity
-from apps.sales.models import SalesReturn
+from apps.sales.models import SalesOrder, SalesOrderItem, SalesReturn
 from core.models import Company
 
 
@@ -51,6 +51,55 @@ def financial_position_sales(
             )
             if amount:
                 rows.append({"timestamp": entry.occurred_at, "label": "Release", "amount": amount})
+
+    manual_orders = SalesOrder.objects.filter(
+        company=company,
+        source_platform=SalesOrder.SourcePlatform.MANUAL,
+        sales_channel__company=company,
+        sales_channel__platform="MANUAL",
+        sales_channel__business_entity=entity,
+        confirmed_date__isnull=False,
+        cancelled_date__isnull=True,
+        status__in=(SalesOrder.OrderStatus.COMPLETED, SalesOrder.OrderStatus.RETURNED),
+        receivable__company=company,
+        receivable__status=AccountsReceivable.SettlementStatus.SETTLED,
+        completed_date__lte=end,
+    ).prefetch_related(
+        Prefetch(
+            "items", queryset=SalesOrderItem.objects.select_related("company", "business_entity")
+        ),
+        Prefetch("returns", queryset=SalesReturn.objects.select_related("company")),
+    )
+    for order in manual_orders:
+        paid_at = order.completed_date
+        if paid_at is None:
+            continue
+        booked = {
+            (item.company.pk, item.business_entity.pk if item.business_entity else None)
+            for item in order.items.all()
+        }
+        if booked != {(company.pk, entity.pk)}:
+            continue
+        first_release[order.pk] = paid_at
+        if start < paid_at:
+            gross = sum(
+                (item.line_total for item in order.items.all()),
+                Decimal("0"),
+            )
+            refunds = sum(
+                (
+                    returned.refund_amount
+                    for returned in order.returns.all()
+                    if returned.company == company
+                    and returned.refund_date
+                    and returned.refund_date < paid_at
+                    and returned.status
+                    in (SalesReturn.ReturnStatus.APPROVED, SalesReturn.ReturnStatus.RECEIVED)
+                ),
+                Decimal("0"),
+            )
+            if gross != refunds:
+                rows.append({"timestamp": paid_at, "label": "Release", "amount": refunds - gross})
 
     returns = (
         SalesReturn.objects.filter(

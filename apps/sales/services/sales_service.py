@@ -3,13 +3,15 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Dict, List
 
+import ulid
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-from apps.catalog.models import ProductVariant
-from apps.inventory.models import ProductVariantWarehouse, StockMovement
+from apps.catalog.models import Product, ProductVariant
+from apps.inventory.models import ProductVariantWarehouse, StockMovement, Warehouse
+from apps.marketplace.models import MarketplaceConnection
 from apps.sales.models import (
     SalesOrder,
     SalesOrderItem,
@@ -17,6 +19,7 @@ from apps.sales.models import (
     SalesReturnItem,
 )
 from apps.sales.services.cogs_consumption import CogsConsumptionService
+from core.models import Company
 
 
 def business_entity_ids_by_variant(
@@ -39,6 +42,106 @@ class SalesOrderService:
         "CANCELLED": [],
         "RETURNED": [],
     }
+
+    @transaction.atomic
+    def create_manual_orders(self, data: dict, company: Company) -> list[SalesOrder]:
+        company_id = str(company.pk)
+        if data.get("company_id", company_id) != company_id:
+            raise ValidationError({"company_id": "Invalid company."})
+        try:
+            ulid.parse(data["warehouse_id"])
+        except ValueError:
+            raise ValidationError({"warehouse_id": "Invalid warehouse."})
+        if not Warehouse.objects.filter(pk=data["warehouse_id"], company_id=company_id).exists():
+            raise ValidationError({"warehouse_id": "Invalid warehouse."})
+        for field in ("marketplace_id", "marketplace_order_id", "marketplace_order_number"):
+            if data.get(field):
+                raise ValidationError({field: "Manual orders cannot have marketplace identifiers."})
+        if data.get("source_platform", "MANUAL") != "MANUAL":
+            raise ValidationError({"source_platform": "Manual orders must use the manual source."})
+        items = data.pop("items")
+        if not items:
+            raise ValidationError({"items": "At least one item is required."})
+        try:
+            for item in items:
+                item["product_variant_id"] = str(ulid.parse(item["product_variant_id"]))
+        except ValueError:
+            raise ValidationError({"items": "Invalid product variant or business entity."})
+        variant_ids = [item["product_variant_id"] for item in items]
+        list(
+            Product.objects.select_for_update()
+            .filter(variants__pk__in=variant_ids, company_id=company_id)
+            .order_by("pk")
+        )
+        variants = (
+            ProductVariant.objects.select_for_update(of=("self",))
+            .filter(
+                pk__in=variant_ids,
+                company_id=company_id,
+                product__company_id=company_id,
+                product__business_entity__company_id=company_id,
+            )
+            .values_list("pk", "product__business_entity_id")
+        )
+        list(variants)
+        list(
+            Product.objects.select_for_update()
+            .filter(variants__pk__in=variant_ids, company_id=company_id)
+            .order_by("pk")
+        )
+        entities = {
+            str(variant): str(entity)
+            for variant, entity in ProductVariant.objects.filter(
+                pk__in=variant_ids,
+                company_id=company_id,
+                product__company_id=company_id,
+                product__business_entity__company_id=company_id,
+            ).values_list("pk", "product__business_entity_id")
+        }
+        groups: dict[str, list] = {}
+        for item in items:
+            entity = entities.get(item["product_variant_id"])
+            if not entity:
+                raise ValidationError({"items": "Invalid product variant or business entity."})
+            groups.setdefault(entity, []).append(item)
+        if len(groups) > 1:
+            for field in ("shipping_fee", "shipping_fee_seller"):
+                if data.get(field):
+                    raise ValidationError(
+                        {field: "Shared shipping fees cannot be split across orders."}
+                    )
+        requested_channel = data.pop("sales_channel_id", None)
+        channels = MarketplaceConnection.objects.filter(
+            company_id=company_id,
+            platform="MANUAL",
+            is_active=True,
+            business_entity_id__in=groups,
+        )
+        by_entity: dict[str, list] = {}
+        for channel in channels:
+            by_entity.setdefault(str(channel.business_entity.pk), []).append(channel)
+        if requested_channel and not any(str(c.pk) == requested_channel for c in channels):
+            raise ValidationError({"sales_channel_id": "Invalid manual channel."})
+        orders = []
+        for entity, group in groups.items():
+            candidates = by_entity.get(entity, [])
+            selected = next((c for c in candidates if str(c.pk) == requested_channel), None)
+            if selected is None and len(candidates) != 1:
+                raise ValidationError(
+                    {"sales_channel_id": "Each entity needs one unambiguous active manual channel."}
+                )
+            channel = selected or candidates[0]
+            orders.append(
+                self.create_sales_order(
+                    {
+                        **data,
+                        "company_id": company_id,
+                        "sales_channel_id": channel.pk,
+                        "items": group,
+                    }
+                )
+            )
+        return orders
 
     @transaction.atomic
     def create_sales_order(self, data: dict) -> SalesOrder:
@@ -94,6 +197,7 @@ class SalesOrderService:
     @transaction.atomic
     def update_sales_order(self, so: SalesOrder, data: dict) -> SalesOrder:
         """Update SO fields. If status changes, validate transition and call appropriate handler."""
+        so = SalesOrder.objects.select_for_update().get(pk=so.pk)
         new_status = data.get("status")
 
         if new_status and new_status != so.status:
@@ -116,6 +220,8 @@ class SalesOrderService:
                 so.save()
                 return so
             elif new_status == SalesOrder.OrderStatus.COMPLETED:
+                if so.source_platform == SalesOrder.SourcePlatform.MANUAL and so.sales_channel:
+                    raise ValidationError({"status": "Record payment to complete a manual order."})
                 so.status = SalesOrder.OrderStatus.COMPLETED
                 so.completed_date = data.get("completed_date") or timezone.now()
                 so.save()
