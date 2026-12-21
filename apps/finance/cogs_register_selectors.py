@@ -5,13 +5,14 @@ from typing import Any
 
 from django.db.models import Q, Sum
 
+from apps.finance.models import PeriodClose
 from apps.finance.report_selectors import (
     _money,
     confirmed_sale_cogs,
     sales_opening_ends,
     sales_postings,
 )
-from apps.finance.selectors import period_header, resolve_scope
+from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import BusinessEntity, MarketplaceConnection
@@ -30,9 +31,32 @@ def _dates(rows: Any, field: str, params: dict[str, Any]) -> Any:
     return rows
 
 
+def _frozen_rows(
+    rows: list[dict[str, Any]], date_key: str, params: dict[str, Any]
+) -> list[dict[str, Any]]:
+    result = []
+    for row in rows:
+        date = datetime.fromisoformat(row[date_key]).astimezone(COMPANY_TZ).date()
+        if params.get("sku") and params["sku"].lower() not in row["sku"].lower():
+            continue
+        if params.get("date_from") and date < params["date_from"]:
+            continue
+        if params.get("date_to") and date > params["date_to"]:
+            continue
+        result.append({**row, "status": PeriodClose.Status.CLOSED})
+    return result
+
+
 def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"]))
-    header = period_header(company, params["scope"], params["period"], entities)
+    close = (
+        closed_entity_period(company, entities[0], params["period"])
+        if params["scope"].startswith("entity:") and len(entities) == 1
+        else None
+    )
+    header = period_header(
+        company, params["scope"], params["period"], entities, close=close, close_checked=True
+    )
     if params.get("entity"):
         entities = [
             get_or_not_found(
@@ -60,10 +84,21 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         "refunds",
     )
     totals = {key: Decimal(0) for key in keys}
-    for (_, channel_id), posting in sales_postings(company, entities, start, end).items():
+    frozen = None
+    if params["scope"].startswith("entity:") and len(entities) == 1:
+        frozen = close.snapshot.get("cogs_sales") if close else None
+    postings = (
+        frozen["summaries"].items()
+        if frozen is not None
+        else (
+            (channel_id, posting)
+            for (_, channel_id), posting in sales_postings(company, entities, start, end).items()
+        )
+    )
+    for channel_id, posting in postings:
         if not channel or channel_id == str(channel):
             for key in keys:
-                totals[key] += posting.get(key, Decimal(0))
+                totals[key] += Decimal(posting.get(key, 0))
     totals["gross"] = sum(
         (
             totals[key]
@@ -83,6 +118,15 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         ),
         Decimal(0),
     )
+    if frozen is not None:
+        frozen_rows = _frozen_rows(frozen["rows"], "confirmed", params)
+        if channel:
+            frozen_rows = [row for row in frozen_rows if row["channel"] == str(channel)]
+        return {
+            **header,
+            "summary": {key: _money(value) for key, value in totals.items()},
+            "rows": frozen_rows,
+        }
     rows = (
         SalesOrderItem.objects.filter(
             company=company,
@@ -115,10 +159,13 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
 
 
 def cogs_sales_rows(
-    page: Iterable[SalesOrderItem], status_by_entity: dict[str, str]
+    page: Iterable[SalesOrderItem | dict[str, Any]], status_by_entity: dict[str, str]
 ) -> list[dict[str, Any]]:
     rows = []
     for item in page:
+        if isinstance(item, dict):
+            rows.append(item)
+            continue
         order = item.sales_order
         cost = confirmed_sale_cogs(item, getattr(item, "returned_cogs") or Decimal(0))
         layers = list(item.cogs_details.all())
@@ -178,8 +225,19 @@ def cogs_sales_rows(
 
 def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"]))
-    header = period_header(company, params["scope"], params["period"], entities)
+    close = (
+        closed_entity_period(company, entities[0], params["period"])
+        if params["scope"].startswith("entity:") and len(entities) == 1
+        else None
+    )
+    header = period_header(
+        company, params["scope"], params["period"], entities, close=close, close_checked=True
+    )
     statuses = {status["entity"]: status["status"] for status in header["statuses"]}
+    if params["scope"].startswith("entity:") and len(entities) == 1:
+        frozen = close.snapshot.get("cogs_endorse") if close else None
+        if frozen is not None:
+            return {**header, "rows": _frozen_rows(frozen["rows"], "date", params)}
     start, end = period_bounds(company, params["period"])
     movements = (
         StockMovement.objects.filter(

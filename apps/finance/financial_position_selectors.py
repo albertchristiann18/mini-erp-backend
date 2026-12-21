@@ -2,7 +2,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, TypedDict
 
-from apps.finance.models import PeriodClose, PurchaseOrderUpcomingEntry
+from apps.finance.models import PurchaseOrderUpcomingEntry
+from apps.finance.selectors import closed_entity_period
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import PurchaseOrderFreightAdjustment
@@ -21,13 +22,7 @@ class AdjustmentRow(TypedDict):
 def frozen_financial_position(
     company: Company, entity: BusinessEntity, period: str
 ) -> dict[str, Any] | None:
-    close = PeriodClose.objects.filter(
-        company=company,
-        business_entity=entity,
-        period=period,
-        is_opening=False,
-        status=PeriodClose.Status.CLOSED,
-    ).first()
+    close = closed_entity_period(company, entity, period)
     if close is None:
         return None
     payload = close.snapshot.get("financial_position")

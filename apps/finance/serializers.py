@@ -334,6 +334,21 @@ class OpeningsPeriodSerializer(serializers.Serializer):
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
+class StatementBalanceSerializer(serializers.Serializer):
+    account = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+
+
+class ClosePeriodSerializer(OpeningsPeriodSerializer):
+    statement_balances = StatementBalanceSerializer(many=True)
+    confirm_empty = serializers.BooleanField(default=False)
+
+
+class CloseCheckSerializer(serializers.Serializer):
+    scope = serializers.RegexField(r"^entity:.+$")
+    period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
 class OpeningsWriteSerializer(OpeningsPeriodSerializer):
     fresh_start = serializers.BooleanField()
 

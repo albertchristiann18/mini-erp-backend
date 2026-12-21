@@ -5,6 +5,8 @@ from apps.finance.views import (
     AccountsPayableViewSet,
     AccountsReceivableViewSet,
     CashAccountViewSet,
+    CloseCheckView,
+    ClosePeriodView,
     CogsRegisterView,
     CompanyCutoffView,
     FinanceScopesView,
@@ -14,11 +16,13 @@ from apps.finance.views import (
     OpeningsViewSet,
     PnlReportView,
     RecapViewSet,
+    ReopenPeriodView,
     ReportViewSet,
     ShopeeIncomeHoldResolveView,
     ShopeeIncomeHoldsView,
     ShopeeIncomeUploadView,
     ShopeeOrderUploadView,
+    ShopeeSaldoUploadView,
     SubcategoryViewSet,
 )
 
@@ -32,6 +36,9 @@ router.register(r"finance/recap", RecapViewSet, basename="recap")
 router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcategory")
 
 urlpatterns = [
+    path("finance/periods/close-check/", CloseCheckView.as_view()),
+    path("finance/periods/close/", ClosePeriodView.as_view()),
+    path("finance/periods/reopen/", ReopenPeriodView.as_view()),
     path("finance/reports/financial-position/", FinancialPositionView.as_view()),
     path("finance/cogs-sales/", CogsRegisterView.as_view(), {"register": "sales"}),
     path("finance/cogs-endorse/", CogsRegisterView.as_view(), {"register": "endorse"}),
@@ -43,6 +50,7 @@ urlpatterns = [
     path("finance/held-orders/fix/", HeldShopeeOrderFixView.as_view()),
     path("finance/uploads/shopee/pesanan/", ShopeeOrderUploadView.as_view()),
     path("finance/uploads/shopee/penghasilan/", ShopeeIncomeUploadView.as_view()),
+    path("finance/uploads/shopee/saldo/", ShopeeSaldoUploadView.as_view()),
     path("finance/uploads/shopee/penghasilan/holds/", ShopeeIncomeHoldsView.as_view()),
     path(
         "finance/uploads/shopee/penghasilan/holds/<str:hold_id>/resolve/",

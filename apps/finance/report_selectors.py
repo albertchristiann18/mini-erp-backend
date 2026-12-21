@@ -7,7 +7,7 @@ from django.db.models import Case, DecimalField, F, Q, Sum, When
 from django.db.models.query import QuerySet
 
 from apps.finance.models import PeriodClose, RecapCategory, RecapTransaction, ShopeeIncomeEntry
-from apps.finance.selectors import period_header, resolve_scope
+from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
 from apps.finance.services.period_service import period_bounds
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import BusinessEntity
@@ -222,6 +222,38 @@ def pnl_report(
     company: Company, params: dict[str, Any], *, details: bool, round_lines: bool = True
 ) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"]))
+    if params["scope"].startswith("entity:") and len(entities) == 1:
+        close = closed_entity_period(company, entities[0], params["period"])
+        if close:
+            key = "income_statement" if round_lines else "income_statement_exact"
+            statement = close.snapshot.get(key)
+            sales_expenses = close.snapshot.get("sales_expenses")
+            if isinstance(statement, dict) and isinstance(sales_expenses, dict):
+                lines = statement["lines"]
+                if not round_lines:
+                    lines = [
+                        {
+                            **line,
+                            "amount": Decimal(line["amount"]),
+                            "entities": [
+                                {**row, "amount": Decimal(row["amount"])}
+                                for row in line["entities"]
+                            ],
+                        }
+                        for line in lines
+                    ]
+                return {
+                    **period_header(
+                        company, params["scope"], params["period"], entities, close=close
+                    ),
+                    "lines": lines,
+                    "channels": sales_expenses["channels"],
+                    "expenses": sales_expenses["expenses"]
+                    if details
+                    else [
+                        {**expense, "subcategories": []} for expense in sales_expenses["expenses"]
+                    ],
+                }
     entity_ids = {str(entity.id) for entity in entities}
     start, end = period_bounds(company, params["period"])
     values: dict[str, dict[str, Decimal]] = {

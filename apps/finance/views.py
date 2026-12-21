@@ -8,6 +8,10 @@ from django.db.models import ProtectedError, QuerySet
 from django.http import FileResponse, Http404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import (
+    PermissionDenied,
+    ValidationError as DRFValidationError,
+)
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -33,6 +37,7 @@ from apps.finance.selectors import (
     list_cash_accounts,
     list_finance_scopes,
     list_subcategories,
+    period_header,
     recap_listing,
 )
 from apps.finance.serializers import (
@@ -41,6 +46,8 @@ from apps.finance.serializers import (
     BalanceSheetSerializer,
     CashAccountSerializer,
     CashFlowSerializer,
+    CloseCheckSerializer,
+    ClosePeriodSerializer,
     CogsQuerySerializer,
     CogsReportSerializer,
     CogsSalesQuerySerializer,
@@ -66,6 +73,9 @@ from apps.finance.serializers import (
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
+from apps.finance.services.period_close_checks import check_period_close
+from apps.finance.services.period_close_service import close_period, reopen_period
+from apps.finance.services.period_service import period_bounds
 from apps.finance.services.recap_service import (
     create_recap,
     delete_recap,
@@ -83,6 +93,7 @@ from apps.finance.services.shopee_order_upload_service import (
     list_held_orders,
     upload_orders,
 )
+from apps.finance.services.shopee_saldo_upload_service import upload_saldo
 from apps.finance.services.stock_report_service import StockReportService
 from apps.finance.services.subcategory_service import (
     create_subcategory,
@@ -91,7 +102,7 @@ from apps.finance.services.subcategory_service import (
 )
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.selectors import get_company_entity
-from core.models import Company
+from core.models import Company, UserProfile
 from core.permissions import (
     IsAdminRoleOrReadOnly,
     IsFinanceRoleOrReadOnly,
@@ -190,6 +201,11 @@ class ShopeeOrderUploadView(APIView):
 class ShopeeIncomeUploadView(ShopeeOrderUploadView):
     def upload(self, company: Company, channel: str, file: UploadedFile) -> dict[str, Any]:
         return upload_income(company, channel, file)
+
+
+class ShopeeSaldoUploadView(ShopeeOrderUploadView):
+    def upload(self, company: Company, channel: str, file: UploadedFile) -> dict[str, Any]:
+        return upload_saldo(company, channel, file)
 
 
 class ShopeeIncomeHoldsView(APIView):
@@ -446,6 +462,58 @@ class CashAccountViewSet(viewsets.ModelViewSet):
             )
 
 
+class CloseCheckView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        if request.user.profile.role not in (UserProfile.ROLE_ADMIN, UserProfile.ROLE_FINANCE):
+            raise PermissionDenied()
+        serializer = CloseCheckSerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        company = request.user.profile.company
+        entity = get_company_entity(company, data["scope"].partition(":")[2])
+        try:
+            period_bounds(company, data["period"])
+        except ValueError as error:
+            raise DRFValidationError({"period": "Period must have valid cutoff dates"}) from error
+        return Response(check_period_close(company, entity, data["period"]))
+
+
+class ClosePeriodView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def post(self, request: Request) -> Response:
+        serializer = ClosePeriodSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        company = request.user.profile.company
+        entity = get_company_entity(company, data["entity"])
+        balances = [(row["account"], row["amount"]) for row in data["statement_balances"]]
+        _, warnings = close_period(
+            entity, data["period"], request.user, balances, data["confirm_empty"]
+        )
+        return Response(
+            {
+                **period_header(company, f"entity:{entity.id}", data["period"], [entity]),
+                "warnings": warnings,
+            }
+        )
+
+
+class ReopenPeriodView(APIView):
+    permission_classes = [IsAdminRoleOrReadOnly]
+
+    def post(self, request: Request) -> Response:
+        serializer = OpeningsPeriodSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        entity = get_company_entity(
+            request.user.profile.company, serializer.validated_data["entity"]
+        )
+        reopen_period(entity, serializer.validated_data["period"])
+        return Response(status=status.HTTP_200_OK)
+
+
 class OpeningsViewSet(viewsets.ViewSet):
     permission_classes = [IsAdminRoleOrReadOnly]
 
@@ -535,16 +603,21 @@ class RecapViewSet(viewsets.ViewSet):
 
     def list(self, request: Request) -> Response:
         """GET /finance/recap/?scope=&period=[&date_from&date_to&account&category&subcategory&direction]"""
+        from apps.finance.recap_snapshots import frozen_recap_listing
+
         query = RecapQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
-        listing = recap_listing(request.user.profile.company, query.validated_data)
+        listing = frozen_recap_listing(request.user.profile.company, query.validated_data)
+        frozen = listing is not None
+        if listing is None:
+            listing = recap_listing(request.user.profile.company, query.validated_data)
         paginator = PageNumberPagination()
         page = paginator.paginate_queryset(listing.pop("rows"), request)
         row_serializer = (
             RecapRowSerializer if listing["opening"] is None else RecapBalanceRowSerializer
         )
-        serializer = row_serializer(page, many=True)
-        response = paginator.get_paginated_response(serializer.data)
+        rows = page if frozen else row_serializer(page, many=True).data
+        response = paginator.get_paginated_response(rows)
         response.data.update(listing)
         return response
 
