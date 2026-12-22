@@ -1,9 +1,8 @@
 from datetime import datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
 
 from apps.finance.financial_position_sales import financial_position_sales
 from apps.finance.financial_position_selectors import (
@@ -22,10 +21,186 @@ from apps.finance.models import (
     RecapTransaction,
 )
 from apps.finance.report_selectors import pnl_report
-from apps.finance.selectors import period_header, resolve_scope
+from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
+from apps.finance.services.intercompany_service import intercompany_fifo_balances
 from apps.finance.services.period_service import period_bounds, period_for
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
+
+
+def consolidated_position(
+    company: Company, params: dict[str, Any], entities: list[BusinessEntity]
+) -> dict[str, Any]:
+    closes = {
+        str(getattr(close, "business_entity_id")): close
+        for close in PeriodClose.objects.filter(
+            company=company,
+            business_entity__in=entities,
+            period=params["period"],
+            status=PeriodClose.Status.CLOSED,
+            is_opening=False,
+        )
+    }
+    live = [
+        entity
+        for entity in entities
+        if not (
+            str(entity.pk) in closes
+            and isinstance(closes[str(entity.pk)].snapshot.get("financial_position"), dict)
+        )
+    ]
+    start, end = period_bounds(company, params["period"])
+    prior: dict[str, list[PeriodClose]] = {}
+    for close in PeriodClose.objects.filter(
+        company=company,
+        business_entity__in=live,
+        period__lt=params["period"],
+        status=PeriodClose.Status.CLOSED,
+    ).order_by("-period"):
+        prior.setdefault(str(getattr(close, "business_entity_id")), []).append(close)
+    adjustments = financial_position_adjustments(company, live, start, end) if live else []
+    live_pnl = (
+        pnl_report(company, params, details=False, round_lines=False, _entities=live)
+        if live
+        else {"lines": []}
+    )
+    profits = next(
+        (line["entities"] for line in live_pnl["lines"] if line["key"] == "net_profit"), []
+    )
+    fifo = (
+        intercompany_fifo_balances(
+            company,
+            params["period"],
+            {
+                str(entity.pk): prior[str(entity.pk)][0].period if prior.get(str(entity.pk)) else ""
+                for entity in live
+            },
+        )
+        if live
+        else {}
+    )
+    reports = [
+        financial_position_report(
+            company,
+            {**params, "scope": f"entity:{entity.pk}"},
+            exact=True,
+            _entity=entity,
+            _close=closes.get(str(entity.pk)),
+            _context={
+                "previous": next(
+                    (
+                        close
+                        for close in prior.get(str(entity.pk), [])
+                        if close.period == start.strftime("%Y-%m")
+                    ),
+                    None,
+                ),
+                "baseline": next(iter(prior.get(str(entity.pk), [])), None),
+                "adjustments": [row for row in adjustments if row["entity_id"] == str(entity.pk)],
+                "net_profit": next(
+                    (row["amount"] for row in profits if row["entity"] == str(entity.pk)),
+                    Decimal(0),
+                ),
+                "fifo_amounts": fifo.get(str(entity.pk), (Decimal(0),) * 4),
+            },
+        )
+        for entity in entities
+    ]
+
+    def total(values: list[str | None]) -> str | None:
+        if any(value is None for value in values):
+            return None
+        return str(
+            sum((Decimal(value) for value in values if value is not None), Decimal(0)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+
+    def grouped(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for entity, row in zip(entities, rows, strict=True):
+            groups.setdefault(str(getattr(entity, "brand_id")), []).append(row)
+        return [
+            {
+                "brand": brand,
+                **{key: total([row[key] for row in members]) for key in keys},
+                "entities": members,
+            }
+            for brand, members in groups.items()
+        ]
+
+    result = period_header(company, params["scope"], params["period"], entities)
+    for section in ("assets", "liabilities_equity"):
+        result[section] = []
+        lines = {line["key"]: line for report in reports for line in report.get(section, [])}
+        for line in lines.values():
+            matching = [
+                next(
+                    (item for item in report.get(section, []) if item["key"] == line["key"]),
+                    {"amount": None},
+                )
+                for report in reports
+            ]
+            line_rows: list[dict[str, Any]] = [
+                {
+                    "entity": str(entity.pk),
+                    "amount": item["amount"],
+                    **({"rows": item["rows"]} if "rows" in item else {}),
+                }
+                for entity, item in zip(entities, matching, strict=True)
+            ]
+            aggregate = {
+                **line,
+                "amount": total([row["amount"] for row in line_rows]),
+                "entities": line_rows,
+            }
+            if "rows" in line:
+                aggregate["rows"] = [
+                    {**item, "entity": row["entity"], "amount": total([item["amount"]])}
+                    for row in line_rows
+                    for item in row.get("rows", [])
+                ]
+            if params["scope"] == "company":
+                aggregate["brands"] = grouped(line_rows, ("amount",))
+            for row in line_rows:
+                row["amount"] = total([row["amount"]])
+                for item in row.get("rows", []):
+                    item["amount"] = total([item["amount"]])
+            result[section].append(aggregate)
+    keys = ("opening", "net_profit", "adjustment_inventory", "closing")
+    rows = [
+        {"entity": str(entity.pk), **{key: report.get("re_statement", {}).get(key) for key in keys}}
+        for entity, report in zip(entities, reports, strict=True)
+    ]
+    statement: dict[str, Any] = {key: total([row[key] for row in rows]) for key in keys}
+    statement["entities"] = rows
+    if params["scope"] == "company":
+        statement["brands"] = grouped(rows, keys)
+    for row in rows:
+        for key in keys:
+            row[key] = total([row[key]])
+    result["re_statement"] = statement
+    result["ledger_blocks"] = []
+    blocks = {
+        block["block"]: block for report in reports for block in report.get("ledger_blocks", [])
+    }
+    for block in blocks.values():
+        result["ledger_blocks"].append(
+            {
+                "block": block["block"],
+                **{
+                    direction: [
+                        {**row, "entity": str(entity.pk), "amount": total([row["amount"]])}
+                        for entity, report in zip(entities, reports, strict=True)
+                        for source in report.get("ledger_blocks", [])
+                        if source["block"] == block["block"]
+                        for row in source.get(direction, [])
+                    ]
+                    for direction in ("in", "out")
+                },
+            }
+        )
+    return result
 
 
 def financial_position_cash(
@@ -94,30 +269,117 @@ def financial_position_cash(
 
 
 def financial_position_report(
-    company: Company, params: dict[str, Any], *, snapshot: dict[str, Any] | None = None
+    company: Company,
+    params: dict[str, Any],
+    *,
+    snapshot: dict[str, Any] | None = None,
+    exact: bool = False,
+    net_profit: Decimal | None = None,
+    _entity: BusinessEntity | None = None,
+    _close: PeriodClose | None = None,
+    _context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    entities = list(resolve_scope(company, params["scope"]))
+    entities = list(resolve_scope(company, params["scope"])) if _entity is None else [_entity]
     if not params["scope"].startswith("entity:"):
-        raise ValidationError({"code": "entity_scope_required"})
+        return consolidated_position(company, params, entities)
     entity = entities[0]
-    header = period_header(company, params["scope"], params["period"], entities)
-    frozen = frozen_financial_position(company, entity, params["period"])
+    header = (
+        period_header(company, params["scope"], params["period"], entities)
+        if _entity is None
+        else {}
+    )
+    frozen = (
+        frozen_financial_position(company, entity, params["period"])
+        if _entity is None
+        else (_close.snapshot.get("financial_position") if _close else None)
+    )
     if frozen is not None:
+        if exact:
+            close = (
+                closed_entity_period(company, entity, params["period"])
+                if _entity is None
+                else _close
+            )
+            if close:
+                exact_frozen = close.snapshot.get("financial_position_exact")
+                if exact_frozen:
+                    frozen = exact_frozen
+                else:
+                    # Older snapshots retain exact balances only for these top-level fields.
+                    frozen = dict(frozen)
+                    for section in ("assets", "liabilities_equity"):
+                        frozen[section] = [
+                            {**line, "amount": close.snapshot[line["key"]]}
+                            if line["key"] in close.snapshot
+                            and line["key"] not in ("loans", "capital")
+                            else line
+                            for line in frozen.get(section, [])
+                        ]
+                    for frozen_line in frozen["liabilities_equity"]:
+                        if frozen_line["key"] in ("loans", "capital") and isinstance(
+                            close.snapshot.get(frozen_line["key"]), list
+                        ):
+                            frozen_line["amount"] = str(
+                                sum(
+                                    (
+                                        Decimal(row["amount"])
+                                        for row in close.snapshot[frozen_line["key"]]
+                                    ),
+                                    Decimal(0),
+                                )
+                            )
+                    try:
+                        exact_total = (
+                            Decimal(close.snapshot["other_payable"])
+                            + Decimal(close.snapshot["retained_earnings"])
+                            + sum(
+                                (Decimal(row["amount"]) for row in close.snapshot["loans"]),
+                                Decimal(0),
+                            )
+                            + sum(
+                                (Decimal(row["amount"]) for row in close.snapshot["capital"]),
+                                Decimal(0),
+                            )
+                        )
+                    except (KeyError, TypeError, InvalidOperation):
+                        pass
+                    else:
+                        for frozen_line in frozen["liabilities_equity"]:
+                            if frozen_line["key"] == "total":
+                                frozen_line["amount"] = str(exact_total)
         return {
             **{
-                key: frozen[key]
+                key: frozen.get(key, {} if key == "re_statement" else [])
                 for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
             },
             **header,
         }
     start, end = period_bounds(company, params["period"])
-    previous = PeriodClose.objects.filter(
-        company=company,
-        business_entity=entity,
-        period=start.strftime("%Y-%m"),
-        status=PeriodClose.Status.CLOSED,
-    ).first()
+    previous = (
+        _context["previous"]
+        if _context is not None
+        else PeriodClose.objects.filter(
+            company=company,
+            business_entity=entity,
+            period=start.strftime("%Y-%m"),
+            status=PeriodClose.Status.CLOSED,
+        ).first()
+    )
     previous_snapshot = previous.snapshot if previous else {}
+    balance_baseline = (
+        _context["baseline"]
+        if _context is not None
+        else (
+            PeriodClose.objects.filter(
+                company=company,
+                business_entity=entity,
+                period__lt=params["period"],
+                status=PeriodClose.Status.CLOSED,
+            )
+            .order_by("-period")
+            .first()
+        )
+    )
     cash, cash_rows = financial_position_cash(company, entity, previous, start, end)
     current = params["period"] == period_for(company, timezone.now())
     # shortcut: historical stock cutoffs unavailable, upgrade when period snapshots exist
@@ -126,10 +388,29 @@ def financial_position_report(
         stock.update(financial_position_stock(company, entity))
     inventory = stock["inventory"]
     upcoming_inventory = stock["upcoming_inventory"]
-    adjustments = financial_position_adjustments(company, entities, start, end)
+    adjustments = (
+        _context["adjustments"]
+        if _context is not None
+        else financial_position_adjustments(company, entities, start, end)
+    )
     stock_rows = financial_position_stock_rows(
         company, entity, start, end, include_receipts=current
     )
+    fifo_amounts = (
+        _context["fifo_amounts"]
+        if _context is not None
+        else intercompany_fifo_balances(
+            company,
+            params["period"],
+            {str(entity.pk): balance_baseline.period if balance_baseline else ""},
+        ).get(str(entity.pk), (Decimal(0),) * 4)
+    )
+    receivable_delta, payable_delta, receivable_balance, payable_balance = fifo_amounts
+    for amount in (payable_delta, -receivable_delta):
+        if amount:
+            stock_rows["Inventory"].append(
+                {"timestamp": end, "label": "Stock transfer", "amount": amount}
+            )
     for block, stock_block_rows in stock_rows.items():
         stock_block_rows.extend(
             {"timestamp": row["timestamp"], "label": row["label"], "amount": row["amount"]}
@@ -138,11 +419,17 @@ def financial_position_report(
         )
         stock_block_rows.sort(key=lambda row: (row["timestamp"] or end, row["label"]))
     adjustment = sum((row["amount"] for row in adjustments), Decimal("0"))
-    net_profit = Decimal(
-        next(
-            row["amount"]
-            for row in pnl_report(company, params, details=False, round_lines=False)["lines"]
-            if row["key"] == "net_profit"
+    net_profit = (
+        Decimal(_context["net_profit"])
+        if _context is not None
+        else net_profit
+        if net_profit is not None
+        else Decimal(
+            next(
+                row["amount"]
+                for row in pnl_report(company, params, details=False, round_lines=False)["lines"]
+                if row["key"] == "net_profit"
+            )
         )
     )
     opening_re = Decimal(previous_snapshot.get("retained_earnings", "0"))
@@ -157,6 +444,13 @@ def financial_position_report(
             "other_payable",
         )
     }
+    baseline_snapshot = balance_baseline.snapshot if balance_baseline else {}
+    amounts["other_receivable"] = (
+        Decimal(baseline_snapshot.get("other_receivable", "0")) + receivable_balance
+    )
+    amounts["other_payable"] = (
+        Decimal(baseline_snapshot.get("other_payable", "0")) + payable_balance
+    )
     sales_rows = financial_position_sales(company, entity, start, end)
     amounts["sales_receivable"] += sum((row["amount"] for row in sales_rows), Decimal("0"))
     groups: dict[str, dict[str, dict[str, Any]]] = {"loans": {}, "capital": {}}
@@ -201,6 +495,8 @@ def financial_position_report(
             group["amount"] += signed
 
     def money(value: Decimal | None) -> str | None:
+        if exact:
+            return str(value) if value is not None else None
         return (
             str(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)) if value is not None else None
         )

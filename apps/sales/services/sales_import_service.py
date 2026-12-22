@@ -255,7 +255,7 @@ class SalesImportService:
         # Refresh created_items with select_related so .product_variant.pk doesn't hit DB per item
         created_items_with_pv = list(
             SalesOrderItem.objects.filter(id__in=[it.pk for it in created_items]).select_related(
-                "product_variant"
+                "product_variant", "sales_order"
             )
         )
         # Rebuild item_order_numbers to match the refreshed order (bulk_create preserves insertion order)
@@ -271,7 +271,9 @@ class SalesImportService:
             if is_stock_affecting:
                 item_cogs_total = Decimal("0")
                 try:
-                    details = cogs_service.consume_fifo(item, warehouse.id)
+                    details = cogs_service.consume_fifo(
+                        item, warehouse.id, item.sales_order.confirmed_date
+                    )
                     item_cogs_total = sum((d.total_cogs for d in details), Decimal("0"))
                 except ValidationError:
                     fifo_shortage_warnings += 1

@@ -28,6 +28,239 @@ def _money(amount: Decimal) -> str:
     return str(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def consolidated_pnl(
+    company: Company,
+    params: dict[str, Any],
+    entities: list[BusinessEntity],
+    *,
+    details: bool,
+    round_lines: bool,
+) -> dict[str, Any]:
+    closes = {
+        str(getattr(close, "business_entity_id")): close
+        for close in PeriodClose.objects.filter(
+            company=company,
+            business_entity__in=entities,
+            period=params["period"],
+            status=PeriodClose.Status.CLOSED,
+            is_opening=False,
+        )
+    }
+    frozen = {}
+    for entity in entities:
+        close = closes.get(str(entity.pk))
+        if close:
+            statement = close.snapshot.get("income_statement_exact") or close.snapshot.get(
+                "income_statement"
+            )
+            sales = close.snapshot.get("sales_expenses_exact") or close.snapshot.get(
+                "sales_expenses"
+            )
+            if isinstance(statement, dict) and isinstance(sales, dict):
+                exact_lines = {
+                    line["key"]: line["amount"]
+                    for line in close.snapshot.get("income_statement_exact", {}).get("lines", [])
+                    if "key" in line and "amount" in line
+                }
+                expense_keys = {label: key for key, label in EXPENSES}
+                frozen[str(entity.pk)] = {
+                    "lines": statement.get("lines", []),
+                    "channels": sales.get("channels", []),
+                    "expenses": [
+                        {
+                            **expense,
+                            "total": exact_lines.get(
+                                expense_keys.get(expense.get("category")), expense["total"]
+                            ),
+                        }
+                        for expense in sales.get("expenses", [])
+                    ],
+                }
+    live = [entity for entity in entities if str(entity.pk) not in frozen]
+    live_report = pnl_report(company, params, details=details, round_lines=False, _entities=live)
+    reports = []
+    for entity in entities:
+        entity_id = str(entity.pk)
+        if entity_id in frozen:
+            reports.append(frozen[entity_id])
+            continue
+        lines = [
+            {
+                **line,
+                "amount": next(
+                    row["amount"] for row in line["entities"] if row["entity"] == entity_id
+                ),
+            }
+            for line in live_report["lines"]
+        ]
+        expenses = []
+        for index, expense in enumerate(live_report["expenses"]):
+            subs = []
+            for sub in expense["subcategories"]:
+                sub_rows = [row for row in sub["rows"] if row["entity"] == entity_id]
+                if sub_rows:
+                    subs.append(
+                        {
+                            **sub,
+                            "rows": sub_rows,
+                            "total": sum((Decimal(row["amount"]) for row in sub_rows), ZERO),
+                        }
+                    )
+            amount = next(line["amount"] for line in lines if line["key"] == EXPENSES[index][0])
+            expenses.append({**expense, "total": amount, "subcategories": subs})
+        reports.append(
+            {
+                "lines": lines,
+                "expenses": expenses,
+                "channels": [
+                    card for card in live_report["channels"] if card["entity"] == entity_id
+                ],
+            }
+        )
+
+    def money(value: Decimal) -> str | Decimal:
+        return _money(value) if round_lines else value
+
+    result: dict[str, Any] = {
+        **period_header(company, params["scope"], params["period"], entities),
+        "lines": [],
+        "channels": [],
+        "expenses": [],
+    }
+    for line in live_report["lines"]:
+        rows: list[dict[str, Any]] = [
+            {
+                "entity": str(entity.pk),
+                "amount": next(
+                    (
+                        Decimal(item["amount"])
+                        for item in report.get("lines", [])
+                        if item.get("key") == line["key"]
+                    ),
+                    None,
+                ),
+            }
+            for entity, report in zip(entities, reports, strict=True)
+        ]
+        aggregate: dict[str, Any] = {
+            "key": line["key"],
+            "label": line["label"],
+            "amount": None
+            if any(row["amount"] is None for row in rows)
+            else money(sum((row["amount"] for row in rows), ZERO)),
+        }
+        if params["scope"] == "company":
+            brands: dict[str, list[dict[str, Any]]] = {}
+            for entity, row in zip(entities, rows, strict=True):
+                brands.setdefault(str(getattr(entity, "brand_id")), []).append(row)
+            aggregate["brands"] = [
+                {
+                    "brand": brand,
+                    "amount": None
+                    if any(row["amount"] is None for row in members)
+                    else money(sum((row["amount"] for row in members), ZERO)),
+                    "entities": members,
+                }
+                for brand, members in brands.items()
+            ]
+        for row in rows:
+            if row["amount"] is not None:
+                row["amount"] = money(row["amount"])
+        aggregate["entities"] = rows
+        result["lines"].append(aggregate)
+    for report in reports:
+        for card in report["channels"]:
+            card = dict(card)
+            for key in ("gross", "refunds", "seller_vouchers", "pph22", "return_cost", "net"):
+                card[key] = _money(Decimal(card[key]))
+            fee = card["marketplace_fee"]
+            card["marketplace_fee"] = {
+                "total": _money(Decimal(fee["total"])),
+                "items": [
+                    {**item, "amount": _money(Decimal(item["amount"]))} for item in fee["items"]
+                ],
+            }
+            result["channels"].append(card)
+    if details:
+        channel_entities = [
+            {
+                "entity": str(entity.pk),
+                "channels": [
+                    card for card in result["channels"] if card["entity"] == str(entity.pk)
+                ],
+            }
+            for entity in entities
+        ]
+        result["channels_by_entity"] = channel_entities
+        if params["scope"] == "company":
+            channel_brands: dict[str, list[dict[str, Any]]] = {}
+            for entity, row in zip(entities, channel_entities, strict=True):
+                channel_brands.setdefault(str(getattr(entity, "brand_id")), []).append(row)
+            result["channels_by_brand"] = [
+                {"brand": brand, "entities": members} for brand, members in channel_brands.items()
+            ]
+    for expense in live_report["expenses"]:
+        entries = [
+            next(
+                (
+                    entry
+                    for entry in report.get("expenses", [])
+                    if entry.get("category") == expense["category"]
+                ),
+                {"category": expense["category"], "total": "0", "subcategories": []},
+            )
+            for report in reports
+        ]
+        subcategories: dict[tuple[str | None, str], dict[str, Any]] = {}
+        for entry in entries:
+            for sub in entry["subcategories"]:
+                sub_key = (sub.get("id"), sub["name"])
+                target = subcategories.setdefault(sub_key, {**sub, "total": ZERO, "rows": []})
+                target["total"] += Decimal(sub["total"])
+                target["rows"].extend(
+                    {**row, "amount": _money(Decimal(row["amount"]))} for row in sub["rows"]
+                )
+        expense_rows = [
+            {
+                "entity": str(entity.pk),
+                "total": _money(Decimal(entry["total"])),
+                "subcategories": [
+                    {
+                        **sub,
+                        "total": _money(Decimal(sub["total"])),
+                        "rows": [
+                            {**row, "amount": _money(Decimal(row["amount"]))} for row in sub["rows"]
+                        ],
+                    }
+                    for sub in entry["subcategories"]
+                ],
+            }
+            for entity, entry in zip(entities, entries, strict=True)
+        ]
+        output_expense = {
+            "category": expense["category"],
+            "total": _money(sum((Decimal(entry["total"]) for entry in entries), ZERO)),
+            "entities": expense_rows,
+            "subcategories": [
+                {**sub, "total": _money(sub["total"])} for sub in subcategories.values()
+            ],
+        }
+        if params["scope"] == "company":
+            brand_indexes: dict[str, list[int]] = {}
+            for position, entity in enumerate(entities):
+                brand_indexes.setdefault(str(getattr(entity, "brand_id")), []).append(position)
+            output_expense["brands"] = [
+                {
+                    "brand": brand,
+                    "total": _money(sum((Decimal(entries[i]["total"]) for i in indexes), ZERO)),
+                    "entities": [expense_rows[i] for i in indexes],
+                }
+                for brand, indexes in brand_indexes.items()
+            ]
+        result["expenses"].append(output_expense)
+    return result
+
+
 def confirmed_sale_cogs(item: SalesOrderItem, returned_cogs: Decimal | None) -> Decimal:
     if item.sales_order.cancelled_date:
         return sum(
@@ -219,15 +452,26 @@ def sales_postings(
 
 
 def pnl_report(
-    company: Company, params: dict[str, Any], *, details: bool, round_lines: bool = True
+    company: Company,
+    params: dict[str, Any],
+    *,
+    details: bool,
+    round_lines: bool = True,
+    _entities: list[BusinessEntity] | None = None,
 ) -> dict[str, Any]:
-    entities = list(resolve_scope(company, params["scope"]))
-    if params["scope"].startswith("entity:") and len(entities) == 1:
+    entities = list(resolve_scope(company, params["scope"])) if _entities is None else _entities
+    if _entities is None and not params["scope"].startswith("entity:"):
+        return consolidated_pnl(company, params, entities, details=details, round_lines=round_lines)
+    if _entities is None and params["scope"].startswith("entity:") and len(entities) == 1:
         close = closed_entity_period(company, entities[0], params["period"])
         if close:
             key = "income_statement" if round_lines else "income_statement_exact"
             statement = close.snapshot.get(key)
-            sales_expenses = close.snapshot.get("sales_expenses")
+            if not round_lines and not isinstance(statement, dict):
+                statement = close.snapshot.get("income_statement")
+            sales_expenses = close.snapshot.get(
+                "sales_expenses_exact" if not round_lines else "sales_expenses"
+            ) or close.snapshot.get("sales_expenses")
             if isinstance(statement, dict) and isinstance(sales_expenses, dict):
                 lines = statement["lines"]
                 if not round_lines:
@@ -255,6 +499,10 @@ def pnl_report(
                     ],
                 }
     entity_ids = {str(entity.id) for entity in entities}
+
+    def money(value: Decimal) -> str:
+        return _money(value) if round_lines else str(value)
+
     start, end = period_bounds(company, params["period"])
     values: dict[str, dict[str, Decimal]] = {
         str(entity.id): defaultdict(Decimal) for entity in entities
@@ -419,7 +667,7 @@ def pnl_report(
                     "entity": entity,
                     "date": row.occurred_at.isoformat(),
                     "label": row.label,
-                    "amount": _money(amount),
+                    "amount": money(amount),
                 }
             )
 
@@ -438,17 +686,17 @@ def pnl_report(
             {
                 **{key: card[key] for key in ("channel", "entity")},
                 **{
-                    key: _money(card[key])
+                    key: money(card[key])
                     for key in ("gross", "refunds", "seller_vouchers", "pph22", "return_cost")
                 },
                 "marketplace_fee": {
-                    "total": _money(card["marketplace_fee"]),
+                    "total": money(card["marketplace_fee"]),
                     "items": [
-                        {"name": name, "amount": _money(amount)}
+                        {"name": name, "amount": money(amount)}
                         for name, amount in card["fee_items"].items()
                     ],
                 },
-                "net": _money(net),
+                "net": money(net),
             }
         )
     for entity_values in values.values():
@@ -470,7 +718,11 @@ def pnl_report(
         ("net_profit", "Net Profit"),
     ]
     return {
-        **period_header(company, params["scope"], params["period"], entities),
+        **(
+            period_header(company, params["scope"], params["period"], entities)
+            if _entities is None
+            else {}
+        ),
         "lines": [
             {
                 "key": key,
@@ -491,9 +743,9 @@ def pnl_report(
         "expenses": [
             {
                 "category": expense["category"],
-                "total": _money(expense["total"]),
+                "total": money(expense["total"]),
                 "subcategories": [
-                    {**sub, "total": _money(sub["total"])}
+                    {**sub, "total": money(sub["total"])}
                     for sub in expense["subcategories"].values()
                 ],
             }

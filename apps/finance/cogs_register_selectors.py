@@ -12,10 +12,15 @@ from apps.finance.report_selectors import (
     sales_opening_ends,
     sales_postings,
 )
-from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
+from apps.finance.selectors import (
+    closed_entity_period,
+    filter_scoped_entity,
+    period_header,
+    resolve_scope,
+)
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.inventory.models import StockMovement
-from apps.marketplace.models import BusinessEntity, MarketplaceConnection
+from apps.marketplace.models import MarketplaceConnection
 from apps.sales.models import SalesOrder, SalesOrderItem
 from core.models import Company
 from core.selectors import get_or_not_found
@@ -57,15 +62,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     header = period_header(
         company, params["scope"], params["period"], entities, close=close, close_checked=True
     )
-    if params.get("entity"):
-        entities = [
-            get_or_not_found(
-                BusinessEntity.objects.filter(id__in=[entity.id for entity in entities]),
-                "Entity not found",
-                id=params["entity"],
-                company=company,
-            )
-        ]
+    entities = filter_scoped_entity(company, entities, params.get("entity"))
     start, end = period_bounds(company, params["period"])
     channel = params.get("channel")
     if channel and channel not in SalesOrder.SourcePlatform.values:
@@ -84,17 +81,27 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         "refunds",
     )
     totals = {key: Decimal(0) for key in keys}
-    frozen = None
-    if params["scope"].startswith("entity:") and len(entities) == 1:
-        frozen = close.snapshot.get("cogs_sales") if close else None
-    postings = (
-        frozen["summaries"].items()
-        if frozen is not None
-        else (
-            (channel_id, posting)
-            for (_, channel_id), posting in sales_postings(company, entities, start, end).items()
-        )
+    closes = PeriodClose.objects.filter(
+        company=company,
+        business_entity__in=entities,
+        period=params["period"],
+        status=PeriodClose.Status.CLOSED,
+        is_opening=False,
     )
+    frozen = {
+        str(item.business_entity.pk): item.snapshot["cogs_sales"]
+        for item in closes.select_related("business_entity")
+        if "cogs_sales" in item.snapshot
+    }
+    live_entities = [entity for entity in entities if str(entity.id) not in frozen]
+    postings = [
+        (channel_id, posting)
+        for snapshot in frozen.values()
+        for channel_id, posting in snapshot["summaries"].items()
+    ] + [
+        (channel_id, posting)
+        for (_, channel_id), posting in sales_postings(company, live_entities, start, end).items()
+    ]
     for channel_id, posting in postings:
         if not channel or channel_id == str(channel):
             for key in keys:
@@ -118,10 +125,17 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         ),
         Decimal(0),
     )
-    if frozen is not None:
-        frozen_rows = _frozen_rows(frozen["rows"], "confirmed", params)
-        if channel:
-            frozen_rows = [row for row in frozen_rows if row["channel"] == str(channel)]
+    frozen_rows = [
+        row
+        for snapshot in frozen.values()
+        for row in _frozen_rows(snapshot["rows"], "confirmed", params)
+    ]
+    if channel:
+        frozen_rows = [row for row in frozen_rows if row["channel"] == str(channel)]
+    if not live_entities:
+        frozen_rows.sort(
+            key=lambda row: (datetime.fromisoformat(row["confirmed"]), row["id"]), reverse=True
+        )
         return {
             **header,
             "summary": {key: _money(value) for key, value in totals.items()},
@@ -130,7 +144,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     rows = (
         SalesOrderItem.objects.filter(
             company=company,
-            business_entity__in=entities,
+            business_entity__in=live_entities,
             sales_order__confirmed_date__gt=start,
             sales_order__confirmed_date__lte=end,
         )
@@ -138,7 +152,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         .prefetch_related("cogs_details")
         .annotate(returned_cogs=Sum("salesreturnitem__reversed_cogs_total"))
     )
-    for entity_id, opening_end in sales_opening_ends(company, entities).items():
+    for entity_id, opening_end in sales_opening_ends(company, live_entities).items():
         rows = rows.exclude(
             Q(business_entity_id=entity_id) & Q(sales_order__confirmed_date__lte=opening_end)
         )
@@ -151,10 +165,27 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     if params.get("sku"):
         rows = rows.filter(product_variant__sku_variant_code__icontains=params["sku"])
     rows = _dates(rows, "sales_order__confirmed_date", params)
+    if not frozen_rows:
+        return {
+            **header,
+            "summary": {key: _money(value) for key, value in totals.items()},
+            "rows": rows.order_by("-sales_order__confirmed_date", "-id"),
+        }
+    statuses = {item["entity"]: item["status"] for item in header["statuses"]}
+    combined = frozen_rows + cogs_sales_rows(rows, statuses)
+    combined.sort(
+        key=lambda row: (
+            datetime.fromisoformat(row["confirmed"])
+            if isinstance(row["confirmed"], str)
+            else row["confirmed"],
+            row["id"],
+        ),
+        reverse=True,
+    )
     return {
         **header,
         "summary": {key: _money(value) for key, value in totals.items()},
-        "rows": rows.order_by("-sales_order__confirmed_date", "-id"),
+        "rows": combined,
     }
 
 
@@ -234,10 +265,21 @@ def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, 
         company, params["scope"], params["period"], entities, close=close, close_checked=True
     )
     statuses = {status["entity"]: status["status"] for status in header["statuses"]}
-    if params["scope"].startswith("entity:") and len(entities) == 1:
-        frozen = close.snapshot.get("cogs_endorse") if close else None
-        if frozen is not None:
-            return {**header, "rows": _frozen_rows(frozen["rows"], "date", params)}
+    entities = filter_scoped_entity(company, entities, params.get("entity"))
+    selected_entities = {str(entity.id) for entity in entities}
+    closes = PeriodClose.objects.filter(
+        company=company,
+        business_entity__in=entities,
+        period=params["period"],
+        status=PeriodClose.Status.CLOSED,
+        is_opening=False,
+    )
+    frozen = {
+        str(item.business_entity.pk): item.snapshot["cogs_endorse"]
+        for item in closes.select_related("business_entity")
+        if "cogs_endorse" in item.snapshot
+    }
+    selected_entities -= frozen.keys()
     start, end = period_bounds(company, params["period"])
     movements = (
         StockMovement.objects.filter(
@@ -252,11 +294,15 @@ def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, 
     if params.get("sku"):
         movements = movements.filter(product_variant__sku_variant_code__icontains=params["sku"])
     movements = _dates(movements, "cdate", params)
-    rows = []
+    rows = [
+        row
+        for snapshot in frozen.values()
+        for row in _frozen_rows(snapshot["rows"], "date", params)
+    ]
     for movement in movements:
         for valuation in movement.valuation_by_entity:
             entity = valuation["entity_id"]
-            if entity in statuses:
+            if entity in selected_entities:
                 rows.append(
                     {
                         "id": f"{movement.id}:{entity}",
@@ -270,4 +316,11 @@ def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, 
                         "status": statuses[entity],
                     }
                 )
+    rows.sort(
+        key=lambda row: (
+            datetime.fromisoformat(row["date"]) if isinstance(row["date"], str) else row["date"],
+            row["id"],
+        ),
+        reverse=True,
+    )
     return {**header, "rows": rows}

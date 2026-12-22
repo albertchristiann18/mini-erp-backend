@@ -1,8 +1,11 @@
+from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
+from apps.finance.services.intercompany_service import record_intercompany_fifo
 from apps.inventory.models import ProductCogs
 from apps.sales.models import SalesOrderCogsDetail, SalesOrderItem
 
@@ -10,7 +13,10 @@ from apps.sales.models import SalesOrderCogsDetail, SalesOrderItem
 class CogsConsumptionService:
     @transaction.atomic
     def consume_fifo(
-        self, sales_order_item: SalesOrderItem, warehouse_id: object
+        self,
+        sales_order_item: SalesOrderItem,
+        warehouse_id: object,
+        occurred_at: datetime | None = None,
     ) -> list[SalesOrderCogsDetail]:
         """
         Consume FIFO layers for a sales order item.
@@ -67,6 +73,13 @@ class CogsConsumptionService:
             remaining_to_consume -= consume_qty
 
         SalesOrderCogsDetail.objects.bulk_create(details, batch_size=100)
+        costs_by_owner = {}
+        for detail in details:
+            owner_id = getattr(detail.product_cogs, "buying_entity_id")
+            costs_by_owner[owner_id] = (
+                costs_by_owner.get(owner_id, Decimal("0")) + detail.total_cogs
+            )
+        record_intercompany_fifo(sales_order_item, occurred_at, costs_by_owner)
 
         # Calculate weighted average cogs_per_unit
         if qty_needed > 0:
@@ -87,15 +100,24 @@ class CogsConsumptionService:
         layer.save(update_fields=["remaining_qty", "remaining_cost", "udate"])
 
     @transaction.atomic
-    def reverse_fifo(self, sales_order_item: SalesOrderItem) -> None:
+    def reverse_fifo(
+        self, sales_order_item: SalesOrderItem, occurred_at: datetime | None = None
+    ) -> None:
         """
         Reverse COGS consumption (for cancellation/return).
         Restores quantity back to ProductCogs layers and deletes detail records.
         """
         cogs_details = list(sales_order_item.cogs_details.select_related("product_cogs").all())
 
+        costs_by_owner = {}
         for detail in cogs_details:
             self._restore_layer_cost(detail, detail.quantity_consumed, detail.total_cogs)
+            owner_id = getattr(detail.product_cogs, "buying_entity_id")
+            costs_by_owner[owner_id] = (
+                costs_by_owner.get(owner_id, Decimal("0")) - detail.total_cogs
+            )
+
+        record_intercompany_fifo(sales_order_item, occurred_at or timezone.now(), costs_by_owner)
 
         SalesOrderCogsDetail.objects.filter(sales_order_item=sales_order_item).delete()
 
@@ -104,7 +126,9 @@ class CogsConsumptionService:
         sales_order_item.save(update_fields=["actual_cogs_per_unit", "actual_cogs_total", "udate"])
 
     @transaction.atomic
-    def partial_reverse_fifo(self, sales_order_item: SalesOrderItem, return_qty: int) -> Decimal:
+    def partial_reverse_fifo(
+        self, sales_order_item: SalesOrderItem, return_qty: int, occurred_at: datetime | None = None
+    ) -> Decimal:
         """
         Partially reverse COGS consumption for returns.
         Returns the total reversed COGS amount.
@@ -118,6 +142,7 @@ class CogsConsumptionService:
 
         remaining_to_reverse = return_qty
         total_reversed_cogs = Decimal("0")
+        costs_by_owner = {}
 
         for detail in cogs_details:
             if remaining_to_reverse <= 0:
@@ -131,6 +156,8 @@ class CogsConsumptionService:
             reversed_cost = detail.total_cogs - retained_cost
             self._restore_layer_cost(detail, reverse_qty, reversed_cost)
             total_reversed_cogs += reversed_cost
+            owner_id = getattr(detail.product_cogs, "buying_entity_id")
+            costs_by_owner[owner_id] = costs_by_owner.get(owner_id, Decimal("0")) - reversed_cost
 
             if reverse_qty == detail.quantity_consumed:
                 detail.delete()
@@ -140,6 +167,8 @@ class CogsConsumptionService:
                 detail.save(update_fields=["quantity_consumed", "total_cogs", "udate"])
 
             remaining_to_reverse -= reverse_qty
+
+        record_intercompany_fifo(sales_order_item, occurred_at or timezone.now(), costs_by_owner)
 
         # Recalculate item COGS
         remaining_details = sales_order_item.cogs_details.all()

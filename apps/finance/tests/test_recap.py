@@ -81,6 +81,21 @@ class RecapBase(APITestCase):
 
 
 class RecapWriteTest(RecapBase):
+    def test_company_entity_filter_returns_owned_rows_and_rejects_outside_scope(self) -> None:
+        other = BusinessEntityFactory(company=self.company)
+        account = CashAccountFactory(company=self.company, business_entity=other)
+        self.row(occurred_at=at(10))
+        selected = self.row(cash_account=account, occurred_at=at(11))
+        response = self.client.get(self.list_url(scope="company", entity=str(other.id)))
+        self.assertEqual(response.data["scope"], "company")
+        self.assertEqual([row["id"] for row in response.data["results"]], [str(selected.id)])
+        self.assertEqual(response.data["results"][0]["entity"], str(other.id))
+        self.assertEqual(self.client.get(self.list_url(entity=str(other.id))).status_code, 404)
+        foreign = BusinessEntityFactory()
+        self.assertEqual(
+            self.client.get(self.list_url(scope="company", entity=str(foreign.id))).status_code, 404
+        )
+
     def test_finance_user_adds_a_typed_row(self) -> None:
         response = self.client.post(URL, self.payload(), format="json")
 
@@ -508,6 +523,8 @@ class RecapListTest(RecapBase):
             {"start": at(25, 22, month=8).isoformat(), "end": at(25, 22).isoformat()},
         )
         statuses = {s["entity"]: s for s in response.data["statuses"]}
+        groups = {group["brand"]: group["statuses"] for group in response.data["statuses_by_brand"]}
+        self.assertIn(statuses[str(self.entity.id)], groups[str(self.entity.brand_id)])
         self.assertEqual(statuses[str(self.entity.id)]["status"], "CLOSED")
         self.assertEqual(statuses[str(self.entity.id)]["closed_at"], closed_at)
         self.assertEqual(statuses[str(open_entity.id)]["status"], "OPEN")

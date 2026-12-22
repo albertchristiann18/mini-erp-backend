@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 
 from apps.finance.models import (
     CashAccount,
+    PeriodClose,
     PeriodCloseBalance,
     RecapTransaction,
     Subcategory,
@@ -15,6 +16,7 @@ from apps.finance.selectors import (
     _money_sum,
     _signed,
     closed_entity_period,
+    filter_scoped_entity,
     get_company_cash_account,
     period_header,
     recap_listing,
@@ -70,18 +72,76 @@ def build_recap_snapshot(company: Company, entity: BusinessEntity, period: str) 
 
 def frozen_recap_listing(company: Company, params: dict[str, Any]) -> dict[str, Any] | None:
     if not params["scope"].startswith("entity:"):
-        return None
+        entities = list(resolve_scope(company, params["scope"]))
+        header = period_header(company, params["scope"], params["period"], entities)
+        entities = filter_scoped_entity(company, entities, params.get("entity"))
+        if params.get("account"):
+            scoped_account = get_company_cash_account(company, params["account"])
+            if scoped_account.business_entity not in entities:
+                raise ValidationError({"account": "Account is not in the requested scope"})
+            entities = [scoped_account.business_entity]
+        closes = PeriodClose.objects.filter(
+            company=company,
+            business_entity__in=entities,
+            period=params["period"],
+            status=PeriodClose.Status.CLOSED,
+            is_opening=False,
+        )
+        frozen_closes = {
+            str(close.business_entity.pk): close
+            for close in closes.select_related("business_entity")
+            if "recap" in close.snapshot
+        }
+        if not frozen_closes:
+            return None
+        _validate_subcategory(company, params)
+        listings = []
+        for entity in entities:
+            if str(entity.pk) in frozen_closes:
+                scoped = {**params, "scope": f"entity:{entity.pk}"}
+                listings.append(
+                    _frozen_recap(
+                        company, scoped, entity, frozen_closes[str(entity.pk)], include_header=False
+                    )
+                )
+        live_ids = [str(entity.pk) for entity in entities if str(entity.pk) not in frozen_closes]
+        if live_ids:
+            live = recap_listing(company, params, entity_ids=live_ids)
+            live["rows"] = list(RecapRowSerializer(live["rows"], many=True).data)
+            listings.append(live)
+        rows = [row for listing in listings for row in listing["rows"]]
+        balance_view = (
+            bool(params.get("account"))
+            and not {"category", "subcategory", "direction"} & params.keys()
+        )
+        rows.sort(
+            key=lambda row: datetime.fromisoformat(row["occurred_at"]), reverse=not balance_view
+        )
+        result = {
+            **header,
+            "totals": {
+                key: str(sum((Decimal(item["totals"][key]) for item in listings), ZERO))
+                for key in ("in", "out")
+            },
+            "opening": listings[0]["opening"] if balance_view else None,
+            "closing": listings[0]["closing"] if balance_view else None,
+            "rows": rows,
+        }
+        if balance_view:
+            for key in ("statement_balance", "difference"):
+                if key in listings[0]:
+                    result[key] = listings[0][key]
+        return result
     entities = list(resolve_scope(company, params["scope"]))
     entity = entities[0]
+    filter_scoped_entity(company, entities, params.get("entity"))
     close = closed_entity_period(company, entity, params["period"])
     if close is None or "recap" not in close.snapshot:
         return None
-    account = None
-    if "account" in params:
-        account = get_company_cash_account(company, params["account"])
-        if account.business_entity.pk != entity.pk:
-            raise ValidationError({"account": "Account is not in the requested scope"})
-        require_openings(entity)
+    return _frozen_recap(company, params, entity, close)
+
+
+def _validate_subcategory(company: Company, params: dict[str, Any]) -> None:
     if "subcategory" in params:
         get_or_not_found(
             Subcategory.objects.all(),
@@ -89,6 +149,24 @@ def frozen_recap_listing(company: Company, params: dict[str, Any]) -> dict[str, 
             id=params["subcategory"],
             company=company,
         )
+
+
+def _frozen_recap(
+    company: Company,
+    params: dict[str, Any],
+    entity: BusinessEntity,
+    close: PeriodClose,
+    *,
+    include_header: bool = True,
+) -> dict[str, Any]:
+    account = None
+    if "account" in params:
+        account = get_company_cash_account(company, params["account"])
+        if account.business_entity.pk != entity.pk:
+            raise ValidationError({"account": "Account is not in the requested scope"})
+        require_openings(entity)
+    if include_header:
+        _validate_subcategory(company, params)
     snapshot = close.snapshot["recap"]
     rows = snapshot["rows"]
     start, end = period_bounds(company, params["period"])
@@ -132,11 +210,15 @@ def frozen_recap_listing(company: Company, params: dict[str, Any]) -> dict[str, 
             if key in params
         ):
             continue
-        selected.append(dict(row))
+        selected.append({**row, "entity": str(entity.pk)})
     total_in = sum((Decimal(row["amount"]) for row in selected if row["direction"] == "IN"), ZERO)
     total_out = sum((Decimal(row["amount"]) for row in selected if row["direction"] == "OUT"), ZERO)
     listing = {
-        **period_header(company, params["scope"], params["period"], entities, close=close),
+        **(
+            period_header(company, params["scope"], params["period"], [entity], close=close)
+            if include_header
+            else {}
+        ),
         "totals": {"in": str(total_in), "out": str(total_out)},
         "opening": str(opening) if opening is not None else None,
         "closing": str(opening + total_in - total_out) if opening is not None else None,

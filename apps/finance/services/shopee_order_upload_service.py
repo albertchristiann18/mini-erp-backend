@@ -514,7 +514,7 @@ def _apply_orders(
             ):
                 if paid > opening_end:
                     check_period(event_entity_id, paid)
-                    existing = service.confirm_order(existing)
+                    existing = service.confirm_order(existing, paid)
                     AccountsPayableService().create_receivable_from_so(existing)
                 existing.confirmed_date = paid
                 confirmed_orders.append(existing)
@@ -546,7 +546,7 @@ def _apply_orders(
                     receivable.expected_amount = 0
                     zeroed_receivables.append(receivable)
                 try:
-                    existing = service.cancel_order(existing)
+                    existing = service.cancel_order(existing, moment)
                 except DjangoValidationError as error:
                     raise ValidationError({"file": error.messages}) from error
                 existing.cancellation_cogs = snapshot
@@ -603,11 +603,11 @@ def _apply_orders(
                 }
             )
             if cancelled:
-                order = service.cancel_order(order)
+                order = service.cancel_order(order, event_times["cancellation"])
                 order.cancelled_date = event_times["cancellation"]
                 cancelled_orders.append(order)
             elif paid and paid > opening_end:
-                order = service.confirm_order(order)
+                order = service.confirm_order(order, paid)
                 order.confirmed_date = paid
                 confirmed_orders.append(order)
                 AccountsPayableService().create_receivable_from_so(order)

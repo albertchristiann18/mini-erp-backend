@@ -392,6 +392,7 @@ class RecapWriteSerializer(serializers.Serializer):
 class RecapRowSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     cash_account = serializers.CharField(source="cash_account_id", read_only=True)
+    entity = serializers.CharField(source="cash_account.business_entity_id", read_only=True)
     subcategory = serializers.CharField(source="subcategory_id", read_only=True)
     subcategory_name = serializers.CharField(
         source="subcategory.name", default=None, read_only=True
@@ -407,6 +408,7 @@ class RecapRowSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "cash_account",
+            "entity",
             "occurred_at",
             "category",
             "report_line",
@@ -440,6 +442,7 @@ class CogsQuerySerializer(ReportQuerySerializer):
     date_from = serializers.DateField(required=False)
     date_to = serializers.DateField(required=False)
     sku = serializers.CharField(required=False)
+    entity = serializers.CharField(required=False)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         if (
@@ -455,13 +458,13 @@ class CogsQuerySerializer(ReportQuerySerializer):
 
 class CogsSalesQuerySerializer(CogsQuerySerializer):
     channel = serializers.CharField(required=False)
-    entity = serializers.CharField(required=False)
 
 
 class RecapQuerySerializer(ReportQuerySerializer):
     date_from = serializers.DateField(required=False)
     date_to = serializers.DateField(required=False)
     account = serializers.CharField(required=False)
+    entity = serializers.CharField(required=False)
     category = serializers.ChoiceField(choices=RecapCategory.choices, required=False)
     subcategory = serializers.CharField(required=False)
     direction = serializers.ChoiceField(choices=RecapTransaction.Direction.choices, required=False)

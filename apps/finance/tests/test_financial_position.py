@@ -55,6 +55,115 @@ class FinancialPositionEndpointTest(APITestCase):
         )
         self.assertEqual(response.status_code, 404)
 
+    def test_company_position_shows_entities_and_unknown_totals(self):
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        response = self.client.get(
+            "/finance/reports/financial-position/", {"scope": "company", "period": "2020-09"}
+        )
+        self.assertEqual(response.status_code, 200)
+        inventory = next(row for row in response.data["assets"] if row["key"] == "inventory")
+        self.assertIsNone(inventory["amount"])
+        self.assertEqual(
+            {row["entity"] for row in inventory["entities"]},
+            {str(self.entity.pk), str(other.pk)},
+        )
+        self.assertEqual(len(inventory["brands"]), 1)
+
+    def test_foreign_brand_returns_404(self):
+        foreign = BusinessEntityFactory()
+        response = self.client.get(
+            "/finance/reports/financial-position/",
+            {"scope": f"brand:{foreign.brand_id}", "period": "2020-09"},
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_legacy_exact_capital_contributes_to_company_liability_total(self):
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        _, end = period_bounds(self.company, "2020-09")
+        for entity in (self.entity, other):
+            account = CashAccountFactory(company=self.company, business_entity=entity)
+            RecapTransactionFactory(
+                company=self.company,
+                cash_account=account,
+                occurred_at=end,
+                category=RecapCategory.EQUITY,
+                direction=RecapTransaction.Direction.IN,
+                amount=Decimal("0.49"),
+            )
+        position = self.client.get(
+            "/finance/reports/financial-position/",
+            {"scope": f"entity:{self.entity.pk}", "period": "2020-09"},
+        )
+        self.assertEqual(position.status_code, 200)
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2020-09",
+            is_opening=False,
+            snapshot={
+                "financial_position": position.json(),
+                "other_payable": "0",
+                "loans": [],
+                "capital": [{"who": "Owner", "amount": "0.49"}],
+                "retained_earnings": "0",
+            },
+        )
+        response = self.client.get(
+            "/finance/reports/financial-position/", {"scope": "company", "period": "2020-09"}
+        )
+        self.assertEqual(response.status_code, 200)
+        lines = {row["key"]: row["amount"] for row in response.data["liabilities_equity"]}
+        self.assertEqual(lines["capital"], "1")
+        self.assertEqual(lines["total"], "1")
+
+    def test_company_position_combines_frozen_and_live_entities(self):
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        _, end = period_bounds(self.company, "2020-09")
+        transaction = RecapTransactionFactory(
+            company=self.company,
+            cash_account=account,
+            occurred_at=end,
+            category=RecapCategory.EQUITY,
+            direction=RecapTransaction.Direction.IN,
+            amount=Decimal("10"),
+        )
+        position_response = self.client.get(
+            "/finance/reports/financial-position/",
+            {"scope": f"entity:{self.entity.pk}", "period": "2020-09"},
+        )
+        self.assertEqual(position_response.status_code, 200)
+        position = position_response.json()
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2020-09",
+            is_opening=False,
+            snapshot={
+                "financial_position": {
+                    key: position[key]
+                    for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
+                }
+            },
+        )
+        transaction.amount = Decimal("90")
+        transaction.save(update_fields=["amount"])
+        other_account = CashAccountFactory(company=self.company, business_entity=other)
+        RecapTransactionFactory(
+            company=self.company,
+            cash_account=other_account,
+            occurred_at=end,
+            category=RecapCategory.EQUITY,
+            direction=RecapTransaction.Direction.IN,
+            amount=Decimal("5"),
+        )
+        response = self.client.get(
+            "/finance/reports/financial-position/", {"scope": "company", "period": "2020-09"}
+        )
+        self.assertEqual(response.status_code, 200)
+        cash = next(row for row in response.data["assets"] if row["key"] == "cash")
+        self.assertEqual(cash["amount"], "15")
+
     def test_unfrozen_past_stock_and_total_are_unavailable(self):
         response = self.client.get(
             "/finance/reports/financial-position/",

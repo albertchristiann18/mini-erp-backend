@@ -1,10 +1,34 @@
 import json
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.core.serializers.json import DjangoJSONEncoder
 
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
+
+
+def _round_report(value: Any, key: str = "") -> Any:
+    if isinstance(value, dict):
+        return {name: _round_report(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_round_report(item) for item in value]
+    if value is not None and key in {
+        "amount",
+        "total",
+        "gross",
+        "refunds",
+        "seller_vouchers",
+        "pph22",
+        "return_cost",
+        "net",
+        "opening",
+        "net_profit",
+        "adjustment_inventory",
+        "closing",
+    }:
+        return str(Decimal(value).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return value
 
 
 def build_period_snapshot(company: Company, entity: BusinessEntity, period: str) -> dict[str, Any]:
@@ -20,10 +44,15 @@ def build_period_snapshot(company: Company, entity: BusinessEntity, period: str)
 
     params = {"scope": f"entity:{entity.pk}", "period": period}
     snapshot: dict[str, Any] = {}
-    position = financial_position_report(company, params, snapshot=snapshot)
-    income = pnl_report(company, params, details=False)
-    details = pnl_report(company, params, details=True)
-    exact = pnl_report(company, params, details=False, round_lines=False)
+    exact_details = pnl_report(company, params, details=True, round_lines=False)
+    net_profit = next(
+        line["amount"] for line in exact_details["lines"] if line["key"] == "net_profit"
+    )
+    exact_position = financial_position_report(
+        company, params, snapshot=snapshot, exact=True, net_profit=Decimal(net_profit)
+    )
+    position = _round_report(exact_position)
+    details = _round_report(exact_details)
     sales = cogs_sales_listing(company, params)
     start, end = period_bounds(company, period)
     snapshot.update(
@@ -32,9 +61,14 @@ def build_period_snapshot(company: Company, entity: BusinessEntity, period: str)
             key: position[key]
             for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
         },
-        income_statement={"lines": income["lines"]},
+        financial_position_exact={
+            key: exact_position[key]
+            for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
+        },
+        income_statement={"lines": details["lines"]},
         sales_expenses={key: details[key] for key in ("channels", "expenses")},
-        income_statement_exact={"lines": exact["lines"]},
+        sales_expenses_exact={key: exact_details[key] for key in ("channels", "expenses")},
+        income_statement_exact={"lines": exact_details["lines"]},
         recap=build_recap_snapshot(company, entity, period),
         cogs_sales={
             "rows": cogs_sales_rows(sales["rows"], {str(entity.pk): "CLOSED"}),
