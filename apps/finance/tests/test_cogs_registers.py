@@ -273,6 +273,65 @@ class CogsRegistersTest(APITestCase):
         )
         self.assertEqual(self.get_register("endorse").data["results"][0]["status"], "CLOSED")
 
+    def test_endorse_entity_filter_checks_scope(self):
+        other = BusinessEntityFactory(company=self.company)
+        foreign = BusinessEntityFactory()
+        movement = StockMovementFactory(
+            company=self.company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            valuation_by_entity=[
+                {"entity_id": str(self.entity.id), "quantity": -1, "amount": "-10"},
+                {"entity_id": str(other.id), "quantity": -1, "amount": "-20"},
+            ],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 9, 10, tzinfo=WIB))
+        response = self.get_register("endorse", scope="company", entity=str(other.id))
+        self.assertEqual([row["entity"] for row in response.data["results"]], [str(other.id)])
+        self.assertEqual(response.data["scope"], "company")
+        self.assertEqual(self.get_register("endorse", entity=str(other.id)).status_code, 404)
+        self.assertEqual(
+            self.get_register("endorse", scope="company", entity=str(foreign.id)).status_code, 404
+        )
+
+    def test_company_endorse_combines_frozen_and_live_rows(self):
+        other = BusinessEntityFactory(company=self.company)
+        movement = StockMovementFactory(
+            company=self.company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            valuation_by_entity=[
+                {"entity_id": str(self.entity.id), "quantity": -1, "amount": "-10"},
+                {"entity_id": str(other.id), "quantity": -1, "amount": "-20"},
+            ],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 9, 10, tzinfo=WIB))
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={
+                "cogs_endorse": {
+                    "rows": [
+                        {
+                            "id": "frozen",
+                            "date": "2026-09-11T12:00:00+07:00",
+                            "sku": "old",
+                            "item": "old",
+                            "quantity": 1,
+                            "cogs": "30",
+                            "notes": "",
+                            "entity": str(self.entity.id),
+                            "status": "CLOSED",
+                        }
+                    ]
+                }
+            },
+        )
+        response = self.get_register("endorse", scope="company")
+        self.assertEqual(
+            [row["id"] for row in response.data["results"]], ["frozen", f"{movement.id}:{other.id}"]
+        )
+
     def test_pre_go_live_release_in_summary(self):
         PeriodCloseFactory(
             company=self.company, business_entity=self.entity, period="2026-08", is_opening=True

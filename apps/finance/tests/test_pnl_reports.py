@@ -101,6 +101,74 @@ class PnlReportsTest(APITestCase):
         foreign = BusinessEntityFactory()
         self.assertEqual(self.report("income-statement", f"entity:{foreign.id}").status_code, 404)
 
+    def test_company_expenses_sum_exact_amounts_and_group_entities(self):
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        for entity in (self.entity, other):
+            account = CashAccountFactory(company=self.company, business_entity=entity)
+            RecapTransactionFactory(
+                company=self.company,
+                cash_account=account,
+                occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB),
+                category=RecapCategory.OPERATIONAL,
+                amount=Decimal("0.40"),
+            )
+        statement = self.report("income-statement", "company")
+        details = self.report("sales-expenses", "company")
+        self.assertEqual(statement.status_code, 200)
+        line = next(row for row in statement.data["lines"] if row["label"] == "Operational")
+        self.assertEqual(line["amount"], "1")
+        self.assertEqual(len(line["brands"][0]["entities"]), 2)
+        self.assertEqual(details.data["expenses"][0]["total"], "1")
+        self.assertEqual(len(details.data["channels_by_entity"]), 2)
+        self.assertEqual(len(details.data["channels_by_brand"][0]["entities"]), 2)
+
+    def test_company_uses_closed_entity_snapshot_and_live_entity(self):
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        transaction = RecapTransactionFactory(
+            company=self.company,
+            cash_account=account,
+            occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB),
+            category=RecapCategory.OPERATIONAL,
+            amount=Decimal("10"),
+        )
+        statement_response = self.report("income-statement")
+        details_response = self.report("sales-expenses")
+        self.assertEqual(statement_response.status_code, 200)
+        self.assertEqual(details_response.status_code, 200)
+        statement = statement_response.data
+        details = details_response.data
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={
+                "income_statement": {"lines": statement["lines"]},
+                "sales_expenses": {
+                    "channels": details["channels"],
+                    "expenses": details["expenses"],
+                },
+            },
+        )
+        transaction.amount = Decimal("90")
+        transaction.save(update_fields=["amount"])
+        other_account = CashAccountFactory(company=self.company, business_entity=other)
+        RecapTransactionFactory(
+            company=self.company,
+            cash_account=other_account,
+            occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB),
+            category=RecapCategory.OPERATIONAL,
+            amount=Decimal("5"),
+        )
+        summary = self.report("income-statement", "company")
+        expense = self.report("sales-expenses", "company")
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(expense.status_code, 200)
+        line = next(row for row in summary.data["lines"] if row["label"] == "Operational")
+        self.assertEqual(line["amount"], "15")
+        self.assertEqual(expense.data["expenses"][0]["total"], "15")
+
     def test_tax_adjustment_affects_net_once(self):
         moment = datetime(2026, 9, 10, 12, tzinfo=WIB)
         account = CashAccountFactory(company=self.company, business_entity=self.entity)

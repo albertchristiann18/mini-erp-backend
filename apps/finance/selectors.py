@@ -112,6 +112,19 @@ def closed_entity_period(
     ).first()
 
 
+def filter_scoped_entity(company: Company, entities: list, entity_id: str | None) -> list:
+    if not entity_id:
+        return entities
+    return [
+        get_or_not_found(
+            BusinessEntity.objects.filter(id__in=[entity.id for entity in entities]),
+            "Entity not found",
+            id=entity_id,
+            company=company,
+        )
+    ]
+
+
 def period_header(
     company: Company,
     scope: str,
@@ -139,7 +152,7 @@ def period_header(
             business_entity__in=entities, period=period, status=PeriodClose.Status.STALE
         ).values_list("business_entity", flat=True)
     )
-    return {
+    header: dict[str, Any] = {
         "scope": scope,
         "period": bounds,
         "statuses": [
@@ -157,6 +170,14 @@ def period_header(
             for entity in entities
         ],
     }
+    if scope == "company":
+        groups: dict[str, list] = {}
+        for entity, status in zip(entities, header["statuses"], strict=True):
+            groups.setdefault(str(getattr(entity, "brand_id")), []).append(status)
+        header["statuses_by_brand"] = [
+            {"brand": brand, "statuses": statuses} for brand, statuses in groups.items()
+        ]
+    return header
 
 
 def _signed() -> Case:
@@ -190,17 +211,23 @@ def _opening_balance(
     return amount + _net(rows)
 
 
-def recap_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
+def recap_listing(
+    company: Company, params: dict[str, Any], *, entity_ids: list[str] | None = None
+) -> dict[str, Any]:
     """Rows, totals, header and (single-account view) opening/closing for GET /finance/recap/."""
     period = params["period"]
     entities = list(resolve_scope(company, params["scope"]))
+    header = period_header(company, params["scope"], period, entities)
+    entities = filter_scoped_entity(company, entities, params.get("entity"))
+    if entity_ids is not None:
+        entities = [entity for entity in entities if str(entity.pk) in entity_ids]
     start, end = period_bounds(company, period)
     rows = RecapTransaction.objects.filter(
         company=company,
         cash_account__business_entity__in=entities,
         occurred_at__gt=start,
         occurred_at__lte=end,
-    ).select_related("subcategory")
+    ).select_related("subcategory", "cash_account")
     # Movements before the range start: up to the period start, or up to the first day shown.
     before = Q(occurred_at__lte=start)
     if "date_from" in params:
@@ -238,7 +265,7 @@ def recap_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
         total_out=_money_sum("amount", filter=Q(direction=RecapTransaction.Direction.OUT)),
     )
     listing: dict[str, Any] = {
-        **period_header(company, params["scope"], period, entities),
+        **header,
         "totals": {"in": str(totals["total_in"]), "out": str(totals["total_out"])},
         "opening": None,
         "closing": None,

@@ -14,6 +14,7 @@ from apps.inventory.models import ProductVariantWarehouse, StockMovement, Wareho
 from apps.marketplace.models import MarketplaceConnection
 from apps.sales.models import (
     SalesOrder,
+    SalesOrderCogsDetail,
     SalesOrderItem,
     SalesReturn,
     SalesReturnItem,
@@ -257,7 +258,7 @@ class SalesOrderService:
             )
 
     @transaction.atomic
-    def confirm_order(self, so: SalesOrder) -> SalesOrder:
+    def confirm_order(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:
         """
         PENDING → CONFIRMED
         Deducts stock, consumes FIFO COGS, creates stock movements.
@@ -297,10 +298,11 @@ class SalesOrderService:
                 )
 
         cogs_service = CogsConsumptionService()
+        occurred_at = occurred_at or timezone.now()
 
         for item in items:
             # Consume FIFO COGS
-            cogs_service.consume_fifo(item, so.warehouse.pk)
+            cogs_service.consume_fifo(item, so.warehouse.pk, occurred_at)
 
             # Deduct stock
             pvw = pvw_map[str(item.product_variant.pk)]
@@ -326,28 +328,47 @@ class SalesOrderService:
             )
 
         so.status = SalesOrder.OrderStatus.CONFIRMED
-        so.confirmed_date = timezone.now()
+        so.confirmed_date = occurred_at
         so.save(update_fields=["status", "confirmed_date", "udate"])
 
         self._recalculate_totals(so)
         return so
 
     @transaction.atomic
-    def cancel_order(self, so: SalesOrder) -> SalesOrder:
+    def cancel_order(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:
         """
         PENDING/CONFIRMED → CANCELLED
         If CONFIRMED: reverse stock deduction + reverse COGS consumption.
         """
         so = SalesOrder.objects.select_for_update().get(id=so.id)
+        occurred_at = occurred_at or timezone.now()
         self._validate_transition(so.status, SalesOrder.OrderStatus.CANCELLED)
 
         if so.status == SalesOrder.OrderStatus.CONFIRMED:
             items = list(so.items.select_related("product_variant").all())
             cogs_service = CogsConsumptionService()
 
+            if so.confirmed_date and any(item.business_entity for item in items):
+                so.cancellation_cogs = [
+                    {
+                        "item_id": str(item_id),
+                        "layer_id": str(layer_id),
+                        "quantity": quantity,
+                        "total_cost": str(total_cost),
+                    }
+                    for item_id, layer_id, quantity, total_cost in SalesOrderCogsDetail.objects.filter(
+                        sales_order_item__sales_order=so
+                    )
+                    .order_by("sales_order_item_id", "product_cogs_id", "pk")
+                    .values_list(
+                        "sales_order_item_id", "product_cogs_id", "quantity_consumed", "total_cogs"
+                    )
+                ]
+                so.cancelled_date = occurred_at
+
             for item in items:
                 # Reverse COGS
-                cogs_service.reverse_fifo(item)
+                cogs_service.reverse_fifo(item, occurred_at)
 
                 # Restore stock in warehouse
                 pvw = ProductVariantWarehouse.objects.select_for_update().get(
@@ -376,7 +397,7 @@ class SalesOrderService:
                 )
 
         so.status = SalesOrder.OrderStatus.CANCELLED
-        so.save(update_fields=["status", "udate"])
+        so.save(update_fields=["status", "cancelled_date", "cancellation_cogs", "udate"])
 
         self._recalculate_totals(so)
         return so
@@ -590,7 +611,7 @@ class SalesReturnService:
         for return_item in return_items:
             # Partial COGS reversal
             reversed_cogs = cogs_service.partial_reverse_fifo(
-                return_item.sales_order_item, return_item.quantity
+                return_item.sales_order_item, return_item.quantity, sales_return.return_date
             )
             return_item.reversed_cogs_total = reversed_cogs
             return_item.save(update_fields=["reversed_cogs_total", "udate"])

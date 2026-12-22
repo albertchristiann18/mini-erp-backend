@@ -7,6 +7,28 @@ from core.models import DefaultModel
 from core.utils import generate_ulid
 
 
+class IntercompanyFifoPosting(DefaultModel):
+    owner = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, related_name="fifo_receivables"
+    )
+    seller = models.ForeignKey(
+        "marketplace.BusinessEntity", on_delete=models.PROTECT, related_name="fifo_payables"
+    )
+    sales_order_item_id = models.CharField(max_length=26)
+    occurred_at = models.DateTimeField()
+    owner_period = models.CharField(max_length=7)
+    seller_period = models.CharField(max_length=7)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["company", "owner", "owner_period"], name="fifo_owner_period_idx"),
+            models.Index(
+                fields=["company", "seller", "seller_period"], name="fifo_seller_period_idx"
+            ),
+        ]
+
+
 class HistoricalCogsOrder(DefaultModel):
     business_entity = models.ForeignKey("marketplace.BusinessEntity", on_delete=models.PROTECT)
     order_id = models.CharField(max_length=255)
