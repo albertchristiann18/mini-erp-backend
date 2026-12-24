@@ -90,6 +90,7 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
             "note",
             "items",
         ]
+        extra_kwargs = {"marketplace_order_number": {"required": True, "allow_blank": False}}
 
     def create(self, validated_data: dict) -> list[SalesOrder]:
         service = SalesOrderService()

@@ -1,5 +1,6 @@
 import datetime as dt
 from decimal import Decimal
+from typing import Any
 
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
@@ -7,6 +8,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.response import Response
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
@@ -63,6 +65,7 @@ class SalesOrderAPITest(APITestCase):
             "company_id": str(self.company.id),
             "order_date": timezone.now().isoformat(),
             "customer_name": "Test Customer",
+            "marketplace_order_number": "WA-001",
             "items": [
                 {
                     "product_variant_id": str(self.product_variant.id),
@@ -90,6 +93,7 @@ class SalesOrderAPITest(APITestCase):
         payload = {
             "warehouse_id": str(self.warehouse.id),
             "order_date": timezone.now().isoformat(),
+            "marketplace_order_number": "WA-SPLIT",
             "items": [
                 {
                     "product_variant_id": str(self.product_variant.id),
@@ -108,12 +112,14 @@ class SalesOrderAPITest(APITestCase):
         payload["sales_channel_id"] = str(MarketplaceConnectionFactory(platform="MANUAL").id)
         response = self.client.post("/sales-orders/", payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("sales_channel_id", response.data)
         self.assertEqual(SalesOrder.objects.count(), 0)
         del payload["sales_channel_id"]
         other = ProductVariantFactory()
         payload["items"][1]["product_variant_id"] = str(other.id)
         response = self.client.post("/sales-orders/", payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("items", response.data)
         self.assertEqual(SalesOrder.objects.count(), 0)
         payload["items"][1]["product_variant_id"] = str(variant.id)
         response = self.client.post("/sales-orders/", payload, format="json")
@@ -132,9 +138,130 @@ class SalesOrderAPITest(APITestCase):
             {self.channel.id, channel.id},
         )
         self.assertEqual(
+            list(SalesOrder.objects.values_list("marketplace_order_number", flat=True)),
+            ["WA-SPLIT", "WA-SPLIT"],
+        )
+        self.assertEqual(
             set(SalesOrderItem.objects.values_list("business_entity_id", flat=True)),
             {self.entity.id, entity.id},
         )
+
+    def _order_payload(self, **fields: str) -> dict[str, Any]:
+        return {
+            "warehouse_id": str(self.warehouse.id),
+            "order_date": timezone.now().isoformat(),
+            "items": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "quantity": 1,
+                    "selling_price": 100,
+                }
+            ],
+            **fields,
+        }
+
+    def _existing_sale(self, **fields: object) -> SalesOrder:
+        order = SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            marketplace_order_number="WA-TAKEN",
+            **fields,
+        )
+        order.refresh_from_db()  # the DB trigger assigns the SO number
+        return order
+
+    def _assert_duplicate_of(self, response: Response, order: SalesOrder) -> None:
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.json(),
+            {
+                "code": "duplicate_order_number",
+                "order_id": str(order.pk),
+                "order_number": order.order_number,
+            },
+        )
+
+    def test_hand_typed_sale_without_an_order_number_is_refused(self) -> None:
+        for fields in ({}, {"marketplace_order_number": "   "}):
+            with self.subTest(fields=fields):
+                response = self.client.post(
+                    "/sales-orders/", self._order_payload(**fields), format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("marketplace_order_number", response.data)
+        self.assertFalse(SalesOrder.objects.exists())
+
+    def test_order_number_is_saved_trimmed_beside_the_generated_so_number(self) -> None:
+        response = self.client.post(
+            "/sales-orders/",
+            self._order_payload(marketplace_order_number="  WA-TRIM  "),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        order = SalesOrder.objects.get()
+        self.assertEqual(order.marketplace_order_number, "WA-TRIM")
+        self.assertTrue(order.order_number)
+        self.assertNotEqual(order.order_number, "WA-TRIM")
+
+    def test_hand_typed_sale_cannot_set_a_marketplace_order_id(self) -> None:
+        response = self.client.post(
+            "/sales-orders/",
+            self._order_payload(marketplace_order_number="WA-ID", marketplace_order_id="ID-1"),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("marketplace_order_id", response.data)
+        self.assertFalse(SalesOrder.objects.exists())
+
+    def test_order_number_already_used_in_the_channel_is_a_conflict(self) -> None:
+        existing = self._existing_sale()
+        for number in ("WA-TAKEN", "  WA-TAKEN  "):
+            with self.subTest(number=number):
+                response = self.client.post(
+                    "/sales-orders/",
+                    self._order_payload(marketplace_order_number=number),
+                    format="json",
+                )
+                self._assert_duplicate_of(response, existing)
+        self.assertEqual(SalesOrder.objects.count(), 1)
+
+    def test_cancelled_sale_keeps_its_order_number_taken(self) -> None:
+        existing = self._existing_sale(status=SalesOrder.OrderStatus.CANCELLED)
+        response = self.client.post(
+            "/sales-orders/",
+            self._order_payload(marketplace_order_number="WA-TAKEN"),
+            format="json",
+        )
+        self._assert_duplicate_of(response, existing)
+
+    def test_order_number_used_in_another_channel_is_accepted(self) -> None:
+        SalesOrderFactory(company=self.company, marketplace_order_number="WA-TAKEN")
+        response = self.client.post(
+            "/sales-orders/",
+            self._order_payload(marketplace_order_number="WA-TAKEN"),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_split_order_clashing_on_one_entity_saves_nothing(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=entity, platform="MANUAL", display_name="Second"
+        )
+        product = ProductFactory(company=self.company, business_entity=entity)
+        variant = ProductVariantFactory(product=product, company=self.company)
+        existing = SalesOrderFactory(
+            company=self.company, sales_channel=channel, marketplace_order_number="WA-TAKEN"
+        )
+        existing.refresh_from_db()
+        payload = self._order_payload(marketplace_order_number="WA-TAKEN")
+        payload["items"].append(
+            {"product_variant_id": str(variant.id), "quantity": 1, "selling_price": 200}
+        )
+        response = self.client.post("/sales-orders/", payload, format="json")
+        self._assert_duplicate_of(response, existing)
+        self.assertEqual(SalesOrder.objects.count(), 1)
 
     def test_record_manual_payment_and_retry(self):
         paid_at = timezone.now() - dt.timedelta(minutes=1)
@@ -232,6 +359,7 @@ class SalesOrderAPITest(APITestCase):
         payload = {
             "warehouse_id": "invalid",
             "order_date": timezone.now().isoformat(),
+            "marketplace_order_number": "WA-BAD-ID",
             "items": [
                 {
                     "product_variant_id": str(self.product_variant.id),
