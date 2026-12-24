@@ -608,6 +608,39 @@ class PurchaseOrderServiceTest(TestCase):
         payable.refresh_from_db()
         self.assertEqual(payable.total_amount, Decimal("704000"))
 
+    def test_new_draft_po_has_totals_including_fees(self):
+        po = self.service.create_purchase_order(
+            {
+                "warehouse_id": str(self.warehouse.id),
+                "company_id": str(self.company.id),
+                "supplier_name": "Test Supplier",
+                "commission_fee_pct": 10,
+                "delivery_fee": Decimal("100"),
+                "currency": "RMB",
+                "exchange_rate": Decimal("2200"),
+                "cbm": Decimal("1"),
+                "shipping_fee_per_cbm": Decimal("100"),
+                "order_details": [
+                    {
+                        "product_variant_id": str(self.product_variant.id),
+                        "ordered_qty": 20,
+                        "total_price_foreign": Decimal("200"),
+                        "total_price_base": Decimal("440000"),
+                    }
+                ],
+            }
+        )
+        po.refresh_from_db()
+
+        self.assertEqual(po.total_ordered_qty, 20)
+        self.assertEqual(po.total_item_amount, Decimal("440000"))
+        self.assertEqual(po.delivery_fee, Decimal("100"))
+        self.assertEqual(po.commission_fee, Decimal("44000"))
+        self.assertEqual(po.shipping_fee, Decimal("100"))
+        self.assertEqual(po.procure_amount, Decimal("264100"))
+        self.assertEqual(po.total_order_amount, Decimal("704000"))
+        self.assertEqual(po.total_amount, Decimal("704100"))
+
     def test_multiple_po_same_product_incoming_tracking(self):
         """Test that incoming_qty is tracked correctly when multiple POs exist for same product.
 

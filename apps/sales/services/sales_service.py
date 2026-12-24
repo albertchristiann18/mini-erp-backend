@@ -165,6 +165,8 @@ class SalesOrderService:
                     raise ValidationError({"items": "Item quantity must be greater than zero."})
                 if item_data.get("selling_price", 0) < 0:
                     raise ValidationError({"items": "Selling price cannot be negative."})
+                if item_data.get("commission_fee", 0) < 0 or item_data.get("service_fee", 0) < 0:
+                    raise ValidationError({"items": "Fees cannot be negative."})
                 product_variant_id = item_data.pop("product_variant_id")
                 # Calculate line_total and total_marketplace_fee
                 quantity = item_data.get("quantity", 0)
