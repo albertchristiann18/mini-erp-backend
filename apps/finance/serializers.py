@@ -16,6 +16,7 @@ from apps.finance.models import (
     RecapTransaction,
     Subcategory,
 )
+from apps.finance.services.period_service import MAX_REPORT_MONTHS
 from apps.finance.services.recap_service import RULES
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
@@ -431,6 +432,26 @@ class RecapBalanceRowSerializer(RecapRowSerializer):
     class Meta(RecapRowSerializer.Meta):
         fields = [*RecapRowSerializer.Meta.fields, "balance"]
         read_only_fields = fields
+
+
+class DashboardKPIQuerySerializer(serializers.Serializer):
+    start_date = serializers.DateField()
+    end_date = serializers.DateField()
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs["start_date"] == date.min:
+            raise serializers.ValidationError(
+                {"start_date": "Date is outside the supported range."}
+            )
+        if attrs["start_date"] > attrs["end_date"]:
+            raise serializers.ValidationError({"end_date": "Must be on or after start_date."})
+        start, end = attrs["start_date"], attrs["end_date"]
+        # Match the P&L performance report's limit on touched months.
+        if (end.year - start.year) * 12 + end.month - start.month + 1 > MAX_REPORT_MONTHS:
+            raise serializers.ValidationError(
+                {"end_date": f"The range cannot exceed {MAX_REPORT_MONTHS} months."}
+            )
+        return attrs
 
 
 class ReportQuerySerializer(serializers.Serializer):

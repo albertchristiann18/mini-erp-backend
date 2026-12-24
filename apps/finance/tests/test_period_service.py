@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 
 from django.test import TestCase
 
-from apps.finance.services.period_service import period_bounds, period_for
+from apps.finance.services.period_service import months_between, period_bounds, period_for
 from core.factories import CompanyFactory
 
 WIB = ZoneInfo("Asia/Jakarta")
@@ -41,6 +41,11 @@ class PeriodResolverTest(TestCase):
         after = datetime(2026, 3, 25, 22, 0, tzinfo=WIB) + timedelta(seconds=1)
 
         self.assertEqual(period_for(self.company, after), "2026-04")
+
+    def test_month_list_is_inclusive_across_a_year_boundary(self) -> None:
+        self.assertEqual(
+            months_between("2025-11", "2026-02"), ["2025-11", "2025-12", "2026-01", "2026-02"]
+        )
 
     def test_late_december_after_cutoff_rolls_into_january_of_next_year(self) -> None:
         moment = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)

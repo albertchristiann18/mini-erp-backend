@@ -9,6 +9,7 @@ from apps.finance.views import (
     ClosePeriodView,
     CogsRegisterView,
     CompanyCutoffView,
+    DashboardKPIView,
     FinanceScopesView,
     FinancialPositionView,
     HeldShopeeOrderFixView,
@@ -37,6 +38,7 @@ router.register(r"finance/recap", RecapViewSet, basename="recap")
 router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcategory")
 
 urlpatterns = [
+    path("finance/dashboard-kpis/", DashboardKPIView.as_view()),
     path("finance/periods/close-check/", CloseCheckView.as_view()),
     path("finance/periods/close/", ClosePeriodView.as_view()),
     path("finance/periods/reopen/", ReopenPeriodView.as_view()),
