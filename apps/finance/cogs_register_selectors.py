@@ -21,10 +21,9 @@ from apps.finance.selectors import (
 )
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.inventory.models import StockMovement
-from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesOrderItem
 from core.models import Company
-from core.selectors import get_or_not_found
 
 
 def _dates(rows: Any, field: str, params: dict[str, Any]) -> Any:
@@ -77,10 +76,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     start, end = period_bounds(company, params["period"])
     channel = params.get("channel")
     if channel and channel not in SalesOrder.SourcePlatform.values:
-        connection = get_or_not_found(
-            MarketplaceConnection.objects.all(), "Channel not found", id=channel, company=company
-        )
-        channel = str(connection.pk)
+        channel = str(get_company_channel(company, channel).pk)
     keys = (
         "confirmed_gross",
         "confirmed_cogs",

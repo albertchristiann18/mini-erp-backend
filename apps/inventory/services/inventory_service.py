@@ -1513,10 +1513,19 @@ class InventoryService:
 
         import openpyxl
 
-        raw = file_obj.read()
+        from apps.finance.services.openings_upload_service import (
+            MAX_UPLOAD_BYTES,
+            exceeds_expanded_size,
+        )
+
+        raw = file_obj.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise ValidationError("The workbook exceeds 25 MB.")
         buf = io.BytesIO(raw)
         patched = io.BytesIO()
         with zipfile.ZipFile(buf, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+            if exceeds_expanded_size(zin):
+                raise ValidationError("The expanded workbook exceeds 200 MB.")
             for info in zin.infolist():
                 data = zin.read(info.filename)
                 if info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml"):
@@ -1575,9 +1584,18 @@ class InventoryService:
             if sku is None or str(sku).strip() == "":
                 continue
             try:
-                qty = int(Decimal(str(qty_raw))) if qty_raw is not None else 0
-            except (ValueError, TypeError, InvalidOperation):
+                quantity = Decimal(str(qty_raw)) if qty_raw is not None else Decimal(0)
+            except InvalidOperation:
                 continue
+            if quantity.is_nan():
+                continue
+            # checked before int(), which fails on infinity and stalls on huge exponents
+            if not 0 <= quantity <= MAX_STOCK_QUANTITY:
+                raise ValidationError(
+                    f"Stock quantity for SKU {str(sku).strip()} "
+                    f"must be between 0 and {MAX_STOCK_QUANTITY}."
+                )
+            qty = int(quantity)
             file_product_name = (
                 str(row[product_name_col_idx]).strip()
                 if product_name_col_idx is not None

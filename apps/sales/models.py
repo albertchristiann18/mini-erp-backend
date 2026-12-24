@@ -76,6 +76,12 @@ class SalesOrder(DefaultModel):
     def __str__(self) -> str:
         return self.order_number
 
+    @property
+    def platform(self) -> str | None:
+        if self.sales_channel:
+            return self.sales_channel.platform
+        return self.source_platform or None
+
 
 class SalesOrderItem(DefaultModel):
     id = ULIDField(

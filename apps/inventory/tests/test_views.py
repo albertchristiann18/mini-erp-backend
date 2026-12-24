@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated as IsAuthenticatedPermission
+from rest_framework.response import Response
 from rest_framework.test import APIClient, APITestCase
 
 _real_auth_has_permission = IsAuthenticatedPermission.has_permission
@@ -34,7 +35,11 @@ from apps.inventory.tests.factories import (
     ProductVariantWarehouseFactory,
     StockMovementFactory,
 )
-from apps.marketplace.tests.factories import BusinessEntityFactory
+from apps.marketplace.tests.factories import (
+    BusinessEntityFactory,
+    CompanyMarketplaceFactory,
+    MarketplaceConnectionFactory,
+)
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory, WarehouseFactory
 from core.permissions import IsStaffOrReadOnly as StaffPerm
@@ -1159,6 +1164,136 @@ class MarketplaceReconcileTest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data["dry_run"])
         self.assertEqual(StockMovement.objects.count(), 0)
+
+    # --- Sales channel and ownership tests ---
+
+    def _post_reconcile(self, qty: str = "75", **fields: object) -> Response:
+        payload = {
+            "file": self._make_xlsx(["SKU", "Stock"], [["SKU-TEST-001", qty]]),
+            "warehouse_id": str(self.warehouse.id),
+            **fields,
+        }
+        return self.client.post("/inventory/marketplace_reconcile/", payload, format="multipart")
+
+    def _stocked_variant(self) -> ProductVariantWarehouse:
+        return ProductVariantWarehouseFactory(
+            product_variant=self.variant,
+            warehouse=self.warehouse,
+            company=self.company,
+            physical_qty=50,
+        )
+
+    def _assert_nothing_written(self, stock: ProductVariantWarehouse) -> None:
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 50)
+        self.assertEqual(ProductVariantWarehouse.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def _assert_movement_noted(self, label: str) -> None:
+        note = f"Marketplace reconciliation: {label}"
+        self.assertTrue(StockMovement.objects.filter(note=note).exists())
+
+    def test_channel_preview_matches_apply_and_writes_nothing(self):
+        stock = self._stocked_variant()
+        channel = str(MarketplaceConnectionFactory(company=self.company).id)
+
+        preview = self._post_reconcile(channel=channel, dry_run="true")
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.data["summary"]["reconciled"], 1)
+        self._assert_nothing_written(stock)
+
+        applied = self._post_reconcile(channel=channel)
+
+        self.assertEqual(applied.status_code, 200)
+        self.assertEqual(applied.data, {**preview.data, "dry_run": False})
+
+    def test_reconcile_note_names_the_selected_channel(self):
+        stock = self._stocked_variant()
+        cases = [("Brand A Official", "Brand A Official", "75"), ("", "TikTok Shop", "90")]
+        for display_name, label, qty in cases:
+            with self.subTest(display_name=display_name):
+                channel = MarketplaceConnectionFactory(
+                    company=self.company, platform="TIKTOK", display_name=display_name
+                )
+                response = self._post_reconcile(qty, channel=str(channel.id))
+
+                self.assertEqual(response.status_code, 200)
+                stock.refresh_from_db()
+                self.assertEqual(stock.physical_qty, int(qty))
+                self._assert_movement_noted(label)
+
+    def test_channel_the_company_does_not_own_is_not_found(self):
+        stock = self._stocked_variant()
+        foreign = MarketplaceConnectionFactory(company=CompanyFactory())
+        for channel_id in (str(foreign.id), generate_ulid(), "not-a-channel"):
+            for dry_run in ("true", "false"):
+                with self.subTest(channel_id=channel_id, dry_run=dry_run):
+                    response = self._post_reconcile(channel=channel_id, dry_run=dry_run)
+
+                    self.assertEqual(response.status_code, 404)
+                    self._assert_nothing_written(stock)
+
+    def test_channel_and_marketplace_id_together_are_rejected(self):
+        stock = self._stocked_variant()
+        channel = MarketplaceConnectionFactory(company=self.company)
+
+        response = self._post_reconcile(channel=str(channel.id), marketplace_id="Shopee")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("error", response.data)
+        self._assert_nothing_written(stock)
+
+    def test_legacy_marketplace_id_still_names_the_note(self):
+        self._stocked_variant()
+        marketplace = CompanyMarketplaceFactory(company=self.company, name="Legacy Store")
+
+        response = self._post_reconcile(marketplace_id=str(marketplace.id), channel="")
+
+        self.assertEqual(response.status_code, 200)
+        self._assert_movement_noted("Legacy Store")
+
+    def test_warehouse_the_company_does_not_own_is_not_found(self):
+        foreign = WarehouseFactory(company=CompanyFactory())
+        channel = MarketplaceConnectionFactory(company=self.company)
+        for warehouse_id in (str(foreign.id), generate_ulid(), "not-a-warehouse"):
+            for fields in ({}, {"channel": str(channel.id)}):
+                with self.subTest(warehouse_id=warehouse_id, fields=fields):
+                    response = self._post_reconcile(warehouse_id=warehouse_id, **fields)
+
+                    self.assertEqual(response.status_code, 404)
+                    self.assertFalse(ProductVariantWarehouse.objects.exists())
+                    self.assertFalse(StockMovement.objects.exists())
+
+    def test_oversized_workbook_is_rejected(self):
+        stock = self._stocked_variant()
+        for limit in ("MAX_UPLOAD_BYTES", "MAX_EXPANDED_BYTES"):
+            with self.subTest(limit=limit):
+                with patch(f"apps.finance.services.openings_upload_service.{limit}", 1):
+                    response = self._post_reconcile()
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("exceeds", response.data["error"])
+                self._assert_nothing_written(stock)
+
+    def test_stock_quantity_outside_the_supported_range_is_rejected(self):
+        stock = self._stocked_variant()
+        for qty in ("-1", "2147483648", "Infinity", "-Infinity", "1e999999999"):
+            with self.subTest(qty=qty):
+                response = self._post_reconcile(qty)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("SKU-TEST-001", response.data["error"])
+                self._assert_nothing_written(stock)
+
+    def test_zero_stock_quantity_is_accepted(self):
+        stock = self._stocked_variant()
+
+        response = self._post_reconcile("0")
+
+        self.assertEqual(response.status_code, 200)
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 0)
 
 
 class QCPPhase7Test(APITestCase):

@@ -51,14 +51,18 @@ def _label(value: object) -> str:
     return str(value).strip() if isinstance(value, str) else ""
 
 
+def exceeds_expanded_size(archive: ZipFile) -> bool:
+    return sum(member.file_size for member in archive.infolist()) > MAX_EXPANDED_BYTES
+
+
 def _read_position(file: UploadedFile) -> tuple[Decimal, dict[str, Decimal], dict[str, Any]]:
     if file.size is None or file.size > MAX_UPLOAD_BYTES:
         raise ValidationError({"file": "The workbook exceeds 25 MB."})
     try:
         with ZipFile(file) as archive:
-            members = archive.infolist()
-            if sum(member.file_size for member in members) > MAX_EXPANDED_BYTES:
+            if exceeds_expanded_size(archive):
                 raise ValidationError({"file": "The expanded workbook exceeds 200 MB."})
+            members = archive.infolist()
             if any(member.flag_bits & ZIP_ENCRYPTION_FLAG for member in members):
                 raise ValidationError({"file": "Encrypted workbooks are not supported."})
         workbook = load_workbook(file, read_only=True, data_only=True, keep_links=False)
