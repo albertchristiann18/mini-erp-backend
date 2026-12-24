@@ -2,6 +2,7 @@ from contextlib import closing
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
+from typing import Any
 from unittest.mock import patch
 
 import openpyxl
@@ -28,9 +29,11 @@ from apps.inventory.tests.factories import (
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import (
     ColorAbbreviation,
+    ProductSupplier,
     PurchaseOrder,
     PurchaseOrderDetail,
     PurchaseOrderStatusHistory,
+    Supplier,
 )
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import (
@@ -645,6 +648,126 @@ class PurchaseOrderAPITest(TestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
         read = self.client.get(f"/purchase-order/{response.data['id']}/")
         self.assertEqual({field: str(read.data[field]) for field in header}, header)
+
+    def _create_priced_draft_po(
+        self, total: str = "630000", item: dict[str, Any] | None = None, **header: bool
+    ) -> PurchaseOrder:
+        payload = {
+            **header,
+            "warehouse_id": str(self.warehouse.id),
+            "currency": "IDR",
+            "exchange_rate": 1,
+            "commission_fee_pct": 10,
+            "delivery_fee": 20000,
+            "cbm": "0.6",
+            "shipping_fee_per_cbm": 100000,
+            "order_details": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "ordered_qty": 10,
+                    "unit_price_foreign": 50000,
+                    **(item or {}),
+                }
+            ],
+        }
+        response = self.client.post("/purchase-order/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        po = PurchaseOrder.objects.get(id=response.data["id"])
+        self.assertEqual(po.total_amount, Decimal(total))
+        return po
+
+    def _patch_po_item(self, po: PurchaseOrder, changes: dict[str, Any], **header: str) -> None:
+        detail = po.order_details.get()
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/",
+            {**header, "order_details": [{"id": str(detail.id), **changes}]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        po.refresh_from_db()
+
+    def _assert_totals_for_five_units(self, po: PurchaseOrder) -> None:
+        self.assertEqual(po.total_ordered_qty, 5)
+        self.assertEqual(po.order_details.get().total_price_base, Decimal("250000"))
+        self.assertEqual(po.commission_fee, Decimal("25000"))
+        self.assertEqual(po.total_amount, Decimal("355000"))
+
+    def test_update_draft_po_quantity_edit_as_page_sends_it_recalculates_totals(self):
+        po = self._create_priced_draft_po()
+
+        self._patch_po_item(
+            po,
+            {"ordered_qty": "5", "unit_price_foreign": "50000.000"},
+            has_discount="false",
+            exchange_rate="1.000",
+        )
+
+        self._assert_totals_for_five_units(po)
+
+    def test_update_draft_po_quantity_only_recalculates_item_and_order_totals(self):
+        po = self._create_priced_draft_po()
+
+        self._patch_po_item(po, {"ordered_qty": "5"})
+
+        self._assert_totals_for_five_units(po)
+
+    def test_update_draft_po_unit_price_only_recalculates_item_and_order_totals(self):
+        po = self._create_priced_draft_po()
+
+        self._patch_po_item(po, {"unit_price_foreign": "40000"})
+
+        self.assertEqual(po.order_details.get().total_price_base, Decimal("400000"))
+        self.assertEqual(po.total_amount, Decimal("520000"))
+
+    def test_update_draft_po_price_changed_to_zero_zeroes_item_total(self):
+        po = self._create_priced_draft_po()
+
+        self._patch_po_item(po, {"unit_price_foreign": "0"})
+
+        self.assertEqual(po.order_details.get().total_price_base, Decimal("0"))
+        self.assertEqual(po.total_amount, Decimal("80000"))
+
+    def test_update_discounted_draft_po_quantity_totals_from_discounted_price(self):
+        po = self._create_priced_draft_po(
+            total="520000", item={"discounted_unit_price_foreign": 40000}, has_discount=True
+        )
+
+        self._patch_po_item(
+            po, {"ordered_qty": "5", "unit_price_foreign": "50000.000"}, has_discount="true"
+        )
+
+        self.assertEqual(po.order_details.get().discounted_total_price_base, Decimal("200000"))
+        self.assertEqual(po.total_amount, Decimal("300000"))
+
+    def test_update_ordered_po_quantity_only_recalculates_order_total(self):
+        po = self._create_priced_draft_po()
+        PurchaseOrder.objects.filter(pk=po.pk).update(status=PurchaseOrder.POStatus.ORDERED)
+
+        self._patch_po_item(po, {"ordered_qty": "5"}, has_discount="false")
+
+        self._assert_totals_for_five_units(po)
+
+    def test_create_po_ignores_client_sent_computed_prices(self):
+        payload = {
+            "warehouse_id": str(self.warehouse.id),
+            "order_details": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "ordered_qty": 10,
+                    "total_price_base": 999999,
+                    "discounted_total_price_base": 999999,
+                }
+            ],
+        }
+
+        response = self.client.post("/purchase-order/", payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        po = PurchaseOrder.objects.get(id=response.data["id"])
+        detail = po.order_details.get()
+        self.assertIsNone(detail.total_price_base)
+        self.assertIsNone(detail.discounted_total_price_base)
+        self.assertEqual(po.total_amount, Decimal("0"))
 
     def test_po_full_lifecycle_to_completed(self):
         """End-to-end test: Create PO and transition through all statuses to COMPLETED.
@@ -2710,6 +2833,101 @@ class ProductSupplierTest(APITestCase):
         )
         resp = self.client.delete(f"/product-suppliers/{ps.id}/")
         self.assertEqual(resp.status_code, 204)
+
+    def _linked_product_supplier(self) -> ProductSupplier:
+        from apps.purchasing.tests.factories import ProductSupplierFactory
+
+        return ProductSupplierFactory(
+            product=self.product, supplier=self.supplier, company=self.company
+        )
+
+    def _other_companys_supplier_and_product(self) -> tuple[Supplier, Product]:
+        from apps.purchasing.tests.factories import SupplierFactory
+
+        other = CompanyFactory()
+        product = ProductFactory(company=other, category=CategoryFactory(company=other))
+        return SupplierFactory(company=other), product
+
+    def test_create_refuses_another_companys_supplier(self):
+        supplier, _ = self._other_companys_supplier_and_product()
+
+        resp = self.client.post(
+            "/product-suppliers/",
+            {"product_id": str(self.product.id), "supplier_id": str(supplier.id)},
+            format="json",
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"supplier_id": ["Supplier not found."]})
+        self.assertFalse(ProductSupplier.objects.exists())
+
+    def test_create_refuses_another_companys_product(self):
+        _, product = self._other_companys_supplier_and_product()
+
+        resp = self.client.post(
+            "/product-suppliers/",
+            {"product_id": str(product.id), "supplier_id": str(self.supplier.id)},
+            format="json",
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"product_id": ["Product not found."]})
+        self.assertFalse(ProductSupplier.objects.exists())
+
+    def test_create_refuses_unknown_and_malformed_ids(self):
+        for bad_id in ("01ARZ3NDEKTSV4RRFFQ69G5FAV", "not-an-id"):
+            for field, message in (
+                ("supplier_id", "Supplier not found."),
+                ("product_id", "Product not found."),
+            ):
+                payload = {
+                    "product_id": str(self.product.id),
+                    "supplier_id": str(self.supplier.id),
+                    field: bad_id,
+                }
+
+                resp = self.client.post("/product-suppliers/", payload, format="json")
+
+                self.assertEqual(resp.status_code, 400, resp.data)
+                self.assertEqual(resp.data, {field: [message]})
+
+    def test_update_refuses_another_companys_supplier(self):
+        ps = self._linked_product_supplier()
+        supplier, _ = self._other_companys_supplier_and_product()
+
+        resp = self.client.patch(
+            f"/product-suppliers/{ps.id}/", {"supplier_id": str(supplier.id)}, format="json"
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"supplier_id": ["Supplier not found."]})
+        ps.refresh_from_db()
+        self.assertEqual(str(ps.supplier_id), str(self.supplier.id))
+
+    def test_update_refuses_another_companys_product(self):
+        ps = self._linked_product_supplier()
+        _, product = self._other_companys_supplier_and_product()
+
+        resp = self.client.patch(
+            f"/product-suppliers/{ps.id}/", {"product_id": str(product.id)}, format="json"
+        )
+
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(resp.data, {"product_id": ["Product not found."]})
+        ps.refresh_from_db()
+        self.assertEqual(str(ps.product_id), str(self.product.id))
+
+    def test_update_supplier_link_only(self):
+        ps = self._linked_product_supplier()
+
+        resp = self.client.patch(
+            f"/product-suppliers/{ps.id}/",
+            {"supplier_link": "https://supplier.com/product-y"},
+            format="json",
+        )
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["supplier_link"], "https://supplier.com/product-y")
 
 
 class MoneySerializationCrudContractTest(TestCase):

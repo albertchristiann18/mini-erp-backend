@@ -908,11 +908,15 @@ class PurchaseOrderService:
                 setattr(po, attr, value)
         po.save(update_fields=updated_fields)
 
-        if "exchange_rate" in updated_fields and po.exchange_rate:
-            self._recalculate_item_prices(po)
-
         if details_data is not None:
             self._update_order_details(po, details_data, old_status, new_status or old_status)
+
+        # Quantity and price are editable only in DRAFT and ORDERED; later lines are receipts.
+        if "exchange_rate" in updated_fields or (
+            details_data is not None
+            and old_status in (PurchaseOrder.POStatus.DRAFT, PurchaseOrder.POStatus.ORDERED)
+        ):
+            self._recalculate_item_prices(po)
 
         if new_has_discount is False:
             po.order_details.update(
@@ -1111,8 +1115,7 @@ class PurchaseOrderService:
     def _recalculate_item_prices(self, po: "PurchaseOrder") -> None:
         """Recalculate all item base prices using the PO's current exchange_rate.
 
-        Called on create, and when exchange_rate is set or changed on a DRAFT PO so that
-        items created before the rate was known get their IDR prices filled in.
+        Called on create, on exchange_rate updates, and on DRAFT/ORDERED item edits.
         """
         if not po.exchange_rate:
             return
@@ -1120,7 +1123,7 @@ class PurchaseOrderService:
         details = list(po.order_details.all())
         to_update = []
         for detail in details:
-            if not detail.unit_price_foreign:
+            if detail.unit_price_foreign is None:
                 continue
             unit_price_foreign = Decimal(str(detail.unit_price_foreign))
             disc_foreign = Decimal(str(detail.discounted_unit_price_foreign or unit_price_foreign))
