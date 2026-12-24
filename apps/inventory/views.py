@@ -25,7 +25,9 @@ from apps.inventory.serializers import (
     WarehouseSerializer,
 )
 from apps.inventory.services.inventory_service import InventoryService
+from apps.marketplace.selectors import get_company_channel
 from core.permissions import IsStaffOrReadOnly
+from core.selectors import get_or_not_found
 from core.utils import round_money_to_int
 
 
@@ -102,6 +104,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
     def marketplace_reconcile(self, request: Request) -> Response:
         file_obj = request.FILES.get("file")
         marketplace_id = request.data.get("marketplace_id", "")
+        channel_id = request.data.get("channel", "")
         warehouse_id = request.data.get("warehouse_id")
         dry_run_raw = request.data.get("dry_run", "false")
         dry_run = str(dry_run_raw).lower() in ("true", "1", "yes")
@@ -110,11 +113,21 @@ class InventoryBulkViewSet(viewsets.ViewSet):
             return Response({"error": "file is required"}, status=400)
         if not warehouse_id:
             return Response({"error": "warehouse_id is required"}, status=400)
+        if channel_id and marketplace_id:
+            return Response({"error": "send either channel or marketplace_id"}, status=400)
+        get_or_not_found(
+            Warehouse.objects.all(),
+            "Warehouse not found",
+            id=warehouse_id,
+            company=request.user.profile.company,
+        )
 
         from apps.marketplace.models import CompanyMarketplace
 
         marketplace_name = marketplace_id
-        if marketplace_id:
+        if channel_id:
+            marketplace_name = get_company_channel(request.user.profile.company, channel_id).label
+        elif marketplace_id:
             cm = CompanyMarketplace.objects.filter(
                 id=marketplace_id,
                 company=request.user.profile.company,
@@ -122,7 +135,10 @@ class InventoryBulkViewSet(viewsets.ViewSet):
             if cm:
                 marketplace_name = cm.name
 
-        rows = InventoryService.parse_marketplace_xlsx(file_obj)
+        try:
+            rows = InventoryService.parse_marketplace_xlsx(file_obj)
+        except ValidationError as error:
+            return Response({"error": error.messages[0]}, status=400)
         if not rows:
             return Response(
                 {

@@ -269,6 +269,10 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
 class SalesOrderListSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
+    sales_channel = serializers.CharField(
+        source="sales_channel_id", read_only=True, allow_null=True
+    )
+    platform = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta:
         model = SalesOrder
@@ -280,7 +284,10 @@ class SalesOrderListSerializer(serializers.ModelSerializer):
             "customer_name",
             "marketplace_order_id",
             "marketplace_order_number",
+            "sales_channel",
+            "platform",
             "subtotal",
+            "total_cogs",
             "net_revenue",
             "gross_profit",
             "order_date",

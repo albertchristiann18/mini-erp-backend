@@ -8,7 +8,9 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
+from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesReturn
+from apps.sales.selectors import filter_by_platform
 from apps.sales.serializers import (
     SalesOrderCreateSerializer,
     SalesOrderDetailSerializer,
@@ -49,6 +51,15 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             qs = qs.filter(status=status_filter)
         if source_platform_filter:
             qs = qs.filter(source_platform=source_platform_filter)
+        platform = self.request.query_params.get("platform")
+        if platform:
+            qs = filter_by_platform(qs, platform)
+        channel_id = self.request.query_params.get("sales_channel")
+        if channel_id:
+            company = self.request.user.profile.company
+            qs = qs.filter(sales_channel=get_company_channel(company, channel_id))
+        if self.action == "list":
+            qs = qs.select_related("sales_channel", "warehouse")
         date_from = self.request.query_params.get("date_from")
         date_to = self.request.query_params.get("date_to")
         if date_from:

@@ -85,6 +85,10 @@ class MarketplaceConnection(TimeStampedModel):
     def __str__(self) -> str:
         return f"{self.company.name} - {self.platform}"
 
+    @property
+    def label(self) -> str:
+        return self.display_name or self.get_platform_display()
+
 
 class CompanyMarketplace(DefaultModel):
     """Company-scoped sales channel. Each company owns their own list."""

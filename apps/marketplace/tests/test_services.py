@@ -1,11 +1,14 @@
 from django.test import TestCase
+from rest_framework.exceptions import NotFound
 
 from apps.catalog.tests.factories import ProductFactory
 from apps.marketplace.models import ProductBusinessEntity
+from apps.marketplace.selectors import get_company_channel
 from apps.marketplace.services.business_entity_service import BusinessEntityService
 from apps.marketplace.tests.factories import (
     BrandFactory,
     CompanyMarketplaceFactory,
+    MarketplaceConnectionFactory,
     ProductBusinessEntityFactory,
 )
 from core.factories import CompanyFactory
@@ -169,3 +172,14 @@ class TestCompanyMarketplaceService(TestCase):
         self.assertEqual(len(result), 3)
         names = sorted(m.name for m in result)
         self.assertEqual(names, ["Lazada", "Shopee", "TikTok"])
+
+
+class TestGetCompanyChannel(TestCase):
+    def test_returns_own_channel_and_hides_another_companys(self):
+        company = CompanyFactory()
+        own = MarketplaceConnectionFactory(company=company)
+        foreign = MarketplaceConnectionFactory(company=CompanyFactory())
+
+        self.assertEqual(get_company_channel(company, str(own.id)), own)
+        with self.assertRaises(NotFound):
+            get_company_channel(company, str(foreign.id))
