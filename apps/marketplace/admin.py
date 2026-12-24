@@ -6,6 +6,7 @@ from apps.marketplace.models import (
     Marketplace,
     MarketplaceConnection,
     ProductBusinessEntity,
+    ProductEntityConflict,
 )
 
 
@@ -35,3 +36,9 @@ class BrandAdmin(admin.ModelAdmin):
 @admin.register(ProductBusinessEntity)
 class ProductBusinessEntityAdmin(admin.ModelAdmin):
     list_display = ["product", "business_entity"]
+
+
+@admin.register(ProductEntityConflict)
+class ProductEntityConflictAdmin(admin.ModelAdmin):
+    list_display = ["product", "company", "reason", "resolved_at"]
+    list_filter = ["reason"]

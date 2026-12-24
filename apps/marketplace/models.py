@@ -165,3 +165,32 @@ class ProductBusinessEntity(DefaultModel):
 
     def __str__(self) -> str:
         return f"{self.product.sku_code} → {self.business_entity.name}"
+
+
+class ProductEntityConflict(DefaultModel):
+    """Legacy brand links that could not be mapped to one entity without an admin decision."""
+
+    class Reason(models.TextChoices):
+        MULTIPLE_ENTITIES = "MULTIPLE_ENTITIES", "Multiple entities"
+        DIRECT_MISMATCH = "DIRECT_MISMATCH", "Direct assignment mismatch"
+
+    id = ULIDField(
+        primary_key=True,
+        default=generate_ulid,
+        editable=False,
+        db_column="product_entity_conflict_id",
+    )
+    product = models.OneToOneField(
+        "catalog.Product",
+        on_delete=models.CASCADE,
+        related_name="entity_conflict",
+    )
+    candidate_entity_ids = models.JSONField(default=list)
+    reason = models.CharField(max_length=32, choices=Reason.choices)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "marketplace_product_entity_conflict"
+
+    def __str__(self) -> str:
+        return f"{self.product.sku_code}: {self.reason}"

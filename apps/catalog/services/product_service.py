@@ -9,6 +9,7 @@ from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models.fields.files import FieldFile
+from django.utils import timezone
 from PIL import Image
 
 from apps.catalog.models import (
@@ -110,6 +111,10 @@ def select_product_photo(
 
     gallery = _first_gallery_photo(product)
     return cast(FieldFile, gallery.image if gallery and gallery.image else product.product_photo)
+
+
+class EntityClearRefusedError(ValueError):
+    """The product's stock or open orders do not allow clearing its business entity."""
 
 
 class ProductService:
@@ -351,21 +356,84 @@ class ProductService:
                     exc_info=True,
                 )
 
+    @transaction.atomic
+    def update_product(self, product_id: str, company_id: str, changes: dict[str, Any]) -> Product:
+        fields = dict(changes)
+        if "business_entity_id" in fields:
+            product = self.move_to_business_entity(
+                product_id, fields.pop("business_entity_id"), company_id
+            )
+        else:
+            product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
+        for name, value in fields.items():
+            setattr(product, name, value)
+        product.save()
+        return product
+
+    @transaction.atomic
     def move_to_business_entity(
-        self, product_id: str, business_entity_id: str, company_id: str
+        self, product_id: str, business_entity_id: str | None, company_id: str
     ) -> Product:
-        from apps.marketplace.models import BusinessEntity
+        from apps.marketplace.models import BusinessEntity, ProductEntityConflict
 
         try:
-            product = Product.objects.get(id=product_id, company_id=company_id)
-            business_entity = BusinessEntity.objects.get(
-                id=business_entity_id, company_id=company_id
+            product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
+            business_entity = (
+                None
+                if business_entity_id is None
+                else BusinessEntity.objects.get(id=business_entity_id, company_id=company_id)
             )
         except (Product.DoesNotExist, BusinessEntity.DoesNotExist):
             raise ValueError("Product or business entity not found for this company")
-        product.business_entity = business_entity
-        product.save(update_fields=["business_entity", "udate"])
+
+        old_entity_id = getattr(product, "business_entity_id")
+        new_entity_id = business_entity.id if business_entity else None
+        if new_entity_id != old_entity_id:
+            if business_entity is None and self._has_stock_or_open_orders(product):
+                raise EntityClearRefusedError(
+                    "Cannot clear the business entity while the product has stock "
+                    "or open sales or purchase orders"
+                )
+            product.business_entity = business_entity
+            product.save(update_fields=["business_entity", "udate"])
+            if business_entity is not None:
+                now = timezone.now()
+                ProductEntityConflict.objects.filter(
+                    product=product, resolved_at__isnull=True
+                ).update(resolved_at=now, udate=now)
+            logger.info(
+                "Product %s moved from business entity %s to %s",
+                product.id,
+                old_entity_id,
+                new_entity_id,
+            )
         return product
+
+    def _has_stock_or_open_orders(self, product: Product) -> bool:
+        from apps.inventory.models import ProductCogs, ProductVariantWarehouse
+        from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
+        from apps.sales.models import SalesOrder, SalesOrderItem
+
+        closed_sales = [
+            SalesOrder.OrderStatus.COMPLETED,
+            SalesOrder.OrderStatus.CANCELLED,
+            SalesOrder.OrderStatus.RETURNED,
+        ]
+        closed_purchases = [PurchaseOrder.POStatus.COMPLETED, PurchaseOrder.POStatus.CANCELLED]
+        return (
+            ProductVariantWarehouse.objects.filter(
+                product_variant__product=product, physical_qty__gt=0
+            ).exists()
+            or ProductCogs.objects.filter(
+                product_variant__product=product, is_active=True, remaining_qty__gt=0
+            ).exists()
+            or SalesOrderItem.objects.filter(product_variant__product=product)
+            .exclude(sales_order__status__in=closed_sales)
+            .exists()
+            or PurchaseOrderDetail.objects.filter(product_variant__product=product)
+            .exclude(purchase_order__status__in=closed_purchases)
+            .exists()
+        )
 
     def update_variant_base_price(
         self, variant_id: str, base_price: Decimal
