@@ -36,9 +36,7 @@ mini-erp/
 │   │   ├── services/
 │   │   │   ├── __init__.py
 │   │   │   ├── accounts_payable_service.py
-│   │   │   ├── expense_service.py
-│   │   │   ├── report_service.py
-│   │   │   └── stock_report_service.py
+│   │   │   └── expense_service.py
 │   │   ├── __init__.py
 │   │   ├── admin.py
 │   │   ├── factories.py
@@ -106,8 +104,7 @@ mini-erp/
 │   └── sales/                         # Sales Orders, Returns, COGS
 │       ├── migrations/
 │       │   ├── 0001_initial.py
-│       │   ├── 0002_add_so_return_number_sequences.py
-│       │   └── 0003_salesorder_source_platform.py
+│       │   └── 0002_add_so_return_number_sequences.py
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── cogs_consumption.py
@@ -190,8 +187,6 @@ Tracks financial obligations and income.
 **Services** (`services/`):
 - `AccountsPayableService` — `create_payable_from_po()`, `record_payment()` (with over-payment guard), `get_outstanding()`, `create_receivable_from_so()`, `settle_receivable()`
 - `ExpenseService` — CRUD with category validation
-- `ReportService` — Aggregation/reporting queries
-- `StockReportService` — Inventory valuation report
 
 ---
 
@@ -242,7 +237,7 @@ Order management with FIFO COGS consumption and marketplace support.
 
 | Model | Purpose | Key Fields |
 |---|---|---|
-| `SalesOrder` | Sales order (status machine) | `order_number` (auto: SO-YYYY-NNN), `marketplace` (FK), `source_platform` (SHOPEE/TIKTOK/MANUAL), `status` (PENDING→CONFIRMED→SHIPPING→DELIVERED→COMPLETED→RETURNED), `warehouse`, `customer_*`, `shipping_*`, `order_date` through `completed_date`, `courier_name`, `tracking_number`, financial fields (`subtotal`, `total_discount`, `net_revenue`, `gross_profit`, etc.) |
+| `SalesOrder` | Sales order (status machine) | `order_number` (auto: SO-YYYY-NNN), `sales_channel` (FK, required), `status` (PENDING→CONFIRMED→SHIPPING→DELIVERED→COMPLETED→RETURNED), `warehouse`, `customer_*`, `shipping_*`, `order_date` through `completed_date`, `courier_name`, `tracking_number`, financial fields (`subtotal`, `total_discount`, `net_revenue`, `gross_profit`, etc.) |
 | `SalesOrderItem` | Line items on an SO | `product_variant` (FK), `quantity`, `selling_price`, `discount_amount`, `commission_fee`, `service_fee`, `total_marketplace_fee`, `actual_cogs_per_unit`, `actual_cogs_total`, `line_total` |
 | `SalesOrderCogsDetail` | FIFO consumption record | `sales_order_item` (FK), `product_cogs` (FK), `quantity_consumed`, `cogs_per_unit`, `total_cogs` |
 | `SalesReturn` | Customer return | `return_number` (auto), `sales_order` (FK), `status` (REQUESTED→APPROVED→RECEIVED→REJECTED), `refund_amount` |

@@ -9,7 +9,8 @@ Usage:
         --finops-file /path/to/Mirakokids_FinOps.xlsx \\
         --po-detail-file /path/to/PO_Detail.xlsx \\
         --po-tracker-file /path/to/PO_Tracker.xlsx \\
-        --sales-file /path/to/Sales_Tracker.xlsx
+        --sales-file /path/to/Sales_Tracker.xlsx \\
+        --channel <shopee-sales-channel-id>
 """
 
 from argparse import ArgumentParser
@@ -17,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import openpyxl
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
 
+from apps.sales.services.sales_import_service import get_import_channel
 from core.models import Company
 from core.services.migrate_service import (
     step_attach_files,
@@ -50,6 +53,9 @@ class Command(BaseCommand):
         )
         parser.add_argument("--sales-file", required=True, help="Sales Order Tracker.xlsx")
         parser.add_argument("--company", default="Mirako", help="Company name (default: Mirako)")
+        parser.add_argument(
+            "--channel", help="Shopee sales channel ID; required unless --skip-sales"
+        )
         parser.add_argument("--skip-files", action="store_true", help="Skip R2 file upload step")
         parser.add_argument("--skip-reset", action="store_true", help="Skip DB reset step")
         parser.add_argument("--skip-seed", action="store_true", help="Skip user/company seed step")
@@ -86,6 +92,16 @@ class Command(BaseCommand):
         ]:
             if not Path(path).exists():
                 raise CommandError(f"{name}: file not found: {path}")
+
+        # Fail before the destructive reset, not at the sales step.
+        if not options["skip_sales"]:
+            target = Company.objects.filter(name=company_name).first()
+            if target is None or not options["channel"]:
+                raise CommandError("--channel of an existing company is required for sales.")
+            try:
+                get_import_channel(target, options["channel"])
+            except ValidationError as exc:
+                raise CommandError(" ".join(exc.messages)) from exc
 
         if not options["skip_reset"]:
             self.stdout.write("=== Step 1: Reset ===\n")
@@ -151,7 +167,13 @@ class Command(BaseCommand):
 
         if not options["skip_sales"]:
             self.stdout.write("=== Step 6: Sales orders ===\n")
-            call_command("import_sales", file=sales_file, company=company_name, stdout=self.stdout)
+            call_command(
+                "import_sales",
+                file=sales_file,
+                company=company_name,
+                channel=options["channel"],
+                stdout=self.stdout,
+            )
 
         if not options["skip_files"]:
             self.stdout.write("=== Step 8: File attachments ===\n")

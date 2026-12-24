@@ -5,6 +5,11 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
+from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.services.skipped_sync_order_service import (
+    clear_skipped_sync_orders,
+    mark_skipped_sync_order,
+)
 from apps.marketplace.tiktok.client import TikTokAPIError, TikTokClient
 from apps.marketplace.tiktok.models import TikTokShop, TikTokSyncLog
 from apps.sales.models import SalesOrder
@@ -28,6 +33,9 @@ class TikTokOrderSyncer:
     def __init__(self, shop: TikTokShop):
         self.shop = shop
         self.client = TikTokClient(shop)
+        self.channel = MarketplaceConnection.objects.filter(
+            tiktok_shop=shop, company=shop.company, platform="TIKTOK"
+        ).first()
 
     def sync_orders(self, order_ids: Optional[List[str]] = None) -> int:
         """Fetch orders from TikTok and upsert as SalesOrders."""
@@ -67,8 +75,13 @@ class TikTokOrderSyncer:
         tiktok_status = order_data.get("status", "UNPAID")
         internal_status = TIKTOK_TO_INTERNAL_STATUS.get(tiktok_status, "PENDING")
 
+        if not self.channel:
+            mark_skipped_sync_order(self.shop.company, "TIKTOK", self.shop.shop_id, order_id)
+            return None
+
         # Skip if already exists
         existing = SalesOrder.objects.filter(
+            sales_channel=self.channel,
             marketplace_order_id=order_id,
         ).first()
 
@@ -78,6 +91,7 @@ class TikTokOrderSyncer:
                 service.update_sales_order(existing, {"status": internal_status})
             except Exception as e:
                 logger.warning(f"Could not update order {order_id} status: {e}")
+            clear_skipped_sync_orders(self.shop.company, "TIKTOK", [order_id])
             return existing
 
         if not self.shop.warehouse:
@@ -118,6 +132,7 @@ class TikTokOrderSyncer:
         so_data = {
             "company_id": str(self.shop.company.pk),
             "warehouse_id": str(self.shop.warehouse.pk),
+            "sales_channel_id": self.channel.pk,
             "marketplace_order_id": order_id,
             "marketplace_order_number": order_id,
             "status": internal_status,
@@ -135,6 +150,7 @@ class TikTokOrderSyncer:
 
         service = SalesOrderService()
         so = service.create_sales_order(so_data)
+        clear_skipped_sync_orders(self.shop.company, "TIKTOK", [order_id])
         logger.info(f"Created SalesOrder {so.order_number} from TikTok order {order_id}")
         return so
 

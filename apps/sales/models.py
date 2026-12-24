@@ -15,34 +15,19 @@ class SalesOrder(DefaultModel):
         CANCELLED = "CANCELLED", "Cancelled"
         RETURNED = "RETURNED", "Returned"
 
-    class SourcePlatform(models.TextChoices):
-        SHOPEE = "SHOPEE", "Shopee"
-        TIKTOK = "TIKTOK", "TikTok"
-        MANUAL = "MANUAL", "Manual"
-
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="sales_order_id"
     )
     order_number = models.CharField(max_length=100, unique=True, editable=False, default="")
-    marketplace = models.ForeignKey(
-        "marketplace.Marketplace", on_delete=models.SET_NULL, null=True, blank=True
-    )
     marketplace_order_id = models.CharField(max_length=255, db_index=True, blank=True, default="")
     marketplace_order_number = models.CharField(max_length=255, blank=True, default="")
     sales_channel = models.ForeignKey(
         "marketplace.MarketplaceConnection",
         on_delete=models.PROTECT,
-        null=True,
-        blank=True,
         related_name="sales_orders",
     )
     status = models.CharField(
         max_length=20, choices=OrderStatus.choices, default=OrderStatus.PENDING
-    )
-    source_platform = models.CharField(
-        max_length=10,
-        choices=SourcePlatform.choices,
-        default=SourcePlatform.MANUAL,
     )
     warehouse = models.ForeignKey("inventory.Warehouse", on_delete=models.PROTECT)
     customer_name = models.CharField(max_length=255, blank=True, default="")
@@ -77,10 +62,8 @@ class SalesOrder(DefaultModel):
         return self.order_number
 
     @property
-    def platform(self) -> str | None:
-        if self.sales_channel:
-            return self.sales_channel.platform
-        return self.source_platform or None
+    def platform(self) -> str:
+        return self.sales_channel.platform
 
 
 class SalesOrderItem(DefaultModel):

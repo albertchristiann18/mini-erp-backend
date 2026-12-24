@@ -126,7 +126,7 @@ def step_reset(stdout: Any) -> None:
                 po_number_counter,
                 inventory_stockmovement,
                 inventory_productvariantwarehouse, master_productvariantmarketplace,
-                inventory_productbusinessentity, inventory_productsupplier,
+                inventory_productsupplier,
                 inventory_productdimensionimage, master_productphoto,
                 purchasing_sourcingpoolitem, purchasing_sourcingpool,
                 master_productvariant, master_product,

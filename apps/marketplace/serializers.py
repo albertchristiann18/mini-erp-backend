@@ -8,10 +8,8 @@ from apps.inventory.models import Warehouse
 from apps.marketplace.models import (
     Brand,
     BusinessEntity,
-    CompanyMarketplace,
     Marketplace,
     MarketplaceConnection,
-    ProductBusinessEntity,
 )
 
 
@@ -31,6 +29,12 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
 
     cash_account_id = serializers.CharField(required=False, allow_null=True)
     default_warehouse_id = serializers.CharField(required=False, allow_null=True)
+
+    def validate_platform(self, value: str) -> str:
+        # Order type is read live from the channel, so a change would reclassify past orders.
+        if self.instance is not None and value != self.instance.platform:
+            raise serializers.ValidationError("Platform cannot be changed after creation")
+        return value
 
     def validate_default_warehouse_id(self, value: str | None) -> str | None:
         if value is not None:
@@ -83,27 +87,8 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
         ]
 
 
-class CompanyMarketplaceSerializer(serializers.ModelSerializer):
-    company_id = serializers.CharField(source="company.id", read_only=True)
-
-    class Meta:
-        model = CompanyMarketplace
-        fields = ["id", "company_id", "name", "is_active", "cdate", "udate"]
-        read_only_fields = ["id", "company_id", "cdate", "udate"]
-
-
-class CompanyMarketplaceWriteSerializer(serializers.Serializer):
-    name = serializers.CharField(max_length=255)
-    is_active = serializers.BooleanField(default=True)
-
-
 class BrandSerializer(serializers.ModelSerializer):
     company_id = serializers.CharField(source="company.id", read_only=True)
-    # allow_null: without it DRF drops the key when there is no marketplace
-    marketplace_id = serializers.CharField(source="marketplace.id", read_only=True, allow_null=True)
-    marketplace_name = serializers.CharField(
-        source="marketplace.name", read_only=True, allow_null=True
-    )
 
     class Meta:
         model = Brand
@@ -111,8 +96,6 @@ class BrandSerializer(serializers.ModelSerializer):
             "id",
             "company_id",
             "name",
-            "marketplace_id",
-            "marketplace_name",
             "is_active",
             "cdate",
             "udate",
@@ -121,37 +104,6 @@ class BrandSerializer(serializers.ModelSerializer):
 
 
 class BrandWriteSerializer(serializers.ModelSerializer):
-    marketplace_id = serializers.CharField(write_only=True, required=False)
-
     class Meta:
         model = Brand
-        fields = ["name", "marketplace_id", "is_active"]
-
-
-class ProductBusinessEntitySerializer(serializers.ModelSerializer):
-    product_id = serializers.CharField(source="product.id", read_only=True)
-    product_name = serializers.CharField(source="product.name", read_only=True)
-    product_sku = serializers.CharField(source="product.sku_code", read_only=True)
-    business_entity_id = serializers.CharField(source="business_entity.id", read_only=True)
-    business_entity_name = serializers.CharField(source="business_entity.name", read_only=True)
-    marketplace_id = serializers.CharField(
-        source="business_entity.marketplace.id", read_only=True, allow_null=True
-    )
-    marketplace_name = serializers.CharField(
-        source="business_entity.marketplace.name", read_only=True, allow_null=True
-    )
-
-    class Meta:
-        model = ProductBusinessEntity
-        fields = [
-            "id",
-            "product_id",
-            "product_name",
-            "product_sku",
-            "business_entity_id",
-            "business_entity_name",
-            "marketplace_id",
-            "marketplace_name",
-            "cdate",
-        ]
-        read_only_fields = fields
+        fields = ["name", "is_active"]

@@ -90,35 +90,11 @@ class MarketplaceConnection(TimeStampedModel):
         return self.display_name or self.get_platform_display()
 
 
-class CompanyMarketplace(DefaultModel):
-    """Company-scoped sales channel. Each company owns their own list."""
-
-    id = ULIDField(
-        primary_key=True, default=generate_ulid, editable=False, db_column="company_marketplace_id"
-    )
-    name = models.CharField(max_length=255)
-    is_active = models.BooleanField(default=True)
-
-    class Meta:
-        db_table = "inventory_companymarketplace"
-        unique_together = [("company", "name")]
-
-    def __str__(self) -> str:
-        return f"{self.name} ({self.company.name})"
-
-
 class Brand(DefaultModel):
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="business_entity_id"
     )
     name = models.CharField(max_length=255)
-    marketplace = models.ForeignKey(
-        CompanyMarketplace,
-        on_delete=models.PROTECT,
-        related_name="business_entities",
-        null=True,
-        blank=True,
-    )
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -126,9 +102,7 @@ class Brand(DefaultModel):
         unique_together = [("company", "name")]
 
     def __str__(self) -> str:
-        if self.marketplace is None:
-            return self.name
-        return f"{self.name} ({self.marketplace.name})"
+        return self.name
 
 
 class BusinessEntity(DefaultModel):
@@ -147,32 +121,6 @@ class BusinessEntity(DefaultModel):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.brand.name})"
-
-
-class ProductBusinessEntity(DefaultModel):
-    id = ULIDField(
-        primary_key=True,
-        default=generate_ulid,
-        editable=False,
-        db_column="product_business_entity_id",
-    )
-    product = models.ForeignKey(
-        "catalog.Product",
-        on_delete=models.CASCADE,
-        related_name="business_entities",
-    )
-    business_entity = models.ForeignKey(
-        Brand,
-        on_delete=models.CASCADE,
-        related_name="product_assignments",
-    )
-
-    class Meta:
-        db_table = "inventory_productbusinessentity"
-        unique_together = [("product", "business_entity")]
-
-    def __str__(self) -> str:
-        return f"{self.product.sku_code} → {self.business_entity.name}"
 
 
 class ProductEntityConflict(DefaultModel):
@@ -202,3 +150,25 @@ class ProductEntityConflict(DefaultModel):
 
     def __str__(self) -> str:
         return f"{self.product.sku_code}: {self.reason}"
+
+
+class SkippedSyncOrder(DefaultModel):
+    """A synced order that was not saved; cleared once the order is in the ERP."""
+
+    id = ULIDField(
+        primary_key=True,
+        default=generate_ulid,
+        editable=False,
+        db_column="skipped_sync_order_id",
+    )
+    platform = models.CharField(max_length=32, choices=MarketplaceConnection.PLATFORM_CHOICES)
+    shop_id = models.CharField(max_length=64)
+    marketplace_order_id = models.CharField(max_length=255)
+    reason = models.CharField(max_length=255)
+
+    class Meta:
+        db_table = "marketplace_skipped_sync_order"
+        unique_together = [("company", "platform", "shop_id", "marketplace_order_id")]
+
+    def __str__(self) -> str:
+        return f"{self.platform} {self.shop_id}: {self.marketplace_order_id}"

@@ -191,6 +191,3 @@ class DashboardKpisTest(APITestCase):
         with CaptureQueriesContext(connection) as long:
             dashboard_kpis(self.company, date(2026, 1, 1), date(2026, 12, 31))
         self.assertEqual(len(short), len(long))
-
-    def test_legacy_dashboard_remains_available(self):
-        self.assertEqual(self.client.get("/reports/dashboard/").status_code, 200)

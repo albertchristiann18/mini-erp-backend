@@ -1,4 +1,3 @@
-from datetime import date
 from typing import Any
 
 from django.conf import settings
@@ -14,7 +13,6 @@ from rest_framework.exceptions import (
 )
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import MultiPartParser
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -44,19 +42,14 @@ from apps.finance.selectors import (
 from apps.finance.serializers import (
     AccountsPayableSerializer,
     AccountsReceivableSerializer,
-    BalanceSheetSerializer,
     CashAccountSerializer,
-    CashFlowSerializer,
     CloseCheckSerializer,
     ClosePeriodSerializer,
     CogsQuerySerializer,
-    CogsReportSerializer,
     CogsSalesQuerySerializer,
     CompanyCutoffSerializer,
     DashboardKPIQuerySerializer,
-    DashboardKPISerializer,
     HeldShopeeOrderFixSerializer,
-    IncomeStatementSerializer,
     OpeningsPeriodSerializer,
     OpeningsUploadSerializer,
     OpeningsWriteSerializer,
@@ -70,7 +63,6 @@ from apps.finance.serializers import (
     SettleReceivableSerializer,
     ShopeeIncomeHoldResolveSerializer,
     ShopeeOrderUploadSerializer,
-    StockMovementReportSerializer,
     SubcategorySerializer,
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
@@ -86,7 +78,6 @@ from apps.finance.services.recap_service import (
     shopee_withdrawal_warning,
     update_recap,
 )
-from apps.finance.services.report_service import ReportService
 from apps.finance.services.shopee_income_resolution_service import resolve_income_hold
 from apps.finance.services.shopee_income_upload_service import (
     list_income_holds,
@@ -98,7 +89,6 @@ from apps.finance.services.shopee_order_upload_service import (
     upload_orders,
 )
 from apps.finance.services.shopee_saldo_upload_service import upload_saldo
-from apps.finance.services.stock_report_service import StockReportService
 from apps.finance.services.subcategory_service import (
     create_subcategory,
     delete_subcategory,
@@ -343,103 +333,6 @@ class AccountsReceivableViewSet(viewsets.ModelViewSet):
             )
         except ValidationError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
-
-
-class ReportViewSet(viewsets.ViewSet):
-    """All report endpoints — read only."""
-
-    permission_classes = [IsAuthenticated]
-
-    @action(detail=False, methods=["get"], url_path="income-statement")
-    def income_statement(self, request: Request) -> Response:
-        """GET /reports/income-statement/?start_date=&end_date="""
-        company_id = str(request.user.profile.company.id)
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-        if not start_date or not end_date:
-            return Response(
-                {"error": "start_date and end_date are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        data = ReportService().income_statement(
-            company_id, date.fromisoformat(start_date), date.fromisoformat(end_date)
-        )
-        return Response(IncomeStatementSerializer(data).data)
-
-    @action(detail=False, methods=["get"], url_path="balance-sheet")
-    def balance_sheet(self, request: Request) -> Response:
-        """GET /reports/balance-sheet/?as_of_date="""
-        company_id = str(request.user.profile.company.id)
-        as_of_date = request.query_params.get("as_of_date")
-        if not as_of_date:
-            return Response(
-                {"error": "as_of_date is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        data = ReportService().balance_sheet(company_id, date.fromisoformat(as_of_date))
-        return Response(BalanceSheetSerializer(data).data)
-
-    @action(detail=False, methods=["get"], url_path="cash-flow")
-    def cash_flow(self, request: Request) -> Response:
-        """GET /reports/cash-flow/?start_date=&end_date="""
-        company_id = str(request.user.profile.company.id)
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-        if not start_date or not end_date:
-            return Response(
-                {"error": "start_date and end_date are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        data = ReportService().cash_flow_statement(
-            company_id, date.fromisoformat(start_date), date.fromisoformat(end_date)
-        )
-        return Response(CashFlowSerializer(data).data)
-
-    @action(detail=False, methods=["get"])
-    def dashboard(self, request: Request) -> Response:
-        """GET /reports/dashboard/"""
-        company_id = str(request.user.profile.company.id)
-        data = ReportService().dashboard_kpis(company_id)
-        return Response(DashboardKPISerializer(data).data)
-
-    @action(detail=False, methods=["get"], url_path="stock-movement")
-    def stock_movement(self, request: Request) -> Response:
-        """GET /reports/stock-movement/?start_date=&end_date=&warehouse_id=&variant_id="""
-        company_id = str(request.user.profile.company.id)
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-        if not start_date or not end_date:
-            return Response(
-                {"error": "start_date and end_date are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        data = StockReportService().stock_movement_report(
-            company_id=company_id,
-            start_date=date.fromisoformat(start_date),
-            end_date=date.fromisoformat(end_date),
-            warehouse_id=request.query_params.get("warehouse_id"),
-            product_variant_id=request.query_params.get("variant_id"),
-        )
-        return Response(StockMovementReportSerializer(data, many=True).data)
-
-    @action(detail=False, methods=["get"])
-    def cogs(self, request: Request) -> Response:
-        """GET /reports/cogs/?start_date=&end_date=&sales_order_id="""
-        company_id = str(request.user.profile.company.id)
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-        if not start_date or not end_date:
-            return Response(
-                {"error": "start_date and end_date are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        data = StockReportService().cogs_report(
-            company_id=company_id,
-            start_date=date.fromisoformat(start_date),
-            end_date=date.fromisoformat(end_date),
-            sales_order_id=request.query_params.get("sales_order_id"),
-        )
-        return Response(CogsReportSerializer(data, many=True).data)
 
 
 class FinanceScopesView(APIView):

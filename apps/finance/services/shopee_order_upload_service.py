@@ -22,6 +22,7 @@ from apps.finance.services.openings_service import (
 from apps.finance.services.period_service import PeriodClosed, period_bounds, period_for
 from apps.inventory.models import Warehouse
 from apps.marketplace.models import BusinessEntity, MarketplaceConnection
+from apps.marketplace.services.skipped_sync_order_service import clear_skipped_sync_orders
 from apps.sales.models import (
     SalesOrder,
     SalesOrderCogsDetail,
@@ -171,7 +172,6 @@ def _apply_orders(
                 ),
             )
         )
-        if order.sales_channel is not None
     }
     cancellation_orders = [
         order
@@ -494,7 +494,9 @@ def _apply_orders(
             }
             if (
                 old != canonical
-                or existing.order_date != ordered
+                # The export has minute precision; synced orders carry seconds.
+                or existing.order_date.replace(second=0, microsecond=0)
+                != ordered.replace(second=0, microsecond=0)
                 or (
                     paid is not None
                     and (existing.confirmed_date or existing.shopee_paid_date) != paid
@@ -597,7 +599,6 @@ def _apply_orders(
                     "warehouse_id": str(warehouse.pk),
                     "sales_channel_id": sales_channel.id,
                     "marketplace_order_number": number,
-                    "source_platform": "SHOPEE",
                     "order_date": ordered,
                     "items": items,
                 }
@@ -633,6 +634,12 @@ def _apply_orders(
                 (order, rows, variants, event_times.get("refund", request_time), entity.pk)
             )
         created += 1
+    clear_skipped_sync_orders(
+        company,
+        "SHOPEE",
+        {number for _, number in groups}
+        - {hold.marketplace_order_number for hold in pending_holds},
+    )
     if confirmed_orders:
         SalesOrder.objects.bulk_update(confirmed_orders, ["confirmed_date"])
     if new_returns:

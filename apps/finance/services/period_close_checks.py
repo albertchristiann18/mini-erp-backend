@@ -144,8 +144,6 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
     latest: dict[Any, datetime] = {}
     order_days: dict[Any, set[date]] = {}
     for order in channel_orders:
-        if order.sales_channel is None:
-            continue
         channel_id = order.sales_channel.pk
         order_days.setdefault(channel_id, set()).add(order.order_date.astimezone(COMPANY_TZ).date())
         for moment in (
@@ -208,7 +206,7 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
     )
     for receivable in receivables.order_by("sales_order__confirmed_date", "sales_order_id"):
         order = receivable.sales_order
-        if order.sales_channel is None or order.confirmed_date is None:
+        if order.confirmed_date is None:
             continue
         if order.sales_channel.shopee_shop is not None:
             continue

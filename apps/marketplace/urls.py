@@ -9,16 +9,6 @@ router.register(
     views.MarketplaceConnectionViewSet,
     basename="marketplace-connection",
 )
-router.register(
-    r"company-marketplaces",
-    views.CompanyMarketplaceViewSet,
-    basename="company-marketplace",
-)
 router.register(r"business-entities", views.BrandViewSet, basename="business-entity")
-router.register(
-    r"product-business-entities",
-    views.ProductBusinessEntityViewSet,
-    basename="product-business-entity",
-)
 
 urlpatterns = router.urls

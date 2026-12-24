@@ -54,7 +54,6 @@ def financial_position_sales(
 
     manual_orders = SalesOrder.objects.filter(
         company=company,
-        source_platform=SalesOrder.SourcePlatform.MANUAL,
         sales_channel__company=company,
         sales_channel__platform="MANUAL",
         sales_channel__business_entity=entity,
@@ -136,7 +135,6 @@ def financial_position_sales(
             owner = next(iter(affected))
         elif (
             not booked
-            and order.sales_channel
             and order.sales_channel.company.pk == company.pk
             and order.sales_channel.business_entity
         ):

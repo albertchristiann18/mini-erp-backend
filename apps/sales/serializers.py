@@ -68,7 +68,6 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
     warehouse_id = serializers.CharField(write_only=True)
     company_id = serializers.CharField(write_only=True, required=False)
     sales_channel_id = serializers.CharField(write_only=True, required=False)
-    marketplace_id = serializers.CharField(write_only=True, required=False, allow_null=True)
 
     class Meta:
         model = SalesOrder
@@ -76,8 +75,6 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
             "warehouse_id",
             "company_id",
             "sales_channel_id",
-            "marketplace_id",
-            "source_platform",
             "marketplace_order_id",
             "marketplace_order_number",
             "customer_name",
@@ -219,19 +216,14 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
     returns = SalesReturnSerializer(many=True, read_only=True)
     warehouse = serializers.CharField(read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
-    marketplace = serializers.CharField(read_only=True)
-    sales_channel = serializers.CharField(
-        source="sales_channel_id", read_only=True, allow_null=True
-    )
+    sales_channel = serializers.CharField(source="sales_channel_id", read_only=True)
 
     class Meta:
         model = SalesOrder
         fields = [
             "id",
             "order_number",
-            "marketplace",
             "sales_channel",
-            "source_platform",
             "marketplace_order_id",
             "marketplace_order_number",
             "status",
@@ -269,10 +261,8 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
 class SalesOrderListSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
-    sales_channel = serializers.CharField(
-        source="sales_channel_id", read_only=True, allow_null=True
-    )
-    platform = serializers.CharField(read_only=True, allow_null=True)
+    sales_channel = serializers.CharField(source="sales_channel_id", read_only=True)
+    platform = serializers.CharField(read_only=True)
 
     class Meta:
         model = SalesOrder

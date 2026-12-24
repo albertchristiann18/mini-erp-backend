@@ -21,8 +21,9 @@ from apps.finance.selectors import (
 )
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.inventory.models import StockMovement
+from apps.marketplace.models import MarketplaceConnection
 from apps.marketplace.selectors import get_company_channel
-from apps.sales.models import SalesOrder, SalesOrderItem
+from apps.sales.models import SalesOrderItem
 from core.models import Company
 
 
@@ -75,7 +76,9 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     entities = filter_scoped_entity(company, entities, params.get("entity"))
     start, end = period_bounds(company, params["period"])
     channel = params.get("channel")
-    if channel and channel not in SalesOrder.SourcePlatform.values:
+    # Frozen periods may carry a platform name instead of a channel id.
+    platforms = dict(MarketplaceConnection.PLATFORM_CHOICES)
+    if channel and channel not in platforms:
         channel = str(get_company_channel(company, channel).pk)
     keys = (
         "confirmed_gross",
@@ -164,10 +167,8 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         rows = rows.exclude(
             Q(business_entity_id=entity_id) & Q(sales_order__confirmed_date__lte=opening_end)
         )
-    if channel in SalesOrder.SourcePlatform.values:
-        rows = rows.filter(
-            sales_order__sales_channel__isnull=True, sales_order__source_platform=channel
-        )
+    if channel in platforms:
+        rows = rows.none()
     elif channel:
         rows = rows.filter(sales_order__sales_channel_id=channel)
     if params.get("sku"):
@@ -237,9 +238,7 @@ def cogs_sales_rows(
                 "confirmed": order.confirmed_date,
                 "order_id": str(order.id),
                 "order_number": order.order_number,
-                "channel": str(getattr(order, "sales_channel_id"))
-                if getattr(order, "sales_channel_id")
-                else order.source_platform,
+                "channel": str(getattr(order, "sales_channel_id")),
                 "sku": item.product_variant.sku_variant_code,
                 "quantity": item.quantity,
                 "cogs_per_unit": _money(cost / item.quantity) if item.quantity else "0",

@@ -20,7 +20,6 @@ from apps.finance.services.period_service import MAX_REPORT_MONTHS
 from apps.finance.services.recap_service import RULES
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
-from core.serializers import RoundedMoneyField
 
 
 class ShopeeOrderUploadSerializer(serializers.Serializer):
@@ -192,120 +191,6 @@ class SettleReceivableSerializer(serializers.Serializer):
     )
     settlement_date = serializers.DateField()
     marketplace_settlement_id = serializers.CharField(required=False, default="")
-
-
-class ExpenseBreakdownItemSerializer(serializers.Serializer):
-    category_name = serializers.CharField()
-    total_amount = RoundedMoneyField()
-
-
-class IncomeStatementSerializer(serializers.Serializer):
-    period = serializers.DictField()
-    gross_revenue = RoundedMoneyField()
-    total_discount = RoundedMoneyField()
-    net_revenue = RoundedMoneyField()
-    marketplace_fees = RoundedMoneyField()
-    shipping_cost_seller = RoundedMoneyField()
-    cogs = RoundedMoneyField()
-    gross_profit = RoundedMoneyField()
-    operating_expenses = RoundedMoneyField()
-    operating_expenses_breakdown = ExpenseBreakdownItemSerializer(many=True)
-    net_profit = RoundedMoneyField()
-    net_profit_margin_pct = serializers.FloatField()
-
-
-class BalanceSheetAssetsSerializer(serializers.Serializer):
-    inventory_value = RoundedMoneyField()
-    accounts_receivable = RoundedMoneyField()
-    total_assets = RoundedMoneyField()
-
-
-class BalanceSheetLiabilitiesSerializer(serializers.Serializer):
-    accounts_payable = RoundedMoneyField()
-    total_liabilities = RoundedMoneyField()
-
-
-class BalanceSheetEquitySerializer(serializers.Serializer):
-    retained_earnings = RoundedMoneyField()
-
-
-class BalanceSheetSerializer(serializers.Serializer):
-    as_of = serializers.CharField()
-    assets = BalanceSheetAssetsSerializer()
-    liabilities = BalanceSheetLiabilitiesSerializer()
-    equity = BalanceSheetEquitySerializer()
-
-
-class CashFlowOperatingSerializer(serializers.Serializer):
-    cash_in_sales = RoundedMoneyField()
-    cash_out_purchases = RoundedMoneyField()
-    cash_out_expenses = RoundedMoneyField()
-    net_operating = RoundedMoneyField()
-
-
-class CashFlowSerializer(serializers.Serializer):
-    period = serializers.DictField()
-    operating = CashFlowOperatingSerializer()
-    net_cash_flow = RoundedMoneyField()
-
-
-class LowStockVariantSerializer(serializers.Serializer):
-    variant_id = serializers.CharField()
-    sku = serializers.CharField()
-    name = serializers.CharField()
-    available_qty = serializers.IntegerField()
-
-
-class TopSkuSerializer(serializers.Serializer):
-    variant_id = serializers.CharField()
-    sku = serializers.CharField()
-    name = serializers.CharField()
-    qty_sold = serializers.IntegerField()
-    revenue = RoundedMoneyField()
-
-
-class DashboardKPISerializer(serializers.Serializer):
-    today_orders = serializers.IntegerField()
-    today_revenue = RoundedMoneyField()
-    mtd_orders = serializers.IntegerField()
-    mtd_revenue = RoundedMoneyField()
-    mtd_profit = RoundedMoneyField()
-    pending_orders = serializers.IntegerField()
-    outstanding_ap = RoundedMoneyField()
-    low_stock_variants = LowStockVariantSerializer(many=True)
-    top_skus_mtd = TopSkuSerializer(many=True)
-
-
-class StockMovementReportSerializer(serializers.Serializer):
-    variant_id = serializers.CharField()
-    sku = serializers.CharField()
-    name = serializers.CharField()
-    beginning_qty = serializers.IntegerField()
-    in_purchase = serializers.IntegerField()
-    out_sales = serializers.IntegerField()
-    adjustments = serializers.IntegerField()
-    returns = serializers.IntegerField()
-    ending_qty = serializers.IntegerField()
-    ending_value = RoundedMoneyField()
-
-
-class CogsFifoLayerSerializer(serializers.Serializer):
-    reference = serializers.CharField()
-    qty_consumed = serializers.IntegerField()
-    cogs_per_unit = RoundedMoneyField()
-    total = RoundedMoneyField()
-
-
-class CogsReportSerializer(serializers.Serializer):
-    order_number = serializers.CharField()
-    order_date = serializers.CharField()
-    variant_sku = serializers.CharField()
-    variant_name = serializers.CharField()
-    quantity = serializers.IntegerField()
-    selling_price = RoundedMoneyField()
-    actual_cogs_per_unit = RoundedMoneyField()
-    actual_cogs_total = RoundedMoneyField()
-    fifo_layers = CogsFifoLayerSerializer(many=True)
 
 
 class CompanyCutoffSerializer(serializers.ModelSerializer):

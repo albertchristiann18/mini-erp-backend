@@ -55,11 +55,9 @@ class SalesOrderService:
             raise ValidationError({"warehouse_id": "Invalid warehouse."})
         if not Warehouse.objects.filter(pk=data["warehouse_id"], company_id=company_id).exists():
             raise ValidationError({"warehouse_id": "Invalid warehouse."})
-        for field in ("marketplace_id", "marketplace_order_id", "marketplace_order_number"):
+        for field in ("marketplace_order_id", "marketplace_order_number"):
             if data.get(field):
                 raise ValidationError({field: "Manual orders cannot have marketplace identifiers."})
-        if data.get("source_platform", "MANUAL") != "MANUAL":
-            raise ValidationError({"source_platform": "Manual orders must use the manual source."})
         items = data.pop("items")
         if not items:
             raise ValidationError({"items": "At least one item is required."})
@@ -150,12 +148,10 @@ class SalesOrderService:
         items_data = data.pop("items", [])
         warehouse_id = data.pop("warehouse_id")
         company_id = data.pop("company_id")
-        marketplace_id = data.pop("marketplace_id", None)
 
         so = SalesOrder.objects.create(
             warehouse_id=warehouse_id,
             company_id=company_id,
-            marketplace_id=marketplace_id,
             **data,
         )
 
@@ -221,7 +217,7 @@ class SalesOrderService:
                 so.save()
                 return so
             elif new_status == SalesOrder.OrderStatus.COMPLETED:
-                if so.source_platform == SalesOrder.SourcePlatform.MANUAL and so.sales_channel:
+                if so.sales_channel.platform == "MANUAL":
                     raise ValidationError({"status": "Record payment to complete a manual order."})
                 so.status = SalesOrder.OrderStatus.COMPLETED
                 so.completed_date = data.get("completed_date") or timezone.now()

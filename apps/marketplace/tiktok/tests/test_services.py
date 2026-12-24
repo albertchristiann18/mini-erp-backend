@@ -5,6 +5,7 @@ from django.test import TestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.marketplace.tiktok.client import TikTokAPIError
 from apps.marketplace.tiktok.models import TikTokSyncLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory
@@ -40,6 +41,9 @@ class TikTokOrderSyncTest(TestCase):
         self.shop = TikTokShopFactory(
             company=self.company,
             warehouse=self.warehouse,
+        )
+        self.channel = MarketplaceConnectionFactory(
+            company=self.company, platform="TIKTOK", tiktok_shop=self.shop
         )
 
     @patch("apps.marketplace.tiktok.order_sync.TikTokClient")

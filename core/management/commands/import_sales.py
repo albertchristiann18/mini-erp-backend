@@ -2,8 +2,8 @@
 Management command: import_sales
 
 Usage:
-    uv run python manage.py import_sales --file /path/to/workbook.xlsx
-    uv run python manage.py import_sales --file /path/to/workbook.xlsx --company Mirako
+    uv run python manage.py import_sales --file /path/to/workbook.xlsx --channel <id>
+    uv run python manage.py import_sales --file /path/to/workbook.xlsx --channel <id> --company Mirako
 """
 
 from argparse import ArgumentParser
@@ -42,6 +42,9 @@ class Command(BaseCommand):
             "--company",
             default="Mirako",
             help="Company name to import into (default: Mirako)",
+        )
+        parser.add_argument(
+            "--channel", required=True, help="ID of the company's Shopee sales channel"
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
@@ -124,6 +127,7 @@ class Command(BaseCommand):
                 warehouse=warehouse,
                 variant_map=variant_map,
                 parsed_orders=all_parsed_orders,
+                channel_id=options["channel"],
             )
         except ValidationError as exc:
             raise CommandError(" ".join(exc.messages)) from exc

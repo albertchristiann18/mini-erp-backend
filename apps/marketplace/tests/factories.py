@@ -3,10 +3,10 @@ import factory
 from apps.marketplace.models import (
     Brand,
     BusinessEntity,
-    CompanyMarketplace,
     Marketplace,
     MarketplaceConnection,
-    ProductBusinessEntity,
+    ProductEntityConflict,
+    SkippedSyncOrder,
 )
 from core.factories import CompanyFactory
 
@@ -34,22 +34,12 @@ class MarketplaceConnectionFactory(factory.django.DjangoModelFactory):
     )
 
 
-class CompanyMarketplaceFactory(factory.django.DjangoModelFactory):
-    class Meta:
-        model = CompanyMarketplace
-
-    name = factory.Sequence(lambda n: f"Marketplace {n}")  # type: ignore[no-untyped-call]
-    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
-    is_active = True
-
-
 class BrandFactory(factory.django.DjangoModelFactory):
     class Meta:
         model = Brand
 
     name = factory.Sequence(lambda n: f"Brand {n}")  # type: ignore[no-untyped-call]
     company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
-    marketplace = factory.SubFactory(CompanyMarketplaceFactory)  # type: ignore[no-untyped-call]
     is_active = True
 
 
@@ -66,12 +56,21 @@ class BusinessEntityFactory(factory.django.DjangoModelFactory):
     is_active = True
 
 
-class ProductBusinessEntityFactory(factory.django.DjangoModelFactory):
+class ProductEntityConflictFactory(factory.django.DjangoModelFactory):
     class Meta:
-        model = ProductBusinessEntity
+        model = ProductEntityConflict
 
     product = factory.SubFactory("apps.catalog.tests.factories.ProductFactory")  # type: ignore[no-untyped-call]
-    business_entity = factory.SubFactory(BrandFactory)  # type: ignore[no-untyped-call]
-    company = factory.LazyAttribute(  # type: ignore[attr-defined,no-untyped-call]
-        lambda o: o.product.company
-    )
+    company = factory.LazyAttribute(lambda o: o.product.company)  # type: ignore[no-untyped-call]
+    reason = ProductEntityConflict.Reason.DIRECT_MISMATCH
+
+
+class SkippedSyncOrderFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = SkippedSyncOrder
+
+    company = factory.SubFactory(CompanyFactory)  # type: ignore[no-untyped-call]
+    platform = "SHOPEE"
+    shop_id = "1000000"
+    marketplace_order_id = factory.Sequence(lambda n: f"SKIPPED-{n}")  # type: ignore[no-untyped-call]
+    reason = "Shop has no usable sales channel"
