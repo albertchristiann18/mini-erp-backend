@@ -17,7 +17,7 @@
 | Run tests | `uv run pytest` (or `uv run pytest apps/<app>/tests.py -k <test_name>`) |
 | Understand how data flows end-to-end | See [Data Flow](#data-flow) section below |
 | Add a new Django app | Follow the [Adding a New App](#adding-a-new-app) checklist |
-| Run the app locally with Docker | `docker compose up -d` (pytest database only: `docker compose up -d db_test`) |
+| Run the app locally with Docker | `docker compose up -d` (pytest database only: `docker compose up -d backend_test_db`) |
 | Configure environment | Copy `.env.example` → `.env`, see [Environment & Configuration](#environment--configuration) |
 
 ---
@@ -155,7 +155,7 @@ mini-erp/
 ├── .pre-commit-config.yaml            # ruff fix/format + mypy
 ├── .python-version
 ├── conftest.py
-├── docker-compose.yml                 # db, db_test, setup, backend (built from checkout)
+├── docker-compose.yml                 # db, backend_test_db, setup, backend (built from checkout)
 ├── Dockerfile                         # Multi-stage: uv builder → python:3.12-slim
 ├── entrypoint.sh / entrypoint-k8s.sh
 ├── local_deploy.sh
@@ -455,7 +455,7 @@ uv run pytest apps/<app_name>/tests.py
 
 ```
 Dockerfile          # Multi-stage: uv sync (builder) → python:3.12-slim (runtime)
-docker-compose.yml  # db + db_test (postgres:15) + setup + backend, built from the checkout
+docker-compose.yml  # db + backend_test_db (postgres:15) + setup + backend, built from the checkout
 ```
 
 **Dockerfile stages:**

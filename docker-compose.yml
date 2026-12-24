@@ -14,6 +14,7 @@ x-backend-environment: &backend-environment
   CORS_ALLOWED_ORIGINS: '${CORS_ALLOWED_ORIGINS:-}'
 
 services:
+  # The app database. UI (user) testing in the browser uses this one.
   db:
     image: postgres:15
     environment:
@@ -35,7 +36,8 @@ services:
         bind:
           create_host_path: false
 
-  db_test:
+  # For backend automated tests (pytest) only. The app and UI testing use `db`.
+  backend_test_db:
     image: postgres:15
     environment:
       POSTGRES_DB: mini_erp

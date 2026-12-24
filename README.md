@@ -67,10 +67,10 @@ DJANGO_SUPERUSER_PASSWORD=changeme123
 ### 2️⃣ Start the test PostgreSQL via Docker
 
 ```bash
-docker compose up -d db_test
+docker compose up -d backend_test_db
 ```
 
-A bare `docker compose up -d` starts all services, including `db_test` on `127.0.0.1:5433`. `docker compose up -d db_test` starts only `db_test` (throwaway PostgreSQL 15 on `127.0.0.1:5433`, no volume, user and password from `DB_USER` and `DB_PASSWORD` in `.env`). `db_test` is the throwaway PostgreSQL 15 for pytest.
+A bare `docker compose up -d` starts all services, including `backend_test_db` on `127.0.0.1:5433`. `docker compose up -d backend_test_db` starts only `backend_test_db` (throwaway PostgreSQL 15 on `127.0.0.1:5433`, no volume, user and password from `DB_USER` and `DB_PASSWORD` in `.env`). `backend_test_db` is for backend automated tests (pytest) only. UI (user) testing in the browser uses the app database, `db`.
 
 
 ---
@@ -229,7 +229,7 @@ minikube service django-app-service --url
 Start the throwaway test database, then run pytest against it (`DB_HOST=localhost`, `DB_PORT=5433` in `.env`):
 
 ```bash
-docker compose up -d db_test
+docker compose up -d backend_test_db
 uv run pytest
 ```
 
