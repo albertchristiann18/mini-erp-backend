@@ -23,7 +23,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 env = environ.Env(
-    ENV=(str, "local"),
     DEBUG=(bool, True),
     SECRET_KEY=(str, "django-insecure-dev-fallback-key-change-in-production"),
     ALLOWED_HOSTS=(list, []),
