@@ -369,6 +369,13 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
             "total_order_amount",
             "total_amount",
             "procure_amount",
+            "invoice_number",
+            "invoice_date",
+            "delivery_order_number",
+            "delivery_date",
+            "forecast_delivery_date",
+            "forecast_cbm",
+            "forecast_shipping_fee_per_cbm",
             "order_details",
             "purchase_order_invoice_file",
             "delivery_order_file",
@@ -384,6 +391,8 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
             "delivery_order_invoice_file": {"required": False},
             "packing_list_file": {"required": False},
             "note": {"required": False},
+            "forecast_cbm": {"min_value": Decimal(0)},
+            "forecast_shipping_fee_per_cbm": {"min_value": Decimal(0)},
         }
         read_only_fields = [
             "purchase_order_number",
@@ -406,7 +415,7 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
         supplier_id = attrs.pop("supplier_id", None)
         if supplier_id:
             try:
-                supplier = Supplier.objects.get(id=supplier_id)
+                supplier = Supplier.objects.get(id=supplier_id, company_id=attrs["company_id"])
                 attrs["supplier"] = supplier
                 attrs["supplier_name"] = supplier.name
             except Supplier.DoesNotExist:
@@ -585,6 +594,8 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "delivery_order_invoice_file": {"required": False},
             "packing_list_file": {"required": False},
             "note": {"required": False},
+            "forecast_cbm": {"min_value": Decimal(0)},
+            "forecast_shipping_fee_per_cbm": {"min_value": Decimal(0)},
         }
         read_only_fields = [
             "total_ordered_qty",

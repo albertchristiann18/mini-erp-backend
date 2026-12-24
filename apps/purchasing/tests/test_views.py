@@ -575,6 +575,77 @@ class PurchaseOrderAPITest(TestCase):
         purchase_order = PurchaseOrder.objects.last()
         self.assertTrue(purchase_order.purchase_order_number.startswith("PO-2026-"))
 
+    def test_create_po_totals_item_prices_from_quantity_and_unit_price(self):
+        payload = {
+            "warehouse_id": str(self.warehouse.id),
+            "exchange_rate": 1,
+            "delivery_fee": 0,
+            "commission_fee_pct": 0,
+            "order_details": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "ordered_qty": 10,
+                    "unit_price_foreign": 50000,
+                }
+            ],
+        }
+
+        response = self.client.post("/purchase-order/", payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        po = PurchaseOrder.objects.get(id=response.data["id"])
+        self.assertEqual(po.total_ordered_qty, 10)
+        self.assertEqual(po.total_amount, Decimal("500000"))
+        self.assertEqual(po.order_details.get().total_price_base, Decimal("500000"))
+
+    def test_create_discounted_po_totals_from_discounted_price_and_exchange_rate(self):
+        payload = {
+            "warehouse_id": str(self.warehouse.id),
+            "exchange_rate": 2200,
+            "has_discount": True,
+            "order_details": [
+                {
+                    "product_variant_id": str(self.product_variant.id),
+                    "ordered_qty": 3,
+                    "unit_price_foreign": "15",
+                    "discounted_unit_price_foreign": "12.5",
+                }
+            ],
+        }
+
+        response = self.client.post("/purchase-order/", payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        po = PurchaseOrder.objects.get(id=response.data["id"])
+        self.assertEqual(po.total_amount, Decimal("82500"))
+
+    def test_create_po_keeps_header_details(self):
+        header = {
+            "invoice_number": "INV-1",
+            "invoice_date": "2026-10-01",
+            "delivery_order_number": "DO-1",
+            "delivery_date": "2026-10-05",
+            "forecast_delivery_date": "2026-10-04",
+            "forecast_cbm": "2.500",
+            "forecast_shipping_fee_per_cbm": "2000000.00",
+            "cbm": "1.250",
+            "weight": "10.500",
+            "shipping_fee_per_cbm": "1500000.00",
+        }
+        payload = {
+            **header,
+            "warehouse_id": str(self.warehouse.id),
+            "order_details": [
+                {"product_variant_id": str(self.product_variant.id), "ordered_qty": 1}
+            ],
+        }
+
+        response = self.client.post("/purchase-order/", payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        read = self.client.get(f"/purchase-order/{response.data['id']}/")
+        self.assertEqual({field: str(read.data[field]) for field in header}, header)
+
     def test_po_full_lifecycle_to_completed(self):
         """End-to-end test: Create PO and transition through all statuses to COMPLETED.
 
@@ -686,7 +757,8 @@ class PurchaseOrderAPITest(TestCase):
             warehouse=self.warehouse,
             reference_number=po.purchase_order_number,
         )
-        self.assertEqual(cogs.cogs_amount, 33000)
+        # (1,650,000 goods + 165,000 commission + 220,000 delivery) / 50
+        self.assertEqual(cogs.cogs_amount, Decimal("40700"))
         self.assertEqual(cogs.original_qty, 50)
         self.assertEqual(cogs.remaining_qty, 50)
 
@@ -702,7 +774,7 @@ class PurchaseOrderAPITest(TestCase):
         """Test that COGS is created for each PO, even with same cogs_amount.
 
         Scenario:
-        1. PO1: Create with product, move to DELIVERED -> COGS created (cogs_amount = 33000)
+        1. PO1: Create with product, move to DELIVERED -> COGS created (cogs_amount = 40700)
         2. PO2: Create with same product, same price, move to DELIVERED -> Another COGS created
         3. Verify both COGS records exist with same cogs_amount but         different purchase dates and reference numbers
         """
@@ -787,7 +859,7 @@ class PurchaseOrderAPITest(TestCase):
             warehouse=self.warehouse,
         )
         self.assertEqual(cogs1.count(), 1)
-        self.assertEqual(cogs1.first().cogs_amount, 33000)
+        self.assertEqual(cogs1.first().cogs_amount, Decimal("40700"))
 
     def test_can_edit_ordered_qty_on_ordered_po(self):
         """PATCH ordered_qty on ORDERED PO should return 200 — qty is now editable in ORDERED status."""
@@ -1265,6 +1337,18 @@ class ForecastFieldsTest(TestCase):
         self.assertIsNone(po.forecast_shipping_fee_per_cbm)
         self.assertIsNone(po.commission_fee_rmb)
 
+    def test_negative_forecast_values_are_refused_on_create_and_update(self):
+        po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
+        negative = {"forecast_cbm": "-1", "forecast_shipping_fee_per_cbm": "-1"}
+        create = {**negative, "warehouse_id": str(self.warehouse.id), "order_details": []}
+
+        for response in (
+            self.client.post("/purchase-order/", create, format="json"),
+            self.client.patch(f"/purchase-order/{po.id}/", negative, format="json"),
+        ):
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+            self.assertEqual(set(response.data), set(negative))
+
     def test_patch_forecast_fields(self):
         """PATCH a DRAFT PO with forecast fields should save correctly."""
         po = PurchaseOrderFactory(warehouse=self.warehouse, company=self.company)
@@ -1608,6 +1692,23 @@ class TestPurchaseOrderWithSupplier(APITestCase):
         po_id = response.data["id"]
         detail_response = self.client.get(f"/purchase-order/{po_id}/", format="json")
         self.assertIsNone(detail_response.data["supplier_id"])
+
+    def test_create_po_refuses_another_companys_supplier(self):
+        from apps.purchasing.tests.factories import SupplierFactory
+
+        payload = {
+            "warehouse_id": str(self.warehouse.id),
+            "supplier_id": str(SupplierFactory(company=CompanyFactory()).id),
+            "order_details": [
+                {"product_variant_id": str(self.product_variant.id), "ordered_qty": 1}
+            ],
+        }
+
+        response = self.client.post("/purchase-order/", payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {"supplier_id": ["Supplier not found."]})
+        self.assertFalse(PurchaseOrder.objects.exists())
 
     def test_update_po_supplier(self):
         from apps.purchasing.tests.factories import SupplierFactory

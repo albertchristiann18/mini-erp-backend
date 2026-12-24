@@ -188,6 +188,7 @@ class PurchaseOrderService:
 
             PurchaseOrderDetail.objects.bulk_create(order_details, batch_size=100)
             self._ensure_product_supplier_links(po, variant_ids)
+            self._recalculate_item_prices(po)
             self._recalculate_forecast_cbm(po)
             self._recalculate_po_totals(po)
 
@@ -1110,7 +1111,7 @@ class PurchaseOrderService:
     def _recalculate_item_prices(self, po: "PurchaseOrder") -> None:
         """Recalculate all item base prices using the PO's current exchange_rate.
 
-        Called when exchange_rate is set or changed on a DRAFT PO so that
+        Called on create, and when exchange_rate is set or changed on a DRAFT PO so that
         items created before the rate was known get their IDR prices filled in.
         """
         if not po.exchange_rate:
