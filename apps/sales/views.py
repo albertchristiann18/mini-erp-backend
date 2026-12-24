@@ -4,18 +4,20 @@ from django.core.exceptions import ValidationError
 from django.db.models import QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
 from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesReturn
-from apps.sales.selectors import filter_by_platform
+from apps.sales.selectors import filter_by_platform, sales_order_summary
 from apps.sales.serializers import (
     SalesOrderCreateSerializer,
     SalesOrderDetailSerializer,
     SalesOrderListSerializer,
     SalesOrderPaymentSerializer,
+    SalesOrderQuerySerializer,
     SalesOrderUpdateSerializer,
     SalesReturnCreateSerializer,
     SalesReturnRefundDateSerializer,
@@ -26,10 +28,17 @@ from apps.sales.services.sales_service import SalesOrderService, SalesReturnServ
 from core.permissions import IsFinanceRoleOrReadOnly, IsStaffOrReadOnly
 
 
+class SalesOrderPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
 class SalesOrderViewSet(viewsets.ModelViewSet):
     queryset = SalesOrder.objects.none()
     http_method_names = ["get", "post", "patch"]
     permission_classes = [IsStaffOrReadOnly]
+    pagination_class = SalesOrderPagination
 
     def get_serializer_class(self) -> Type[Serializer]:
         if self.action == "create":
@@ -45,10 +54,15 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         if not self.request.user.is_authenticated:
             return SalesOrder.objects.none()
         qs = SalesOrder.objects.filter(company=self.request.user.profile.company)
-        status_filter = self.request.query_params.get("status")
+        # blank parameters mean "no filter", so they are dropped before validation
+        query = SalesOrderQuerySerializer(
+            data={key: value for key, value in self.request.query_params.items() if value}
+        )
+        query.is_valid(raise_exception=True)
+        status_filter = query.validated_data.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
-        platform = self.request.query_params.get("platform")
+        platform = query.validated_data.get("platform")
         if platform:
             qs = filter_by_platform(qs, platform)
         channel_id = self.request.query_params.get("sales_channel")
@@ -57,8 +71,8 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             qs = qs.filter(sales_channel=get_company_channel(company, channel_id))
         if self.action == "list":
             qs = qs.select_related("sales_channel", "warehouse")
-        date_from = self.request.query_params.get("date_from")
-        date_to = self.request.query_params.get("date_to")
+        date_from = query.validated_data.get("date_from")
+        date_to = query.validated_data.get("date_to")
         if date_from:
             qs = qs.filter(order_date__date__gte=date_from)
         if date_to:
@@ -73,6 +87,10 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             return self.get_paginated_response(serializer.data)
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
+
+    @action(detail=False, methods=["get"], url_path="summary")
+    def summary(self, request: Request) -> Response:
+        return Response(sales_order_summary(self.filter_queryset(self.get_queryset())))
 
     def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         serializer = self.get_serializer(data=request.data)

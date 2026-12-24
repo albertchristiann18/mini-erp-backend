@@ -9,9 +9,11 @@ from apps.marketplace.models import Brand, MarketplaceConnection
 from apps.marketplace.tests.factories import BrandFactory, BusinessEntityFactory
 from apps.sales.models import SalesOrder
 from apps.sales.tests.factories import SalesOrderFactory
+from core.factories import CompanyFactory
 
 BEFORE_MARKETPLACE = ("marketplace", "0008_brand_marketplace_optional")
 BEFORE_SALES = ("sales", "0013_salesorder_shopee_paid_date")
+BEFORE_UNIQUE_NUMBER = ("sales", "0014_require_sales_channel")
 
 
 def _migrate_to(target: tuple[str, str]) -> StateApps:
@@ -51,6 +53,46 @@ class SalesChannelGuardMigrationTest(TransactionTestCase):
         _migrate_to_latest()
         self.assertEqual(SalesOrder.objects.get().sales_channel.pk, channel_id)
         self.assertTrue(MarketplaceConnection.objects.filter(pk=channel_id).exists())
+
+
+class OrderNumberGuardMigrationTest(TransactionTestCase):
+    def test_lists_duplicate_numbers_and_passes_once_fixed(self) -> None:
+        company = CompanyFactory()
+        orders_made = SalesOrderFactory.create_batch(6, company=company)
+        # The DB trigger assigns the SO numbers; read them while the model matches the schema.
+        for order in orders_made:
+            order.refresh_from_db()
+        channel = orders_made[0].sales_channel
+        self.addCleanup(_migrate_to_latest)
+        apps = _migrate_to(BEFORE_UNIQUE_NUMBER)
+        orders = apps.get_model("sales", "SalesOrder").objects
+
+        def drop_bad_rows() -> None:
+            if not _is_applied("sales", "0015_unique_order_number_per_channel"):
+                orders.all().delete()
+
+        self.addCleanup(drop_bad_rows)
+        # The last two orders keep a blank number, which is never a duplicate.
+        first, second, third, fourth = [order.order_number for order in orders_made[:4]]
+        orders.filter(order_number__in=[first, second]).update(marketplace_order_number="CLASH-1")
+        orders.filter(order_number__in=[third, fourth]).update(marketplace_order_number="CLASH-2")
+
+        with self.assertRaises(RuntimeError) as caught:
+            _migrate_to_latest()
+
+        groups = str(caught.exception).splitlines()[1:]
+        prefix = f"channel {channel.pk} ({channel.display_name}), number "
+        self.assertEqual(
+            groups,
+            [
+                f"{prefix}CLASH-1: {', '.join(sorted([first, second]))}",
+                f"{prefix}CLASH-2: {', '.join(sorted([third, fourth]))}",
+            ],
+        )
+
+        orders.filter(order_number__in=[second, fourth]).update(marketplace_order_number="")
+        _migrate_to_latest()
+        self.assertEqual(SalesOrder.objects.count(), 6)
 
 
 class BrandLinkGuardMigrationTest(TransactionTestCase):

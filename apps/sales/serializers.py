@@ -3,6 +3,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from apps.finance.serializers import OffsetDateTimeField
+from apps.marketplace.models import MarketplaceConnection
 from apps.sales.models import (
     SalesOrder,
     SalesOrderCogsDetail,
@@ -11,6 +12,18 @@ from apps.sales.models import (
     SalesReturnItem,
 )
 from apps.sales.services.sales_service import SalesOrderService
+
+# ---- Queries ----
+
+
+class SalesOrderQuerySerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=SalesOrder.OrderStatus.choices, required=False)
+    platform = serializers.ChoiceField(
+        choices=MarketplaceConnection.PLATFORM_CHOICES, required=False
+    )
+    date_from = serializers.DateField(required=False)
+    date_to = serializers.DateField(required=False)
+
 
 # ---- Sales Order Item ----
 
@@ -90,6 +103,7 @@ class SalesOrderCreateSerializer(serializers.ModelSerializer):
             "note",
             "items",
         ]
+        extra_kwargs = {"marketplace_order_number": {"required": True, "allow_blank": False}}
 
     def create(self, validated_data: dict) -> list[SalesOrder]:
         service = SalesOrderService()
