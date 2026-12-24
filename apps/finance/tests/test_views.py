@@ -46,6 +46,20 @@ class AccountsPayableAPITest(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["total_amount"], "1000000.00")
 
+    def test_accounts_payable_shows_po_number_and_supplier_name(self):
+        ap = AccountsPayableFactory(company=self.company)
+        ap.purchase_order.refresh_from_db()  # po number is set by a database trigger
+        response = self.client.get(f"/accounts-payable/{ap.id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["po_number"], ap.purchase_order.purchase_order_number)
+        self.assertEqual(response.data["supplier_name"], ap.purchase_order.supplier_name)
+
+    def test_accounts_payable_without_supplier_name_returns_null(self):
+        AccountsPayableFactory(company=self.company, purchase_order__supplier_name=None)
+        response = self.client.get("/accounts-payable/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIsNone(response.data["results"][0]["supplier_name"])
+
     def test_record_payment_partial(self):
         ap = AccountsPayableFactory(company=self.company, total_amount=1000000)
         response = self.client.post(

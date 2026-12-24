@@ -706,6 +706,27 @@ class EdgeCaseSalesTests(TestCase):
         with self.assertRaises(ValidationError):
             self.so_service.create_sales_order(data)
 
+    def test_create_so_negative_fee_raises_error(self):
+        channel = MarketplaceConnectionFactory(company=self.company)
+        for fee in ("commission_fee", "service_fee"):
+            with self.subTest(fee=fee):
+                data = {
+                    "warehouse_id": str(self.warehouse.id),
+                    "company_id": str(self.company.id),
+                    "order_date": timezone.now(),
+                    "sales_channel_id": channel.pk,
+                    "items": [
+                        {
+                            "product_variant_id": str(self.variant.id),
+                            "quantity": 5,
+                            "selling_price": Decimal("100000"),
+                            fee: Decimal("-1"),
+                        }
+                    ],
+                }
+                with self.assertRaisesMessage(ValidationError, "Fees cannot be negative."):
+                    self.so_service.create_sales_order(data)
+
     # Fix 8: AR update after return (tested here since it involves sales return)
     def test_ar_updated_after_return_received(self):
         so = self._create_so_with_items(10)

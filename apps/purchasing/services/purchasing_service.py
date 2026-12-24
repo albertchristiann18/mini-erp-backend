@@ -189,6 +189,7 @@ class PurchaseOrderService:
             PurchaseOrderDetail.objects.bulk_create(order_details, batch_size=100)
             self._ensure_product_supplier_links(po, variant_ids)
             self._recalculate_forecast_cbm(po)
+            self._recalculate_po_totals(po)
 
         return po
 
