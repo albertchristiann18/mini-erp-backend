@@ -9,6 +9,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.serializers import Serializer
 from rest_framework.views import APIView
 
 from apps.catalog.models import Product, ProductPhoto, ProductVariant
@@ -369,6 +370,9 @@ class WarehouseViewSet(viewsets.ModelViewSet):
     queryset = Warehouse.objects.none()
     serializer_class = WarehouseSerializer
     permission_classes = [IsStaffOrReadOnly]
+
+    def perform_create(self, serializer: Serializer) -> None:
+        serializer.save(company=self.request.user.profile.company)
 
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:

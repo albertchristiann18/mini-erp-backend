@@ -28,6 +28,7 @@ from apps.inventory.models import (
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
+    Warehouse,
 )
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import (
@@ -92,6 +93,23 @@ class CompanyScopedViewsTest(APITestCase):
         ids = [w["id"] for w in response.data["results"]]
         self.assertIn(str(self.warehouse_a.id), ids)
         self.assertNotIn(str(self.warehouse_b.id), ids)
+
+    def test_staff_creates_warehouse_and_sees_it_in_their_company_list(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        payload = {"name": "Overflow Store", "address": "12 Dock Road", "is_active": True}
+        response = self.client.post("/warehouse/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Warehouse.objects.get(id=response.data["id"]).company, self.company_a)
+
+        listing = self.client.get("/warehouse/")
+        self.assertIn(response.data["id"], [w["id"] for w in listing.data["results"]])
+
+    def test_new_warehouse_cannot_be_assigned_to_another_company(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        payload = {"name": "Overflow Store", "is_active": True, "company": str(self.company_b.id)}
+        response = self.client.post("/warehouse/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Warehouse.objects.get(id=response.data["id"]).company, self.company_a)
 
     def test_stock_adjustments_record_movements_for_authenticated_company(self) -> None:
         self.client.force_authenticate(user=self.user_a)
