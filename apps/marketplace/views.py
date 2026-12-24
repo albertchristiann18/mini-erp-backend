@@ -153,15 +153,17 @@ class BrandViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer: BrandWriteSerializer) -> None:
         company = self.request.user.profile.company
-        marketplace_id = serializer.validated_data.pop("marketplace_id")
-        try:
-            marketplace = CompanyMarketplace.objects.get(id=marketplace_id, company=company)
-        except CompanyMarketplace.DoesNotExist:
-            from rest_framework.exceptions import ValidationError
+        marketplace_id = serializer.validated_data.pop("marketplace_id", None)
+        marketplace = None
+        if marketplace_id:
+            try:
+                marketplace = CompanyMarketplace.objects.get(id=marketplace_id, company=company)
+            except CompanyMarketplace.DoesNotExist:
+                from rest_framework.exceptions import ValidationError
 
-            raise ValidationError(
-                {"marketplace_id": "Marketplace not found or does not belong to your company"}
-            )
+                raise ValidationError(
+                    {"marketplace_id": "Marketplace not found or does not belong to your company"}
+                )
         serializer.save(company=company, marketplace=marketplace)
 
     def perform_update(self, serializer: BrandWriteSerializer) -> None:
