@@ -1,6 +1,14 @@
 """Test settings — inherits everything from main settings, but disables auth for tests."""
 
-from core.settings import *  # noqa: F401, F403
+import os
+
+# core.settings' .env load never overwrites set variables: these beat .env, shell overrides beat these.
+os.environ.setdefault("DB_USER", "postgres")
+os.environ.setdefault("DB_PASSWORD", "postgres")
+os.environ.setdefault("DB_HOST", "localhost")
+os.environ.setdefault("DB_PORT", "5433")
+
+from core.settings import *  # noqa: E402, F401, F403
 
 REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"] = []  # type: ignore[name-defined]  # noqa: F405
 REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"] = [  # type: ignore[name-defined]  # noqa: F405

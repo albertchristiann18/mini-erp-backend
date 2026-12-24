@@ -22,7 +22,7 @@ Make sure these are installed before you start:
 
 ## Run the app from this checkout
 
-Copy `.env.example` to `.env` and replace the placeholders. Docker Compose interpolates the whole file, so every required value (`POSTGRES_PASSWORD`, `APP_DB_PASSWORD`, `DJANGO_SECRET_KEY`, `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD`, `UPLOADS_DIR`, `DB_USER`, `DB_PASSWORD`) must be in `.env` for any `docker compose` command. Use different `POSTGRES_PASSWORD` and `APP_DB_PASSWORD` values. Create the `UPLOADS_DIR` directory first.
+Copy `.env.example` to `.env` and replace the placeholders. Docker Compose interpolates the whole file, so every required value (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`, `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD`, `UPLOADS_DIR`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`) must be in `.env` for any `docker compose` command. `DB_NAME`, `DB_USER` and `DB_PASSWORD` are the app's database login. Use different `POSTGRES_PASSWORD` and `DB_PASSWORD` values. Create the `UPLOADS_DIR` directory first.
 
 ```bash
 docker compose up -d
@@ -49,12 +49,10 @@ SECRET_KEY=dev-change-me
 DEBUG=true
 ALLOWED_HOSTS=127.0.0.1,localhost
 
-# Database (LOCAL Django → Docker Postgres)
+# Database (the app's login)
 DB_NAME=mini_erp
-DB_USER=postgres
-DB_PASSWORD=postgres
-DB_HOST=localhost
-DB_PORT=5433
+DB_USER=mini_erp
+DB_PASSWORD=change-me-app-db
 
 # Initial superuser (auto-created by migrate service)
 DJANGO_SUPERUSER_USERNAME=admin
@@ -70,7 +68,7 @@ DJANGO_SUPERUSER_PASSWORD=changeme123
 docker compose up -d backend_test_db
 ```
 
-A bare `docker compose up -d` starts all services, including `backend_test_db` on `127.0.0.1:5433`. `docker compose up -d backend_test_db` starts only `backend_test_db` (throwaway PostgreSQL 15 on `127.0.0.1:5433`, no volume, user and password from `DB_USER` and `DB_PASSWORD` in `.env`). `backend_test_db` is for backend automated tests (pytest) only. UI (user) testing in the browser uses the app database, `db`.
+A bare `docker compose up -d` starts all services, including `backend_test_db` on `127.0.0.1:5433`. `docker compose up -d backend_test_db` starts only `backend_test_db` (throwaway PostgreSQL 15 on `127.0.0.1:5433`, no volume, fixed login `postgres` / `postgres`, matching `core/test_settings.py`). `backend_test_db` is for backend automated tests (pytest) only. UI (user) testing in the browser uses the app database, `db`.
 
 
 ---
@@ -89,10 +87,10 @@ This will:
 
 ---
 
-### 4️⃣ Run the backend (Django) locally
+### 4️⃣ Run the backend (Django) in Docker
 
 ```bash
-uv run manage.py runserver
+docker compose up -d --build backend
 ```
 
 Backend URL:
@@ -100,13 +98,13 @@ Backend URL:
 
 Admin panel:
 👉 [http://127.0.0.1:8000/admin/](http://127.0.0.1:8000/admin/)
-(**login using the auto-created superuser from `.env`**)
+(**login using `INITIAL_ADMIN_USERNAME` and `INITIAL_ADMIN_PASSWORD` from `.env`**)
 
 ---
 
 ## 📋 Database Migrations
 
-Migrations are automatically applied when starting PostgreSQL via Docker. However, if you need to run migrations manually:
+The `setup` service applies migrations whenever the backend starts. `makemigrations` runs on your machine so the files land in the checkout; it warns that it cannot reach a database, which is harmless.
 
 ### Run All Pending Migrations for All Apps
 
@@ -116,16 +114,16 @@ Create migrations for all changed models across all apps:
 uv run manage.py makemigrations
 ```
 
-Apply all pending migrations:
+Rebuild and restart the backend to apply all pending migrations:
 
 ```bash
-uv run manage.py migrate
+docker compose up -d --build backend
 ```
 
 ### Check Migration Status
 
 ```bash
-uv run manage.py showmigrations
+docker compose exec backend uv run --no-sync python manage.py showmigrations
 ```
 
 ### Create a New Migration for a Specific App
@@ -226,7 +224,7 @@ minikube service django-app-service --url
 
 ### Run Unit Tests
 
-Start the throwaway test database, then run pytest against it (`DB_HOST=localhost`, `DB_PORT=5433` in `.env`):
+Start the throwaway test database, then run pytest against it (the test login, host and port come from `core/test_settings.py`, not `.env`):
 
 ```bash
 docker compose up -d backend_test_db

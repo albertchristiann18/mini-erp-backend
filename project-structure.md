@@ -491,13 +491,15 @@ Copy `.env.example` to `.env` and fill in the values below.
 
 #### Database
 
+The app's login. The pytest login, host and port are set in `core/test_settings.py`.
+
 | Variable | Example | Description |
 |---|---|---|
 | `DB_NAME` | `mini_erp` | PostgreSQL database name |
-| `DB_USER` | `postgres` | Database user |
-| `DB_PASSWORD` | `postgres` | Database password |
-| `DB_HOST` | `localhost` | Database host |
-| `DB_PORT` | `5432` | Database port |
+| `DB_USER` | `mini_erp` | App database user |
+| `DB_PASSWORD` | `change-me-app-db` | App database password |
+| `DB_HOST` | `localhost` | Database host (not needed in `.env`; Compose and `core/test_settings.py` set it) |
+| `DB_PORT` | `5432` | Database port (not needed in `.env`; Compose and `core/test_settings.py` set it) |
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/mini_erp` | Alternative: full connection string (overrides individual `DB_*` vars) |
 
 #### Storage (R2 / S3)

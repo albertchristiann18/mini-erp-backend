@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .PHONY: setup test lint fmt type-check docker-up docker-down docker-restart docker-reset create-user run
 
 run:
-	uv run manage.py runserver
+	docker compose up -d --build backend
 
 setup:
 	uv sync
