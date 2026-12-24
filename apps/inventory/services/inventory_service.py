@@ -29,6 +29,7 @@ from apps.inventory.models import (
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
+    Warehouse,
 )
 from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import (
@@ -587,6 +588,39 @@ class InventoryService:
             latest_layer_unit_cost=Subquery(latest_layer.values("cogs_amount")[:1])
         )
 
+    def _create_missing_stock_records(
+        self, updates: list[dict], *, company_id: str, warehouse_id: str
+    ) -> None:
+        raised_variant_ids = [
+            u.get("variant_id") for u in updates if u.get("type") != "min" and u.get("qty")
+        ]
+        if (
+            not raised_variant_ids
+            or not Warehouse.objects.filter(
+                pk=warehouse_id, company_id=company_id, is_active=True
+            ).exists()
+        ):
+            return
+        # ignore_conflicts keeps existing rows and concurrent first entries safe;
+        # ordered so overlapping batches insert in the same order.
+        ProductVariantWarehouse.objects.bulk_create(
+            [
+                ProductVariantWarehouse(
+                    company_id=company_id,
+                    product_variant=variant,
+                    warehouse_id=warehouse_id,
+                )
+                for variant in ProductVariant.objects.filter(
+                    pk__in=raised_variant_ids,
+                    company_id=company_id,
+                    is_active=True,
+                    product__company_id=company_id,
+                    product__is_active=True,
+                ).order_by("pk")
+            ],
+            ignore_conflicts=True,
+        )
+
     @transaction.atomic
     def adjust_stock_batch(
         self, updates: list[dict], *, company_id: str, costed: bool = False
@@ -614,6 +648,11 @@ class InventoryService:
         ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
+
+        if costed:
+            self._create_missing_stock_records(
+                updates, company_id=company_id, warehouse_id=warehouse_id
+            )
 
         company_stocks = ProductVariantWarehouse.objects.filter(
             company_id=company_id,

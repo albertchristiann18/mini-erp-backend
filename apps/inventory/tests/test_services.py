@@ -1783,6 +1783,118 @@ class AdjustStockBatchServiceTest(TestCase):
             StockMovement.objects.filter(product_variant=self.product_variant).exists()
         )
 
+    def unstocked_variant(self, **fields):
+        fields.setdefault("product__business_entity", BusinessEntityFactory(company=self.company))
+        return ProductVariantFactory(company=self.company, product__company=self.company, **fields)
+
+    def costed_update(self, variant, action: str, qty: int, **fields):
+        return {
+            "variant_id": str(variant.pk),
+            "warehouse_id": str(self.warehouse.pk),
+            "type": action,
+            "qty": qty,
+            **fields,
+        }
+
+    def test_costed_first_entry_creates_the_missing_stock_record(self) -> None:
+        variant = self.unstocked_variant()
+        other = ProductVariantWarehouseFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=WarehouseFactory(company=self.company),
+            physical_qty=3,
+        )
+
+        def enter(action: str, qty: int) -> None:
+            self.service.adjust_stock_batch(
+                [self.costed_update(variant, action, qty, unit_cost=Decimal("50000"))],
+                company_id=str(self.company.pk),
+                costed=True,
+            )
+
+        enter("set", 4)
+
+        stock = ProductVariantWarehouse.objects.get(
+            product_variant=variant, warehouse=self.warehouse
+        )
+        self.assertEqual(stock.physical_qty, 4)
+        self.assertEqual(stock.company, self.company)
+        layer = ProductCogs.objects.get(product_variant=variant)
+        self.assertEqual(layer.remaining_qty, 4)
+        self.assertEqual(layer.cogs_amount, Decimal("50000.00"))
+        movement = StockMovement.objects.get()
+        self.assertEqual((movement.balance_before, movement.balance_after), (0, 4))
+        variant.refresh_from_db()
+        self.assertEqual(variant.total_available_qty, 7)
+
+        enter("add", 3)
+
+        stock.refresh_from_db()
+        other.refresh_from_db()
+        variant.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 7)
+        self.assertEqual(other.physical_qty, 3)
+        self.assertEqual(variant.total_available_qty, 10)
+
+    def test_costed_first_entry_refusals_create_no_stock_record(self) -> None:
+        variant = self.unstocked_variant()
+        foreign_variant = ProductVariantFactory()
+        inactive_product_variant = self.unstocked_variant(product__is_active=False)
+        inactive_variant = self.unstocked_variant(is_active=False)
+        foreign_warehouse = WarehouseFactory()
+        inactive_warehouse = WarehouseFactory(company=self.company, is_active=False)
+        records = ProductVariantWarehouse.objects.count()
+        not_found = "Stock record not found. Create a warehouse stock entry first."
+        cost = {"unit_cost": Decimal("1.00")}
+
+        for update, message in (
+            (self.costed_update(foreign_variant, "add", 1, **cost), not_found),
+            (self.costed_update(inactive_variant, "add", 1, **cost), not_found),
+            (self.costed_update(inactive_product_variant, "add", 1, **cost), not_found),
+            (
+                self.costed_update(variant, "add", 1, **cost)
+                | {"warehouse_id": str(foreign_warehouse.pk)},
+                not_found,
+            ),
+            (
+                self.costed_update(variant, "add", 1, **cost)
+                | {"warehouse_id": str(inactive_warehouse.pk)},
+                not_found,
+            ),
+            (self.costed_update(variant, "min", 1, reason="endorse"), not_found),
+            (self.costed_update(variant, "set", 0), not_found),
+            (
+                self.costed_update(variant, "replace", 1, **cost),
+                "Use add, min or set with a nonnegative whole quantity.",
+            ),
+            (
+                self.costed_update(variant, "add", 2, unit_cost=Decimal("5000000000000000.00")),
+                "The total cost of the new stock is too large.",
+            ),
+        ):
+            with self.subTest(update=update):
+                with self.assertRaisesMessage(ValidationError, message):
+                    self.service.adjust_stock_batch(
+                        [update], company_id=str(self.company.pk), costed=True
+                    )
+                self.assertEqual(ProductVariantWarehouse.objects.count(), records)
+        self.assertFalse(ProductCogs.objects.exists())
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_uncosted_adjustment_still_requires_a_stock_record(self) -> None:
+        variant = self.unstocked_variant()
+        records = ProductVariantWarehouse.objects.count()
+
+        result = self.service.adjust_stock_batch(
+            [self.costed_update(variant, "add", 4)], company_id=str(self.company.pk)
+        )
+
+        self.assertEqual(
+            result["errors"][0]["error"],
+            "Stock record not found. Create a warehouse stock entry first.",
+        )
+        self.assertEqual(ProductVariantWarehouse.objects.count(), records)
+
     def test_add_increases_stock(self):
         result = self.service.adjust_stock_batch(
             [
