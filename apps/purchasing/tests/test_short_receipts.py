@@ -18,6 +18,7 @@ from apps.finance.tests.factories import (
     PaymentRecordFactory,
     PeriodCloseFactory,
 )
+from apps.inventory.models import ProductCogs, StockMovement
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
@@ -374,22 +375,79 @@ class ShortReceiptAPITest(APITestCase):
     def test_completion_rejects_missing_choices_before_receiving_more_stock(self) -> None:
         po, detail, _ = self.delivered_order()
         url = f"/purchase-order/{po.pk}/"
+        movements = StockMovement.objects.filter(company=self.company)
+        layers = ProductCogs.objects.filter(company=self.company)
+        before = (movements.count(), layers.count())
 
-        result = self.client.patch(
-            url,
-            {
-                "status": "COMPLETED",
-                "order_details": [{"id": str(detail.pk), "received_qty": 5}],
-                "short_receipts": [],
-            },
-            format="json",
+        for choices in ({}, {"short_receipts": []}):
+            with self.subTest(choices=choices):
+                result = self.client.patch(
+                    url,
+                    {
+                        "status": "COMPLETED",
+                        "order_details": [{"id": str(detail.pk), "received_qty": 5}],
+                        **choices,
+                    },
+                    format="json",
+                )
+
+                self.assertEqual(result.status_code, 400, result.data)
+                self.assertIn("short_receipts", result.data)
+                stored = self.client.get(url)
+                self.assertEqual(stored.data["status"], "DELIVERED")
+                self.assertEqual(stored.data["order_details"][0]["received_qty"], 2)
+                self.assertEqual((movements.count(), layers.count()), before)
+                self.assertFalse(po.upcoming_entries.exists())
+
+    def test_status_advance_rejects_a_paid_shortfall_without_a_choice(self) -> None:
+        po, _, _ = self.delivered_order()
+
+        result = self.client.post(
+            f"/purchase-order/{po.pk}/advance_status/", {"status": "COMPLETED"}, format="json"
         )
 
         self.assertEqual(result.status_code, 400, result.data)
         self.assertIn("short_receipts", result.data)
-        stored = self.client.get(url)
-        self.assertEqual(stored.data["status"], "DELIVERED")
-        self.assertEqual(stored.data["order_details"][0]["received_qty"], 2)
+        po.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.DELIVERED)
+
+    def test_status_advance_with_a_loss_choice_completes_and_records_the_loss(self) -> None:
+        po, detail, _ = self.delivered_order()
+
+        result = self.client.post(
+            f"/purchase-order/{po.pk}/advance_status/",
+            {
+                "status": "COMPLETED",
+                "short_receipts": [{"detail_id": str(detail.pk), "resolution": "LOSS"}],
+            },
+            format="json",
+        )
+
+        self.assertEqual(result.status_code, 200, result.data)
+        po.refresh_from_db()
+        self.assertEqual(po.status, PurchaseOrder.POStatus.COMPLETED)
+        self.assertEqual(
+            po.upcoming_entries.values_list("amount", flat=True).get(
+                kind=PurchaseOrderUpcomingEntry.Kind.SHORT_RECEIPT_LOSS
+            ),
+            Decimal("-550.00"),
+        )
+
+    def test_fully_paid_full_receipt_completes_without_choices(self) -> None:
+        for method, path in (("patch", ""), ("post", "advance_status/")):
+            with self.subTest(path=path):
+                po, detail, payable = self.delivered_order()
+                detail.received_qty = 10
+                detail.save()
+                payable.payments.all().update(amount=Decimal("1000.00"))
+
+                result = getattr(self.client, method)(
+                    f"/purchase-order/{po.pk}/{path}", {"status": "COMPLETED"}, format="json"
+                )
+
+                self.assertEqual(result.status_code, 200, result.data)
+                po.refresh_from_db()
+                self.assertEqual(po.status, PurchaseOrder.POStatus.COMPLETED)
 
     def test_ledger_goods_payment_cannot_exceed_remaining_goods_amount(self) -> None:
         po, _, payable = self.delivered_order()

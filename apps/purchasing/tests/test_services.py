@@ -207,6 +207,12 @@ class PurchaseOrderFreightSettlementTest(TestCase):
         self.assertEqual(later.actual_cogs_total, Decimal("80055.00"))
 
     def test_over_receipt_reduces_goods_cost_for_unsold_units_only(self) -> None:
+        self.assert_over_receipt_spread(short_receipts=[])
+
+    def test_over_receipt_without_choices_reduces_goods_cost_the_same_way(self) -> None:
+        self.assert_over_receipt_spread()
+
+    def assert_over_receipt_spread(self, **completion: list[dict[str, str]]) -> None:
         self.po.buying_entity = BusinessEntityFactory(company=self.company)
         self.po.save(update_fields=["buying_entity"])
         payable = AccountsPayableFactory(
@@ -221,7 +227,7 @@ class PurchaseOrderFreightSettlementTest(TestCase):
         )
         CogsConsumptionService().consume_fifo(earlier, self.warehouse.pk)
 
-        self.complete(short_receipts=[])
+        self.complete(**completion)
 
         later = SalesOrderItemFactory(
             sales_order=SalesOrderFactory(company=self.company, warehouse=self.warehouse),

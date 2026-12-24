@@ -731,9 +731,13 @@ class PurchaseOrderService:
         has_discount = data.get("has_discount", po.has_discount)
         decisions = (
             completion_decisions(
-                po, order_details, short_receipts, has_discount, data.get("supplier", po.supplier)
+                po,
+                order_details,
+                short_receipts or [],
+                has_discount,
+                data.get("supplier", po.supplier),
             )
-            if short_receipts is not None
+            if closing
             else []
         )
         closing_at = timezone.now() if decisions else None
