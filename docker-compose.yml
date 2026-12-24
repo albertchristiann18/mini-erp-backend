@@ -6,9 +6,9 @@ x-backend-environment: &backend-environment
   SECRET_KEY: '${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}'
   DB_HOST: db
   DB_PORT: '5432'
-  DB_NAME: mini_erp
-  DB_USER: mini_erp
-  DB_PASSWORD: &app-db-password '${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}'
+  DB_NAME: '${DB_NAME:?Set DB_NAME}'
+  DB_USER: '${DB_USER:?Set DB_USER}'
+  DB_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
   MEDIA_STORAGE: local
   LOCAL_UPLOAD_ROOT: /app/uploads
   CORS_ALLOWED_ORIGINS: '${CORS_ALLOWED_ORIGINS:-}'
@@ -18,12 +18,13 @@ services:
   db:
     image: postgres:15
     environment:
-      POSTGRES_DB: mini_erp
+      POSTGRES_DB: '${DB_NAME:?Set DB_NAME}'
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: '${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}'
-      APP_DB_PASSWORD: *app-db-password
+      DB_USER: '${DB_USER:?Set DB_USER}'
+      DB_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
     healthcheck:
-      test: [CMD, pg_isready, -h, '127.0.0.1', -U, mini_erp, -d, mini_erp]
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, '${DB_USER:?Set DB_USER}', -d, '${DB_NAME:?Set DB_NAME}']
       interval: 2s
       timeout: 3s
       retries: 30
@@ -41,8 +42,9 @@ services:
     image: postgres:15
     environment:
       POSTGRES_DB: mini_erp
-      POSTGRES_USER: '${DB_USER:?Set DB_USER}'
-      POSTGRES_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
+      # Throwaway localhost-only login, matching core/test_settings.py.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
     ports:
       - '127.0.0.1:5433:5432'
 

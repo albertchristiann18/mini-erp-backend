@@ -28,5 +28,6 @@ media/
 staticfiles/
 .DS_Store
 .env
+.env.testing
 *.env
 !.env.example
