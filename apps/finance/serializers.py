@@ -438,6 +438,23 @@ class ReportQuerySerializer(serializers.Serializer):
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
+class PnlPerformanceQuerySerializer(serializers.Serializer):
+    scope = serializers.CharField()
+    to = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$", required=False)
+
+    def get_fields(self) -> dict[str, Any]:
+        fields = cast(dict[str, Any], super().get_fields())
+        fields["from"] = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$", required=False)
+        return fields
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if any(value < "0001-03" for key, value in attrs.items() if key in {"from", "to"}):
+            raise serializers.ValidationError("Month is outside the supported range.")
+        if attrs.get("from") and attrs.get("to") and attrs["from"] > attrs["to"]:
+            raise serializers.ValidationError({"to": "Must be on or after from."})
+        return attrs
+
+
 class CogsQuerySerializer(ReportQuerySerializer):
     date_from = serializers.DateField(required=False)
     date_to = serializers.DateField(required=False)

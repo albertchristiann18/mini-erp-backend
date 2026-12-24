@@ -14,6 +14,7 @@ from apps.finance.views import (
     HeldShopeeOrderFixView,
     HeldShopeeOrderView,
     OpeningsViewSet,
+    PnlPerformanceView,
     PnlReportView,
     RecapViewSet,
     ReopenPeriodView,
@@ -40,6 +41,7 @@ urlpatterns = [
     path("finance/periods/close/", ClosePeriodView.as_view()),
     path("finance/periods/reopen/", ReopenPeriodView.as_view()),
     path("finance/reports/financial-position/", FinancialPositionView.as_view()),
+    path("finance/reports/pnl-performance/", PnlPerformanceView.as_view()),
     path("finance/cogs-sales/", CogsRegisterView.as_view(), {"register": "sales"}),
     path("finance/cogs-endorse/", CogsRegisterView.as_view(), {"register": "endorse"}),
     path(

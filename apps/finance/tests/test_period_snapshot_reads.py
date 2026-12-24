@@ -5,13 +5,59 @@ from zoneinfo import ZoneInfo
 from rest_framework.test import APITestCase
 
 from apps.finance.period_snapshots import build_period_snapshot
-from apps.finance.tests.factories import PeriodCloseFactory
+from apps.finance.tests.factories import (
+    CashAccountFactory,
+    PeriodCloseFactory,
+    RecapTransactionFactory,
+)
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
 class PeriodSnapshotReadsTest(APITestCase):
+    def test_dual_purpose_opening_preserves_frozen_position_and_recap(self):
+        company = CompanyFactory()
+        entity = BusinessEntityFactory(company=company)
+        user = UserFactory()
+        UserProfileFactory(user=user, company=company, role="finance")
+        self.client.force_authenticate(user=user)
+        account = CashAccountFactory(company=company, business_entity=entity)
+        RecapTransactionFactory(
+            company=company,
+            cash_account=account,
+            occurred_at=datetime(2020, 9, 10, 12, tzinfo=ZoneInfo("Asia/Jakarta")),
+        )
+        snapshot = build_period_snapshot(company, entity, "2020-09")
+        snapshot["retroloaded"] = True
+        close = PeriodCloseFactory(
+            company=company,
+            business_entity=entity,
+            period="2020-09",
+            is_opening=False,
+            snapshot=snapshot,
+        )
+        params = {"scope": f"entity:{entity.id}", "period": "2020-09"}
+        baselines = {}
+        for scope in (params["scope"], "company"):
+            scoped = {**params, "scope": scope}
+            position = self.client.get("/finance/reports/financial-position/", scoped)
+            recap = self.client.get("/finance/recap/", scoped)
+            self.assertEqual(position.status_code, 200)
+            self.assertEqual(recap.status_code, 200)
+            self.assertEqual(len(recap.data["results"]), 1)
+            baselines[scope] = (position.data["assets"], recap.data["results"])
+        close.is_opening = True
+        close.save(update_fields=["is_opening"])
+        for scope in (params["scope"], "company"):
+            scoped = {**params, "scope": scope}
+            actual_position = self.client.get("/finance/reports/financial-position/", scoped)
+            actual_recap = self.client.get("/finance/recap/", scoped)
+            self.assertEqual(actual_position.status_code, 200)
+            self.assertEqual(actual_recap.status_code, 200)
+            self.assertEqual(actual_position.data["assets"], baselines[scope][0])
+            self.assertEqual(actual_recap.data["results"], baselines[scope][1])
+
     def test_reports_and_filtered_cogs_keep_closed_values(self):
         company = CompanyFactory()
         entity = BusinessEntityFactory(company=company)

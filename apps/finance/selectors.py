@@ -100,15 +100,20 @@ def resolve_scope(company: Company, scope: str) -> QuerySet[BusinessEntity]:
     raise ValidationError({"scope": "Use entity:<id>, brand:<id> or company"})
 
 
+def frozen_period_q() -> Q:
+    return Q(status=PeriodClose.Status.CLOSED) & (
+        Q(is_opening=False) | Q(snapshot__retroloaded=True)
+    )
+
+
 def closed_entity_period(
     company: Company, entity: BusinessEntity, period: str
 ) -> PeriodClose | None:
     return PeriodClose.objects.filter(
+        frozen_period_q(),
         company=company,
         business_entity=entity,
         period=period,
-        status=PeriodClose.Status.CLOSED,
-        is_opening=False,
     ).first()
 
 

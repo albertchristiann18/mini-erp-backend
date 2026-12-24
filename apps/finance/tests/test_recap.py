@@ -81,6 +81,37 @@ class RecapBase(APITestCase):
 
 
 class RecapWriteTest(RecapBase):
+    def test_frozen_undated_recap_is_visible_without_date_filter(self):
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={
+                "recap": {
+                    "openings": {},
+                    "rows": [
+                        {
+                            "id": "historical",
+                            "occurred_at": None,
+                            "cash_account": None,
+                            "category": "SALES",
+                            "subcategory": None,
+                            "direction": "IN",
+                            "amount": "10",
+                        }
+                    ],
+                }
+            },
+        )
+        for scope in (f"entity:{self.entity.id}", "company"):
+            response = self.client.get(self.list_url(scope=scope))
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNone(response.data["results"][0]["occurred_at"])
+            self.assertIsNone(response.data["results"][0]["cash_account"])
+            filtered = self.client.get(self.list_url(scope=scope, date_from="2026-09-01"))
+            self.assertEqual(filtered.data["count"], 0)
+
     def test_company_entity_filter_returns_owned_rows_and_rejects_outside_scope(self) -> None:
         other = BusinessEntityFactory(company=self.company)
         account = CashAccountFactory(company=self.company, business_entity=other)

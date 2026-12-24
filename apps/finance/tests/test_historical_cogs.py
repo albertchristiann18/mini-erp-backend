@@ -2,11 +2,12 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from apps.finance.models import (
     HistoricalCogsCost,
@@ -17,6 +18,7 @@ from apps.finance.models import (
 from apps.finance.services.historical_cogs_service import (
     import_historical_cogs,
     lookup_shopee_historical_cogs,
+    read_flat_costs,
 )
 from apps.inventory.models import StockMovement
 from apps.marketplace.tests.factories import BusinessEntityFactory
@@ -34,6 +36,52 @@ def write_book(path, title, rows):
 
 
 class HistoricalCogsTest(TestCase):
+    def test_workbook_readers_use_the_same_validated_bytes(self):
+        with TemporaryDirectory() as directory:
+            costs = Path(directory) / "costs.xlsx"
+            write_book(
+                costs,
+                "Master SKU Variant",
+                [
+                    [None] * 6 + ["SKU VARIANT CODE"] + [None] * 6 + ["COGS"],
+                    [None] * 6 + ["SKU-1"] + [None] * 6 + [10],
+                ],
+            )
+
+            def replace_path(source, **kwargs):
+                costs.write_bytes(b"changed after validation")
+                return load_workbook(source, **kwargs)
+
+            with patch(
+                "apps.finance.services.historical_cogs_service.load_workbook",
+                side_effect=replace_path,
+            ):
+                self.assertEqual(read_flat_costs(str(costs)), {"SKU-1": Decimal("10")})
+
+    def test_workbook_size_and_row_limits_reject_before_import(self):
+        entity = BusinessEntityFactory()
+        with TemporaryDirectory() as directory:
+            costs = Path(directory) / "costs.xlsx"
+            write_book(
+                costs,
+                "Master SKU Variant",
+                [
+                    [None] * 6 + ["SKU VARIANT CODE"] + [None] * 6 + ["COGS"],
+                    [None] * 6 + ["SKU-1"] + [None] * 6 + [10],
+                    [None] * 6 + ["SKU-2"] + [None] * 6 + [10],
+                ],
+            )
+            with patch("apps.finance.services.historical_cogs_service.MAX_UPLOAD_BYTES", 1):
+                with self.assertRaises(ValueError):
+                    read_flat_costs(str(costs))
+            with patch("apps.finance.services.historical_cogs_service.MAX_EXPANDED_BYTES", 1):
+                with self.assertRaises(ValueError):
+                    read_flat_costs(str(costs))
+            with patch("apps.finance.services.historical_cogs_service.MAX_WORKBOOK_ROWS", 1):
+                with self.assertRaises(ValueError):
+                    read_flat_costs(str(costs))
+        self.assertFalse(HistoricalCogsCost.objects.filter(business_entity=entity).exists())
+
     def test_rejected_rows_and_conflicting_costs_leave_import_unchanged(self):
         entity = BusinessEntityFactory()
         with TemporaryDirectory() as directory:

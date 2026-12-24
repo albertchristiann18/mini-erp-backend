@@ -3,6 +3,7 @@ from typing import Any, cast
 
 from django.contrib.auth.models import User
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -106,12 +107,14 @@ def reopen_period(entity: BusinessEntity, period: str) -> None:
         is_opening=False,
         status=PeriodClose.Status.CLOSED,
     )
+    if target.snapshot.get("retroloaded"):
+        raise ValidationError({"period": "Imported history cannot be reopened"})
     later = PeriodClose.objects.filter(
         business_entity=entity,
         period__gt=period,
         is_opening=False,
         status=PeriodClose.Status.CLOSED,
-    )
+    ).filter(Q(snapshot__retroloaded__isnull=True) | ~Q(snapshot__retroloaded=True))
     PeriodCloseBalance.objects.filter(period_close__in=later).delete()
     later.update(status=PeriodClose.Status.STALE)
     target.balances.all().delete()

@@ -78,6 +78,32 @@ class ReopenAPITest(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_imported_period_cannot_be_reopened_or_stale_later_period(self) -> None:
+        history = PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-08",
+            is_opening=False,
+            snapshot={"retroloaded": True},
+        )
+        later = PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=True,
+            snapshot={"retroloaded": True},
+        )
+        response = self.client.post(
+            "/finance/periods/reopen/",
+            {"entity": str(self.entity.id), "period": "2026-08"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        history.refresh_from_db()
+        later.refresh_from_db()
+        self.assertEqual(history.status, PeriodClose.Status.CLOSED)
+        self.assertEqual(later.status, PeriodClose.Status.CLOSED)
+
 
 class CloseAPITest(APITestCase):
     def setUp(self) -> None:
