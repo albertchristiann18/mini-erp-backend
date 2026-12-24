@@ -13,7 +13,12 @@ from apps.catalog.models import (
     ProductVariantMarketplace,
 )
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
-from apps.catalog.services.product_service import PhotoSource
+from apps.catalog.services.product_service import (
+    EntityClearRefusedError,
+    PhotoSource,
+    ProductService,
+)
+from apps.marketplace.selectors import get_company_entity
 from core.models import Company
 
 
@@ -90,6 +95,25 @@ class ProductSerializer(serializers.ModelSerializer):
     dim1_options = serializers.JSONField(required=False, default=list)
     dim2_options = serializers.JSONField(required=False, default=list)
     dimension_images = serializers.SerializerMethodField()
+    business_entity = serializers.CharField(
+        source="business_entity_id", required=False, allow_null=True
+    )
+
+    def validate_business_entity(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        company = self.context["request"].user.profile.company
+        return str(get_company_entity(company, value).id)
+
+    def update(self, instance: Product, validated_data: dict[str, Any]) -> Product:
+        try:
+            return ProductService().update_product(
+                product_id=str(instance.id),
+                company_id=str(getattr(instance, "company_id")),
+                changes=validated_data,
+            )
+        except EntityClearRefusedError as err:
+            raise serializers.ValidationError({"business_entity": str(err)}) from err
 
     def get_dimension_images(self, obj: Product) -> list[dict]:
         request = self.context.get("request")
@@ -124,6 +148,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "company_id",
             "category_id",
             "category_name",
+            "business_entity",
             "name",
             "description",
             "sku_code",
@@ -145,6 +170,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "variants",
             "photos",
         ]
+        read_only_fields = ["total_qty", "total_cogs"]
 
 
 class UpdateVariantPriceSerializer(serializers.Serializer):
