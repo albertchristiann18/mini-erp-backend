@@ -1,10 +1,5 @@
 #!/bin/sh
 
-if [ "$POSTGRES_USER" = "$DB_USER" ]; then
-    echo 'DB_USER must not be the database admin user.' >&2
-    exit 1
-fi
-
 psql --no-psqlrc --set ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
 \getenv app_user DB_USER
 \getenv app_password DB_PASSWORD
