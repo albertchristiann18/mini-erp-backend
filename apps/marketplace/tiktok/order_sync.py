@@ -2,6 +2,7 @@ import logging
 from typing import List, Optional
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
@@ -79,10 +80,13 @@ class TikTokOrderSyncer:
             mark_skipped_sync_order(self.shop.company, "TIKTOK", self.shop.shop_id, order_id)
             return None
 
+        # Other syncs of this channel wait here, so the lookup sees their orders.
+        MarketplaceConnection.objects.select_for_update(of=("self",)).get(pk=self.channel.pk)
+
         # Skip if already exists
         existing = SalesOrder.objects.filter(
+            Q(marketplace_order_id=order_id) | Q(marketplace_order_number=order_id),
             sales_channel=self.channel,
-            marketplace_order_id=order_id,
         ).first()
 
         if existing:

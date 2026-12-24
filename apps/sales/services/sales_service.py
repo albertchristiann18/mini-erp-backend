@@ -8,6 +8,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
+from rest_framework.exceptions import APIException
 
 from apps.catalog.models import Product, ProductVariant
 from apps.inventory.models import ProductVariantWarehouse, StockMovement, Warehouse
@@ -33,6 +34,19 @@ def business_entity_ids_by_variant(
     return {str(v): str(e) if e else None for v, e in rows}
 
 
+class DuplicateOrderNumber(APIException):
+    status_code = 409
+
+    def __init__(self, order: SalesOrder) -> None:
+        super().__init__(
+            {
+                "code": "duplicate_order_number",
+                "order_id": str(order.pk),
+                "order_number": order.order_number,
+            }
+        )
+
+
 class SalesOrderService:
     STATUS_TRANSITIONS: Dict[str, List[str]] = {
         "PENDING": ["CONFIRMED", "CANCELLED"],
@@ -55,9 +69,10 @@ class SalesOrderService:
             raise ValidationError({"warehouse_id": "Invalid warehouse."})
         if not Warehouse.objects.filter(pk=data["warehouse_id"], company_id=company_id).exists():
             raise ValidationError({"warehouse_id": "Invalid warehouse."})
-        for field in ("marketplace_order_id", "marketplace_order_number"):
-            if data.get(field):
-                raise ValidationError({field: "Manual orders cannot have marketplace identifiers."})
+        if data.get("marketplace_order_id"):
+            raise ValidationError(
+                {"marketplace_order_id": "Manual orders cannot have a marketplace order ID."}
+            )
         items = data.pop("items")
         if not items:
             raise ValidationError({"items": "At least one item is required."})
@@ -110,18 +125,23 @@ class SalesOrderService:
                         {field: "Shared shipping fees cannot be split across orders."}
                     )
         requested_channel = data.pop("sales_channel_id", None)
-        channels = MarketplaceConnection.objects.filter(
-            company_id=company_id,
-            platform="MANUAL",
-            is_active=True,
-            business_entity_id__in=groups,
+        # Locked so a concurrent POST cannot pass the duplicate check below.
+        channels = (
+            MarketplaceConnection.objects.select_for_update(of=("self",))
+            .filter(
+                company_id=company_id,
+                platform="MANUAL",
+                is_active=True,
+                business_entity_id__in=groups,
+            )
+            .order_by("pk")
         )
         by_entity: dict[str, list] = {}
         for channel in channels:
             by_entity.setdefault(str(channel.business_entity.pk), []).append(channel)
         if requested_channel and not any(str(c.pk) == requested_channel for c in channels):
             raise ValidationError({"sales_channel_id": "Invalid manual channel."})
-        orders = []
+        chosen = []
         for entity, group in groups.items():
             candidates = by_entity.get(entity, [])
             selected = next((c for c in candidates if str(c.pk) == requested_channel), None)
@@ -129,18 +149,23 @@ class SalesOrderService:
                 raise ValidationError(
                     {"sales_channel_id": "Each entity needs one unambiguous active manual channel."}
                 )
-            channel = selected or candidates[0]
-            orders.append(
-                self.create_sales_order(
-                    {
-                        **data,
-                        "company_id": company_id,
-                        "sales_channel_id": channel.pk,
-                        "items": group,
-                    }
-                )
+            chosen.append((selected or candidates[0], group))
+        existing = (
+            SalesOrder.objects.filter(
+                sales_channel__in=[channel for channel, _ in chosen],
+                marketplace_order_number=data["marketplace_order_number"],
             )
-        return orders
+            .order_by("pk")
+            .first()
+        )
+        if existing:
+            raise DuplicateOrderNumber(existing)
+        return [
+            self.create_sales_order(
+                {**data, "company_id": company_id, "sales_channel_id": channel.pk, "items": group}
+            )
+            for channel, group in chosen
+        ]
 
     @transaction.atomic
     def create_sales_order(self, data: dict) -> SalesOrder:
