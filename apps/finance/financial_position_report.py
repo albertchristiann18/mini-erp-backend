@@ -21,7 +21,12 @@ from apps.finance.models import (
     RecapTransaction,
 )
 from apps.finance.report_selectors import pnl_report
-from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
+from apps.finance.selectors import (
+    closed_entity_period,
+    frozen_period_q,
+    period_header,
+    resolve_scope,
+)
 from apps.finance.services.intercompany_service import intercompany_fifo_balances
 from apps.finance.services.period_service import period_bounds, period_for
 from apps.marketplace.models import BusinessEntity
@@ -34,11 +39,10 @@ def consolidated_position(
     closes = {
         str(getattr(close, "business_entity_id")): close
         for close in PeriodClose.objects.filter(
+            frozen_period_q(),
             company=company,
             business_entity__in=entities,
             period=params["period"],
-            status=PeriodClose.Status.CLOSED,
-            is_opening=False,
         )
     }
     live = [

@@ -2,18 +2,24 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from io import BytesIO
 from typing import Literal
-from zipfile import BadZipFile
 
 from django.db import transaction
 from django.utils import timezone
 from openpyxl import load_workbook
 from openpyxl.cell.cell import ERROR_CODES
-from openpyxl.utils.exceptions import InvalidFileException
 
 from apps.finance.models import HistoricalCogsCost, HistoricalCogsCoverage, HistoricalCogsOrder
+from apps.finance.services.openings_upload_service import (
+    MAX_EXPANDED_BYTES,
+    MAX_UPLOAD_BYTES,
+)
+from apps.finance.services.workbook_archive import WorkbookArchiveError, read_workbook_archive
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
+
+MAX_WORKBOOK_ROWS = 100_000
 
 
 @dataclass
@@ -113,11 +119,11 @@ def _rows(
     path: str, name: str, headers: dict[int, str], required: set[int]
 ) -> Iterator[tuple[object, ...]]:
     try:
-        book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
-    except (BadZipFile, InvalidFileException, OSError, ValueError, KeyError) as error:
-        raise HistoricalCogsWorkbookError(f"Invalid {name} workbook") from error
-    try:
-        formula_book = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+        data = read_workbook_archive(path, MAX_UPLOAD_BYTES, MAX_EXPANDED_BYTES)
+        book = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
+        formula_book = load_workbook(
+            BytesIO(data), read_only=True, data_only=False, keep_links=False
+        )
         names = [n for n in book.sheetnames if n.strip().casefold() == name.casefold()]
         if len(names) != 1:
             raise HistoricalCogsWorkbookError(f"Missing or ambiguous {name} sheet")
@@ -132,7 +138,9 @@ def _rows(
             for i, label in headers.items()
         ):
             raise HistoricalCogsWorkbookError(f"Invalid {name} sheet header")
-        for row, formula_row in zip(rows, formula_rows, strict=True):
+        for row_number, (row, formula_row) in enumerate(zip(rows, formula_rows, strict=True), 1):
+            if row_number > MAX_WORKBOOK_ROWS:
+                raise HistoricalCogsWorkbookError("Workbook exceeds row limit")
             yield tuple(
                 object()
                 if cell.data_type == "e"
@@ -140,10 +148,41 @@ def _rows(
                 else cell.value
                 for i, cell in enumerate(row)
             )
+    except HistoricalCogsWorkbookError:
+        raise
+    except WorkbookArchiveError as error:
+        messages = {
+            "compressed": "Workbook exceeds compressed size limit",
+            "expanded": "Workbook exceeds expanded size limit",
+            "encrypted": "Encrypted workbook is not supported",
+        }
+        raise HistoricalCogsWorkbookError(messages[str(error)]) from error
+    except Exception as error:
+        raise HistoricalCogsWorkbookError("Invalid workbook") from error
     finally:
-        book.close()
+        if "book" in locals():
+            book.close()
         if "formula_book" in locals():
             formula_book.close()
+
+
+def read_flat_costs(path: str) -> dict[str, Decimal]:
+    values: dict[str, Decimal] = {}
+    for row_number, row in enumerate(
+        _rows(path, "Master SKU Variant", {6: "SKU VARIANT CODE", 13: "COGS"}, {6, 13}), start=2
+    ):
+        if row[6] is None and row[13] is None:
+            continue
+        try:
+            sku, cost = _text(row[6]), _number(row[13])
+            if sku in values and values[sku] != cost:
+                raise ValueError("Conflicting SKU costs")
+        except ValueError as error:
+            raise HistoricalCogsWorkbookError(
+                f"Invalid Master SKU Variant row {row_number}"
+            ) from error
+        values[sku] = cost
+    return values
 
 
 def import_historical_cogs(
@@ -183,21 +222,7 @@ def import_historical_cogs(
             orders.add(order)
         except ValueError as error:
             raise HistoricalCogsWorkbookError(f"Invalid COGS Sales row {row_number}") from error
-    values: dict[str, Decimal] = {}
-    for row_number, row in enumerate(
-        _rows(costs, "Master SKU Variant", {6: "SKU VARIANT CODE", 13: "COGS"}, {6, 13}), start=2
-    ):
-        if row[6] is None and row[13] is None:
-            continue
-        try:
-            sku, cost = _text(row[6]), _number(row[13])
-            if sku in values and values[sku] != cost:
-                raise ValueError("Conflicting SKU costs")
-        except ValueError as error:
-            raise HistoricalCogsWorkbookError(
-                f"Invalid Master SKU Variant row {row_number}"
-            ) from error
-        values[sku] = cost
+    values = read_flat_costs(costs)
     with transaction.atomic():
         if (
             not BusinessEntity.objects.select_for_update()

@@ -1,14 +1,21 @@
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from django.db.models import Case, DecimalField, F, Q, Sum, When
+from django.db.models import Case, CharField, DecimalField, F, Q, Sum, Value, When
 from django.db.models.query import QuerySet
 
 from apps.finance.models import PeriodClose, RecapCategory, RecapTransaction, ShopeeIncomeEntry
-from apps.finance.selectors import closed_entity_period, period_header, resolve_scope
-from apps.finance.services.period_service import period_bounds
+from apps.finance.selectors import (
+    closed_entity_period,
+    frozen_period_q,
+    period_header,
+    resolve_scope,
+)
+from apps.finance.services.go_live_wallet_service import go_live_wallet_sales
+from apps.finance.services.period_service import period_bounds, period_for
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import BusinessEntity
 from apps.sales.models import SalesOrderItem, SalesReturn, SalesReturnItem
@@ -39,11 +46,10 @@ def consolidated_pnl(
     closes = {
         str(getattr(close, "business_entity_id")): close
         for close in PeriodClose.objects.filter(
+            frozen_period_q(),
             company=company,
             business_entity__in=entities,
             period=params["period"],
-            status=PeriodClose.Status.CLOSED,
-            is_opening=False,
         )
     }
     frozen = {}
@@ -70,7 +76,7 @@ def consolidated_pnl(
                         {
                             **expense,
                             "total": exact_lines.get(
-                                expense_keys.get(expense.get("category")), expense["total"]
+                                expense_keys.get(expense.get("category")), expense.get("total")
                             ),
                         }
                         for expense in sales.get("expenses", [])
@@ -121,23 +127,38 @@ def consolidated_pnl(
     def money(value: Decimal) -> str | Decimal:
         return _money(value) if round_lines else value
 
+    def nullable_money(value: Any) -> str | None:
+        return _money(Decimal(value)) if value is not None else None
+
+    def nullable_total(values: list[Any]) -> str | None:
+        return (
+            None
+            if any(value is None for value in values)
+            else _money(sum((Decimal(value) for value in values), ZERO))
+        )
+
     result: dict[str, Any] = {
         **period_header(company, params["scope"], params["period"], entities),
         "lines": [],
         "channels": [],
         "expenses": [],
     }
-    for line in live_report["lines"]:
+    definitions = {line["key"]: line for line in live_report["lines"]}
+    canonical = set(definitions)
+    for report in reports:
+        for line in report.get("lines", []):
+            definitions.setdefault(line["key"], line)
+    for line in definitions.values():
         rows: list[dict[str, Any]] = [
             {
                 "entity": str(entity.pk),
                 "amount": next(
                     (
-                        Decimal(item["amount"])
+                        Decimal(item["amount"]) if item.get("amount") is not None else None
                         for item in report.get("lines", [])
                         if item.get("key") == line["key"]
                     ),
-                    None,
+                    None if line["key"] in canonical else ZERO,
                 ),
             }
             for entity, report in zip(entities, reports, strict=True)
@@ -172,14 +193,17 @@ def consolidated_pnl(
         for card in report["channels"]:
             card = dict(card)
             for key in ("gross", "refunds", "seller_vouchers", "pph22", "return_cost", "net"):
-                card[key] = _money(Decimal(card[key]))
-            fee = card["marketplace_fee"]
-            card["marketplace_fee"] = {
-                "total": _money(Decimal(fee["total"])),
-                "items": [
-                    {**item, "amount": _money(Decimal(item["amount"]))} for item in fee["items"]
-                ],
-            }
+                if card.get(key) is not None:
+                    card[key] = _money(Decimal(card[key]))
+            fee = card.get("marketplace_fee")
+            if fee is not None:
+                card["marketplace_fee"] = {
+                    "total": nullable_money(fee.get("total")),
+                    "items": [
+                        {**item, "amount": nullable_money(item.get("amount"))}
+                        for item in fee.get("items", [])
+                    ],
+                }
             result["channels"].append(card)
     if details:
         channel_entities = [
@@ -207,42 +231,49 @@ def consolidated_pnl(
                     for entry in report.get("expenses", [])
                     if entry.get("category") == expense["category"]
                 ),
-                {"category": expense["category"], "total": "0", "subcategories": []},
+                {"category": expense["category"], "total": None, "subcategories": []},
             )
             for report in reports
         ]
         subcategories: dict[tuple[str | None, str], dict[str, Any]] = {}
         for entry in entries:
-            for sub in entry["subcategories"]:
+            for sub in entry.get("subcategories", []):
                 sub_key = (sub.get("id"), sub["name"])
                 target = subcategories.setdefault(sub_key, {**sub, "total": ZERO, "rows": []})
-                target["total"] += Decimal(sub["total"])
+                if target["total"] is not None:
+                    target["total"] = (
+                        target["total"] + Decimal(sub["total"])
+                        if sub.get("total") is not None
+                        else None
+                    )
                 target["rows"].extend(
-                    {**row, "amount": _money(Decimal(row["amount"]))} for row in sub["rows"]
+                    {**row, "amount": nullable_money(row.get("amount"))}
+                    for row in sub.get("rows", [])
                 )
         expense_rows = [
             {
                 "entity": str(entity.pk),
-                "total": _money(Decimal(entry["total"])),
+                "total": nullable_money(entry.get("total")),
                 "subcategories": [
                     {
                         **sub,
-                        "total": _money(Decimal(sub["total"])),
+                        "total": nullable_money(sub.get("total")),
                         "rows": [
-                            {**row, "amount": _money(Decimal(row["amount"]))} for row in sub["rows"]
+                            {**row, "amount": nullable_money(row.get("amount"))}
+                            for row in sub.get("rows", [])
                         ],
                     }
-                    for sub in entry["subcategories"]
+                    for sub in entry.get("subcategories", [])
                 ],
             }
             for entity, entry in zip(entities, entries, strict=True)
         ]
         output_expense = {
             "category": expense["category"],
-            "total": _money(sum((Decimal(entry["total"]) for entry in entries), ZERO)),
+            "total": nullable_total([entry.get("total") for entry in entries]),
             "entities": expense_rows,
             "subcategories": [
-                {**sub, "total": _money(sub["total"])} for sub in subcategories.values()
+                {**sub, "total": nullable_money(sub["total"])} for sub in subcategories.values()
             ],
         }
         if params["scope"] == "company":
@@ -252,7 +283,7 @@ def consolidated_pnl(
             output_expense["brands"] = [
                 {
                     "brand": brand,
-                    "total": _money(sum((Decimal(entries[i]["total"]) for i in indexes), ZERO)),
+                    "total": nullable_total([entries[i].get("total") for i in indexes]),
                     "entities": [expense_rows[i] for i in indexes],
                 }
                 for brand, indexes in brand_indexes.items()
@@ -295,33 +326,84 @@ def sales_opening_ends(company: Company, entities: list[BusinessEntity]) -> dict
     }
 
 
+def _sales_inputs(
+    company: Company, entities: list[BusinessEntity], start: datetime, end: datetime
+) -> dict[str, Any]:
+    return {
+        "opening_ends": sales_opening_ends(company, entities),
+        "items": list(
+            SalesOrderItem.objects.filter(
+                company=company,
+                business_entity__in=entities,
+                sales_order__confirmed_date__gt=start,
+                sales_order__confirmed_date__lte=end,
+            )
+            .select_related("sales_order__sales_channel", "business_entity")
+            .annotate(returned_cogs=Sum("salesreturnitem__reversed_cogs_total"))
+        ),
+        "cancelled": list(
+            SalesOrderItem.objects.filter(
+                company=company,
+                business_entity__in=entities,
+                sales_order__cancelled_date__gt=start,
+                sales_order__cancelled_date__lte=end,
+                sales_order__confirmed_date__isnull=False,
+            ).select_related("sales_order__sales_channel", "business_entity")
+        ),
+        "returns": list(
+            SalesReturn.objects.filter(
+                company=company,
+                refund_date__gt=start,
+                refund_date__lte=end,
+                status__in=(SalesReturn.ReturnStatus.APPROVED, SalesReturn.ReturnStatus.RECEIVED),
+            )
+            .filter(
+                Q(sales_order__items__business_entity__in=entities)
+                | Q(sales_order__sales_channel__business_entity__in=entities)
+            )
+            .select_related(
+                "sales_order__sales_channel__business_entity", "sales_order__sales_channel__company"
+            )
+            .prefetch_related(
+                "sales_order__items__business_entity", "items__sales_order_item__business_entity"
+            )
+            .distinct()
+        ),
+        "return_items": list(
+            SalesReturnItem.objects.filter(
+                company=company,
+                sales_order_item__business_entity__in=entities,
+                sales_return__return_date__gt=start,
+                sales_return__return_date__lte=end,
+                sales_return__status=SalesReturn.ReturnStatus.RECEIVED,
+            ).select_related(
+                "sales_order_item__business_entity",
+                "sales_order_item__sales_order__sales_channel",
+                "sales_return",
+            )
+        ),
+    }
+
+
 def sales_postings(
     company: Company,
     entities: list[BusinessEntity],
     start: datetime,
     end: datetime,
     *,
-    income_entries: QuerySet[ShopeeIncomeEntry] | None = None,
+    income_entries: Iterable[ShopeeIncomeEntry] | None = None,
+    _inputs: dict[str, Any] | None = None,
 ) -> dict[tuple[str, str], dict[str, Decimal]]:
     entity_ids = {str(entity.id) for entity in entities}
-    opening_ends = sales_opening_ends(company, entities)
+    inputs = _inputs if _inputs is not None else _sales_inputs(company, entities, start, end)
+    opening_ends = inputs["opening_ends"]
     postings: dict[tuple[str, str], dict[str, Decimal]] = {}
 
     def channel(entity: str, channel_id: str) -> dict[str, Decimal]:
         return postings.setdefault((entity, channel_id), defaultdict(Decimal))
 
-    items = (
-        SalesOrderItem.objects.filter(
-            company=company,
-            business_entity__in=entities,
-            sales_order__confirmed_date__gt=start,
-            sales_order__confirmed_date__lte=end,
-        )
-        .select_related("sales_order__sales_channel", "business_entity")
-        .annotate(returned_cogs=Sum("salesreturnitem__reversed_cogs_total"))
-    )
-    for item in items:
-        if item.business_entity is None:
+    for item in inputs["items"]:
+        if item.business_entity is None or str(item.business_entity.pk) not in entity_ids:
             continue
         entity = str(item.business_entity.pk)
         order = item.sales_order
@@ -337,15 +419,11 @@ def sales_postings(
         card["confirmed_gross"] += item.line_total
         card["confirmed_cogs"] += confirmed_sale_cogs(item, item.returned_cogs)
 
-    cancelled = SalesOrderItem.objects.filter(
-        company=company,
-        business_entity__in=entities,
-        sales_order__cancelled_date__gt=start,
-        sales_order__cancelled_date__lte=end,
-        sales_order__confirmed_date__isnull=False,
-    ).select_related("sales_order__sales_channel", "business_entity")
-    for cancelled_item in cancelled:
-        if cancelled_item.business_entity is None:
+    for cancelled_item in inputs["cancelled"]:
+        if (
+            cancelled_item.business_entity is None
+            or str(cancelled_item.business_entity.pk) not in entity_ids
+        ):
             continue
         entity = str(cancelled_item.business_entity.pk)
         order = cancelled_item.sales_order
@@ -368,26 +446,7 @@ def sales_postings(
             ZERO,
         )
 
-    returns = (
-        SalesReturn.objects.filter(
-            company=company,
-            refund_date__gt=start,
-            refund_date__lte=end,
-            status__in=(SalesReturn.ReturnStatus.APPROVED, SalesReturn.ReturnStatus.RECEIVED),
-        )
-        .filter(
-            Q(sales_order__items__business_entity__in=entities)
-            | Q(sales_order__sales_channel__business_entity__in=entities)
-        )
-        .select_related(
-            "sales_order__sales_channel__business_entity", "sales_order__sales_channel__company"
-        )
-        .prefetch_related(
-            "sales_order__items__business_entity", "items__sales_order_item__business_entity"
-        )
-        .distinct()
-    )
-    for returned in returns:
+    for returned in inputs["returns"]:
         order = returned.sales_order
         booked = {
             str(line.business_entity.pk) for line in order.items.all() if line.business_entity
@@ -417,16 +476,11 @@ def sales_postings(
                 str(order.sales_channel.pk if order.sales_channel else order.source_platform),
             )["refunds"] += returned.refund_amount
 
-    for return_item in SalesReturnItem.objects.filter(
-        company=company,
-        sales_order_item__business_entity__in=entities,
-        sales_return__return_date__gt=start,
-        sales_return__return_date__lte=end,
-        sales_return__status=SalesReturn.ReturnStatus.RECEIVED,
-    ).select_related(
-        "sales_order_item__business_entity", "sales_order_item__sales_order__sales_channel"
-    ):
-        if return_item.sales_order_item.business_entity is None:
+    for return_item in inputs["return_items"]:
+        if (
+            return_item.sales_order_item.business_entity is None
+            or str(return_item.sales_order_item.business_entity.pk) not in entity_ids
+        ):
             continue
         order = return_item.sales_order_item.sales_order
         channel(
@@ -448,7 +502,149 @@ def sales_postings(
             card = channel(entity, str(entry.channel.pk))
             card["pre_go_live_release_gross"] += Decimal(entry.payload["gross"])
             card["pre_go_live_release_cogs"] += entry.historical_cogs or ZERO
+    wallet_rows = inputs.get("wallet")
+    if wallet_rows is None:
+        wallet_rows = (
+            go_live_wallet_sales(company, entities, start, end)
+            .values("cash_account__business_entity_id", "go_live_sales_channel_id")
+            .annotate(total=Sum("amount"))
+        )
+    for row in wallet_rows:
+        if str(row["cash_account__business_entity_id"]) not in entity_ids:
+            continue
+        channel(
+            str(row["cash_account__business_entity_id"]),
+            str(row["go_live_sales_channel_id"]),
+        )["go_live_wallet_gross"] += row["total"]
     return postings
+
+
+def _expense_rows(
+    company: Company, entities: list[BusinessEntity], start: datetime, end: datetime
+) -> QuerySet[RecapTransaction]:
+    return RecapTransaction.objects.filter(
+        company=company,
+        cash_account__business_entity__in=entities,
+        occurred_at__gt=start,
+        occurred_at__lte=end,
+        category__in=[category for category, _ in EXPENSES],
+    ).exclude(
+        category=RecapCategory.OPERATIONAL,
+        label="Return Cost",
+        shopee_income_entry__source_key__startswith="order:",
+    )
+
+
+def _correction_rows(
+    company: Company, entities: list[BusinessEntity], start: datetime, end: datetime
+) -> QuerySet[RecapTransaction]:
+    return (
+        RecapTransaction.objects.filter(
+            company=company,
+            cash_account__business_entity__in=entities,
+            category__in=(RecapCategory.MARKETPLACE_FEE, RecapCategory.TAX),
+            shopee_income_entry__applied=True,
+            occurred_at__gt=start,
+            occurred_at__lte=end,
+        )
+        .exclude(
+            Q(shopee_income_entry__source_key__startswith="order:")
+            & (
+                Q(category=RecapCategory.MARKETPLACE_FEE, label="Marketplace Fee")
+                | Q(category=RecapCategory.TAX, label="PPh 22")
+            )
+        )
+        .select_related("cash_account__business_entity", "shopee_income_entry__channel")
+    )
+
+
+def _signed_expense() -> Case:
+    return Case(
+        When(direction=RecapTransaction.Direction.OUT, then=F("amount")),
+        default=-F("amount"),
+        output_field=DecimalField(max_digits=28, decimal_places=2),
+    )
+
+
+def load_performance_inputs(
+    company: Company, entities: list[BusinessEntity], months: list[str]
+) -> dict[str, dict[str, Any]]:
+    if not months:
+        return {}
+    start = period_bounds(company, months[0])[0]
+    end = period_bounds(company, months[-1])[1]
+    sales = _sales_inputs(company, entities, start, end)
+    buckets: dict[str, dict[str, Any]] = {
+        month: {
+            "opening_ends": sales["opening_ends"],
+            **{
+                key: []
+                for key in (
+                    "items",
+                    "cancelled",
+                    "returns",
+                    "return_items",
+                    "wallet",
+                    "income",
+                    "movements",
+                    "corrections",
+                    "expenses",
+                )
+            },
+        }
+        for month in months
+    }
+
+    def add(key: str, rows: Any, moment: Any) -> None:
+        for row in rows:
+            month = period_for(company, moment(row))
+            if month in buckets:
+                buckets[month][key].append(row)
+
+    add("items", sales["items"], lambda row: row.sales_order.confirmed_date)
+    add("cancelled", sales["cancelled"], lambda row: row.sales_order.cancelled_date)
+    add("returns", sales["returns"], lambda row: row.refund_date)
+    add("return_items", sales["return_items"], lambda row: row.sales_return.return_date)
+    add("income", _income_entries(company, entities, start, end), lambda row: row.occurred_at)
+    add(
+        "movements",
+        StockMovement.objects.filter(
+            company=company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            cdate__gt=start,
+            cdate__lte=end,
+        ),
+        lambda row: row.cdate,
+    )
+    add("corrections", _correction_rows(company, entities, start, end), lambda row: row.occurred_at)
+    month_case = Case(
+        *(
+            When(
+                occurred_at__gt=period_bounds(company, month)[0],
+                occurred_at__lte=period_bounds(company, month)[1],
+                then=Value(month),
+            )
+            for month in months
+        ),
+        output_field=CharField(),
+    )
+    wallet = (
+        go_live_wallet_sales(company, entities, start, end)
+        .annotate(report_month=month_case)
+        .values("report_month", "cash_account__business_entity_id", "go_live_sales_channel_id")
+        .annotate(total=Sum("amount"))
+    )
+    expenses = (
+        _expense_rows(company, entities, start, end)
+        .annotate(report_month=month_case)
+        .values("report_month", "cash_account__business_entity_id", "category")
+        .annotate(total=Sum(_signed_expense()))
+    )
+    for key, rows in (("wallet", wallet), ("expenses", expenses)):
+        for row in rows:
+            if row["report_month"] in buckets:
+                buckets[row["report_month"]][key].append(row)
+    return buckets
 
 
 def pnl_report(
@@ -458,6 +654,7 @@ def pnl_report(
     details: bool,
     round_lines: bool = True,
     _entities: list[BusinessEntity] | None = None,
+    _inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"])) if _entities is None else _entities
     if _entities is None and not params["scope"].startswith("entity:"):
@@ -478,10 +675,17 @@ def pnl_report(
                     lines = [
                         {
                             **line,
-                            "amount": Decimal(line["amount"]),
+                            "amount": Decimal(line["amount"])
+                            if line.get("amount") is not None
+                            else None,
                             "entities": [
-                                {**row, "amount": Decimal(row["amount"])}
-                                for row in line["entities"]
+                                {
+                                    **row,
+                                    "amount": Decimal(row["amount"])
+                                    if row.get("amount") is not None
+                                    else None,
+                                }
+                                for row in line.get("entities", [])
                             ],
                         }
                         for line in lines
@@ -525,11 +729,15 @@ def pnl_report(
             },
         )
 
-    income_entries = _income_entries(company, entities, start, end)
+    income_entries = (
+        _income_entries(company, entities, start, end)
+        if _inputs is None
+        else [row for row in _inputs["income"] if str(row.business_entity.pk) in entity_ids]
+    )
     for (entity, channel_id), posting in sales_postings(
-        company, entities, start, end, income_entries=income_entries
+        company, entities, start, end, income_entries=income_entries, _inputs=_inputs
     ).items():
-        values[entity]["cogs"] += sum(
+        cogs_sales = sum(
             (
                 posting.get(key, ZERO)
                 for key in (
@@ -541,6 +749,8 @@ def pnl_report(
             ),
             ZERO,
         )
+        values[entity]["cogs"] += cogs_sales
+        values[entity]["cogs_sales"] += cogs_sales
         if any(
             key in posting
             for key in (
@@ -548,6 +758,7 @@ def pnl_report(
                 "cancellation_gross",
                 "refunds",
                 "pre_go_live_release_gross",
+                "go_live_wallet_gross",
             )
         ):
             card = channel(entity, channel_id)
@@ -558,18 +769,24 @@ def pnl_report(
                         "confirmed_gross",
                         "cancellation_gross",
                         "pre_go_live_release_gross",
+                        "go_live_wallet_gross",
                     )
                 ),
                 ZERO,
             )
             card["refunds"] += posting.get("refunds", ZERO)
 
-    for movement in StockMovement.objects.filter(
-        company=company,
-        reason=StockMovement.AdjustmentReason.ENDORSE,
-        cdate__gt=start,
-        cdate__lte=end,
-    ):
+    movements = (
+        StockMovement.objects.filter(
+            company=company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            cdate__gt=start,
+            cdate__lte=end,
+        )
+        if _inputs is None
+        else _inputs["movements"]
+    )
+    for movement in movements:
         for valuation in movement.valuation_by_entity:
             if valuation["entity_id"] in entity_ids:
                 values[valuation["entity_id"]]["cogs"] -= Decimal(valuation["amount"])
@@ -593,26 +810,13 @@ def pnl_report(
             card["fee_items"][name] -= Decimal(amount)
 
     corrections = (
-        RecapTransaction.objects.filter(
-            company=company,
-            cash_account__business_entity__in=entities,
-            category__in=(RecapCategory.MARKETPLACE_FEE, RecapCategory.TAX),
-            shopee_income_entry__applied=True,
-            occurred_at__gt=start,
-            occurred_at__lte=end,
-        )
-        .exclude(
-            Q(shopee_income_entry__source_key__startswith="order:")
-            & (
-                Q(category=RecapCategory.MARKETPLACE_FEE, label="Marketplace Fee")
-                | Q(category=RecapCategory.TAX, label="PPh 22")
-            )
-        )
-        .select_related("cash_account__business_entity", "shopee_income_entry__channel")
+        _correction_rows(company, entities, start, end)
+        if _inputs is None
+        else _inputs["corrections"]
     )
     for row in corrections:
         entity = str(row.cash_account.business_entity.pk)
-        if row.shopee_income_entry is None:
+        if row.shopee_income_entry is None or entity not in entity_ids:
             continue
         card = channel(entity, str(row.shopee_income_entry.channel.pk))
         amount = row.amount if row.direction == RecapTransaction.Direction.OUT else -row.amount
@@ -626,29 +830,22 @@ def pnl_report(
         category: {"category": label, "total": ZERO, "subcategories": {}}
         for category, label in EXPENSES
     }
-    rows = RecapTransaction.objects.filter(
-        company=company,
-        cash_account__business_entity__in=entities,
-        occurred_at__gt=start,
-        occurred_at__lte=end,
-        category__in=expenses.keys(),
-    ).exclude(
-        category=RecapCategory.OPERATIONAL,
-        label="Return Cost",
-        shopee_income_entry__source_key__startswith="order:",
-    )
-    signed = Case(
-        When(direction=RecapTransaction.Direction.OUT, then=F("amount")),
-        default=-F("amount"),
-        output_field=DecimalField(max_digits=28, decimal_places=2),
-    )
-    for aggregate in rows.values("cash_account__business_entity_id", "category").annotate(
-        total=Sum(signed)
-    ):
+    rows: QuerySet[RecapTransaction] | None
+    if _inputs is None:
+        rows = _expense_rows(company, entities, start, end)
+        aggregates = rows.values("cash_account__business_entity_id", "category").annotate(
+            total=Sum(_signed_expense())
+        )
+    else:
+        rows = None
+        aggregates = _inputs["expenses"]
+    for aggregate in aggregates:
         entity = str(aggregate["cash_account__business_entity_id"])
+        if entity not in entity_ids:
+            continue
         values[entity][aggregate["category"]] += aggregate["total"]
         expenses[aggregate["category"]]["total"] += aggregate["total"]
-    if details:
+    if details and rows is not None:
         for row in rows.select_related("cash_account__business_entity", "subcategory").order_by(
             "occurred_at", "id"
         ):
@@ -718,6 +915,11 @@ def pnl_report(
         ("net_profit", "Net Profit"),
     ]
     return {
+        **(
+            {"_cogs_sales": {entity: value["cogs_sales"] for entity, value in values.items()}}
+            if _entities is not None
+            else {}
+        ),
         **(
             period_header(company, params["scope"], params["period"], entities)
             if _entities is None

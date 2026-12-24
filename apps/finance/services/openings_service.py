@@ -3,11 +3,13 @@ from typing import Any
 
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
-from apps.finance.models import CashAccount, PeriodClose, PeriodCloseBalance
+from apps.finance.models import CashAccount, PeriodClose, PeriodCloseBalance, RecapTransaction
 from apps.finance.services.period_service import period_bounds, period_for
+from apps.inventory.models import ProductCogs
 from apps.marketplace.models import BusinessEntity
 
 SCALAR_LINES = (
@@ -62,7 +64,7 @@ def get_openings(entity: BusinessEntity) -> dict[str, Any]:
         "accounts": [
             {"account": str(b.cash_account.id), "amount": str(b.amount)} for b in balances
         ],
-        "lines": close.snapshot,
+        "lines": {code: close.snapshot[code] for code in (*SCALAR_LINES, *WHO_LINES)},
     }
 
 
@@ -101,12 +103,35 @@ def _save_openings(
 ) -> tuple[dict[str, Any], bool]:
     # Lock the entity so a real close cannot slip in between the checks and the write.
     BusinessEntity.objects.select_for_update().get(pk=entity.pk)
+    from apps.inventory.services.opening_fifo_service import opening_fifo_reference
+
+    if (
+        ProductCogs.objects.filter(
+            company=entity.company,
+            buying_entity=entity,
+            reference_number=opening_fifo_reference(entity),
+        )
+        .exclude(transaction_date=period_bounds(entity.company, period)[1].date())
+        .exists()
+    ):
+        raise ValidationError({"period": "Opening period must match imported stock cutoff"})
     existing = _opening(entity)
     if (
         existing is not None
-        and PeriodClose.objects.filter(business_entity=entity, is_opening=False).exists()
+        and PeriodClose.objects.filter(business_entity=entity, is_opening=False)
+        .filter(Q(snapshot__retroloaded__isnull=True) | ~Q(snapshot__retroloaded=True))
+        .exists()
     ):
         raise OpeningsConflict(OPENINGS_LOCKED)
+    historical = (
+        PeriodClose.objects.filter(business_entity=entity, snapshot__retroloaded=True)
+        .order_by("-period")
+        .first()
+    )
+    if historical is not None and period < historical.period:
+        raise ValidationError({"period": "Opening cannot precede imported history"})
+    if existing is not None and existing.snapshot.get("retroloaded") and period != existing.period:
+        raise ValidationError({"period": "An imported opening cannot change period"})
     entity_accounts = {str(a.id): a for a in CashAccount.objects.filter(business_entity=entity)}
     amounts: dict[str, Decimal] = {}
     snapshot: dict[str, Any] = {code: str(ZERO) for code in SCALAR_LINES}
@@ -124,6 +149,26 @@ def _save_openings(
             }
         )
 
+    wallet_sale = RecapTransaction.objects.filter(
+        company=entity.company,
+        cash_account__business_entity=entity,
+        go_live_sales_channel__isnull=False,
+    ).first()
+    if wallet_sale is not None:
+        wallet_id = str(getattr(wallet_sale, "cash_account_id"))
+        if existing is None or period != existing.period:
+            raise ValidationError({"period": "Opening period must match imported wallet sale"})
+        if (not entity_accounts[wallet_id].is_active and wallet_id not in amounts) or amounts.get(
+            wallet_id, ZERO
+        ) != ZERO:
+            raise ValidationError(
+                {"accounts": "Imported wallet sale requires a zero wallet opening"}
+            )
+
+    created = existing is None
+    if existing is None and historical is not None and historical.period == period:
+        existing = historical
+        existing.is_opening = True
     if existing is None:
         close = PeriodClose.objects.create(
             company=entity.company,
@@ -138,7 +183,7 @@ def _save_openings(
     else:
         close = existing
         close.period = period
-        close.snapshot = snapshot
+        close.snapshot = {**close.snapshot, **snapshot}
         close.closed_by = user
         close.closed_at = timezone.now()
         close.save()
@@ -153,4 +198,4 @@ def _save_openings(
         for account in entity_accounts.values()
         if account.is_active or str(account.id) in amounts
     )
-    return get_openings(entity), existing is None
+    return get_openings(entity), created

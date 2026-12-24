@@ -1,14 +1,21 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from unittest.mock import patch
 
 from rest_framework import status
-from rest_framework.exceptions import APIException
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.test import APITestCase
 
 from apps.finance.models import PeriodClose
-from apps.finance.services.openings_service import require_openings
-from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
-from apps.marketplace.tests.factories import BusinessEntityFactory
+from apps.finance.services.openings_service import require_openings, save_openings
+from apps.finance.tests.factories import (
+    CashAccountFactory,
+    PeriodCloseFactory,
+    RecapTransactionFactory,
+)
+from apps.inventory.services.opening_fifo_service import opening_fifo_reference
+from apps.inventory.tests.factories import ProductCogsFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
@@ -36,6 +43,17 @@ class OpeningsAPITest(APITestCase):
         self.assertEqual(response.data["accounts"], [])
         self.assertIsNone(response.data["lines"]["sales_receivable"])
         self.assertIsNone(response.data["lines"]["loans"])
+
+    def test_opening_period_must_match_previously_imported_fifo(self) -> None:
+        ProductCogsFactory(
+            company=self.company,
+            buying_entity=self.entity,
+            reference_number=opening_fifo_reference(self.entity),
+            transaction_date="2026-09-25",
+        )
+        self.assertEqual(self._post(period="2026-08").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self._post(period="2026-09").status_code, status.HTTP_201_CREATED)
+        self.assertEqual(self._post(period="2026-08").status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_openings_post_rejects_manual_balances_and_requires_fresh_start(self) -> None:
         for overrides in (
@@ -75,6 +93,68 @@ class OpeningsAPITest(APITestCase):
         close = PeriodClose.objects.get()
         self.assertTrue(close.is_opening)
         self.assertEqual(close.closed_by_id, self.admin.id)
+
+    def test_latest_imported_period_can_be_opening_without_losing_frozen_reports(self) -> None:
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-08",
+            is_opening=False,
+            snapshot={"retroloaded": True},
+        )
+        close = PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={"retroloaded": True, "financial_position": {"value": "10"}},
+        )
+        self.assertEqual(self._post(period="2026-08").status_code, status.HTTP_400_BAD_REQUEST)
+        response = self._post()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("financial_position", response.data["lines"])
+        close.refresh_from_db()
+        self.assertTrue(close.is_opening)
+        self.assertEqual(close.snapshot["financial_position"], {"value": "10"})
+        self.assertEqual(self._post().status_code, status.HTTP_200_OK)
+        self.assertEqual(self._post(period="2026-10").status_code, status.HTTP_400_BAD_REQUEST)
+        close.refresh_from_db()
+        self.assertEqual(close.snapshot["financial_position"], {"value": "10"})
+
+    def test_imported_wallet_sale_protects_opening_cutoff_and_balance(self) -> None:
+        self._post()
+        channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, cash_account=self.wallet
+        )
+        RecapTransactionFactory(
+            company=self.company, cash_account=self.wallet, go_live_sales_channel=channel
+        )
+        self.assertEqual(self._post().status_code, status.HTTP_200_OK)
+        with self.assertRaises(ValidationError):
+            save_openings(self.entity, "2026-08", True, [], {}, self.admin)
+        with self.assertRaises(ValidationError):
+            save_openings(
+                self.entity,
+                "2026-09",
+                False,
+                [{"account": str(self.wallet.pk), "amount": Decimal("1.00")}],
+                {},
+                self.admin,
+            )
+        self.wallet.is_active = False
+        self.wallet.save(update_fields=["is_active"])
+        with self.assertRaises(ValidationError):
+            save_openings(self.entity, "2026-09", True, [], {}, self.admin)
+        result, created = save_openings(
+            self.entity,
+            "2026-09",
+            False,
+            [{"account": str(self.wallet.pk), "amount": Decimal("0.00")}],
+            {"equipment": Decimal("5.00")},
+            self.admin,
+        )
+        self.assertFalse(created)
+        self.assertEqual(result["lines"]["equipment"], "5.00")
 
     def test_fresh_start_rejects_periods_without_representable_cutoffs(self) -> None:
         for period in ("0000-12", "0001-01"):

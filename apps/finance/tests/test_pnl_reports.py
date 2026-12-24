@@ -47,6 +47,50 @@ class PnlReportsTest(APITestCase):
             },
         )
 
+    def test_historical_opening_preserves_unknown_values_for_entity_and_company(self):
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=True,
+            snapshot={
+                "retroloaded": True,
+                "income_statement": {
+                    "lines": [
+                        {"key": "gross", "label": "Gross Revenue", "amount": None},
+                        {"key": "net", "label": "Net Revenue", "amount": "100"},
+                        {"key": "cogs", "label": "COGS"},
+                        {"key": "legacy_tax", "label": "Legacy Tax", "amount": "5"},
+                    ]
+                },
+                "sales_expenses": {
+                    "channels": [
+                        {
+                            "entity": str(self.entity.pk),
+                            "channel": str(self.channel.pk),
+                            "gross": None,
+                            "net": "100",
+                            "marketplace_fee": None,
+                        }
+                    ],
+                    "expenses": [{"category": "Operational", "total": None, "subcategories": []}],
+                },
+            },
+        )
+        for scope in (f"entity:{self.entity.pk}", "company"):
+            income = self.report("income-statement", scope=scope)
+            self.assertEqual(income.status_code, 200)
+            lines = {line["key"]: line.get("amount") for line in income.data["lines"]}
+            self.assertIsNone(lines["gross"])
+            self.assertIsNone(lines["cogs"])
+            self.assertEqual(lines["net"], "100")
+            self.assertEqual(lines["legacy_tax"], "5")
+            sales = self.report("sales-expenses", scope=scope)
+            self.assertEqual(sales.status_code, 200)
+            self.assertIsNone(sales.data["channels"][0]["gross"])
+            self.assertIsNone(sales.data["channels"][0]["marketplace_fee"])
+            self.assertIsNone(sales.data["expenses"][0]["total"])
+
     def test_report_reconciles_revenue_expenses_and_exact_rounding(self):
         moment = datetime(2026, 9, 10, 12, tzinfo=WIB)
         order = SalesOrderFactory(

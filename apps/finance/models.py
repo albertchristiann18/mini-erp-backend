@@ -341,6 +341,13 @@ class RecapTransaction(DefaultModel):
         blank=True,
         related_name="recap_rows",
     )
+    go_live_sales_channel = models.ForeignKey(
+        "marketplace.MarketplaceConnection",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
     transfer_pair = models.OneToOneField(
         "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )

@@ -32,6 +32,7 @@ from apps.finance.models import (
     RecapTransaction,
     Subcategory,
 )
+from apps.finance.performance_report import pnl_performance_report
 from apps.finance.report_selectors import pnl_report
 from apps.finance.selectors import (
     list_cash_accounts,
@@ -58,6 +59,7 @@ from apps.finance.serializers import (
     OpeningsPeriodSerializer,
     OpeningsUploadSerializer,
     OpeningsWriteSerializer,
+    PnlPerformanceQuerySerializer,
     RecapBalanceRowSerializer,
     RecapQuerySerializer,
     RecapRowSerializer,
@@ -159,6 +161,15 @@ class PnlReportView(APIView):
         else:
             result.pop("lines")
         return Response(result)
+
+
+class PnlPerformanceView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        query = PnlPerformanceQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return Response(pnl_performance_report(request.user.profile.company, query.validated_data))
 
 
 class HeldShopeeOrderView(APIView):

@@ -17,6 +17,7 @@ from apps.finance.selectors import (
     _signed,
     closed_entity_period,
     filter_scoped_entity,
+    frozen_period_q,
     get_company_cash_account,
     period_header,
     recap_listing,
@@ -28,6 +29,12 @@ from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 from core.selectors import get_or_not_found
+
+
+def _sort_rows(rows: list, *, reverse: bool) -> None:
+    rows.sort(key=lambda row: str(row.get("id") or ""))
+    rows.sort(key=lambda row: row.get("occurred_at") or "", reverse=reverse)
+    rows.sort(key=lambda row: row.get("occurred_at") is None)
 
 
 def build_recap_snapshot(company: Company, entity: BusinessEntity, period: str) -> dict[str, Any]:
@@ -81,11 +88,10 @@ def frozen_recap_listing(company: Company, params: dict[str, Any]) -> dict[str, 
                 raise ValidationError({"account": "Account is not in the requested scope"})
             entities = [scoped_account.business_entity]
         closes = PeriodClose.objects.filter(
+            frozen_period_q(),
             company=company,
             business_entity__in=entities,
             period=params["period"],
-            status=PeriodClose.Status.CLOSED,
-            is_opening=False,
         )
         frozen_closes = {
             str(close.business_entity.pk): close
@@ -114,9 +120,7 @@ def frozen_recap_listing(company: Company, params: dict[str, Any]) -> dict[str, 
             bool(params.get("account"))
             and not {"category", "subcategory", "direction"} & params.keys()
         )
-        rows.sort(
-            key=lambda row: datetime.fromisoformat(row["occurred_at"]), reverse=not balance_view
-        )
+        _sort_rows(rows, reverse=not balance_view)
         result = {
             **header,
             "totals": {
@@ -193,16 +197,18 @@ def _frozen_recap(
     )
     selected = []
     for row in reversed(rows):
-        moment = datetime.fromisoformat(row["occurred_at"])
+        moment = datetime.fromisoformat(row["occurred_at"]) if row.get("occurred_at") else None
         amount = Decimal(row["amount"])
         signed = amount if row["direction"] == "IN" else -amount
-        if account and row["cash_account"] != str(account.pk):
+        if account and row.get("cash_account") != str(account.pk):
             continue
-        if moment < day_start:
+        if moment is None and ("date_from" in params or "date_to" in params):
+            continue
+        if moment is not None and moment < day_start:
             if opening is not None:
                 opening += signed
             continue
-        if day_after and moment >= day_after:
+        if day_after and moment is not None and moment >= day_after:
             continue
         if any(
             row[key] != str(params[key])
@@ -234,6 +240,8 @@ def _frozen_recap(
             listing["statement_balance"] = str(statement.amount) if statement else None
             listing["difference"] = str(statement.amount - running) if statement else None
     else:
-        selected.reverse()
+        _sort_rows(selected, reverse=True)
+    if opening is not None:
+        selected.sort(key=lambda row: row.get("occurred_at") is None)
     listing["rows"] = selected
     return listing

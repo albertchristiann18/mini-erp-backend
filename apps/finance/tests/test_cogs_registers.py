@@ -42,6 +42,61 @@ class CogsRegistersTest(APITestCase):
             company=self.company, sales_channel=self.channel, confirmed_date=moment, **kwargs
         )
 
+    def test_historical_opening_keeps_undated_rows_and_filters_them_by_date(self):
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=True,
+            snapshot={
+                "retroloaded": True,
+                "cogs_sales": {
+                    "summaries": {
+                        str(self.channel.pk): {
+                            "confirmed_gross": None,
+                            "confirmed_cogs": "20",
+                        }
+                    },
+                    "rows": [
+                        {
+                            "id": "historical-sale",
+                            "confirmed": None,
+                            "sku": "SKU-A",
+                            "channel": str(self.channel.pk),
+                            "gross": None,
+                            "quantity": None,
+                            "cogs": "20",
+                            "entity": str(self.entity.pk),
+                            "source_month": "2026-09",
+                        }
+                    ],
+                },
+                "cogs_endorse": {
+                    "rows": [
+                        {
+                            "id": "historical-endorse",
+                            "date": None,
+                            "sku": "SKU-B",
+                            "quantity": None,
+                            "cogs": "5",
+                            "entity": str(self.entity.pk),
+                            "source_month": "2026-09",
+                        }
+                    ]
+                },
+            },
+        )
+        sales = self.get_register("sales")
+        self.assertEqual(sales.status_code, 200)
+        self.assertEqual(sales.data["summary"]["cogs"], "20")
+        self.assertIsNone(sales.data["results"][0]["confirmed"])
+        self.assertEqual(sales.data["results"][0]["source_month"], "2026-09")
+        self.assertEqual(self.get_register("sales", date_from="2026-09-01").data["count"], 0)
+        endorse = self.get_register("endorse")
+        self.assertEqual(endorse.status_code, 200)
+        self.assertIsNone(endorse.data["results"][0]["date"])
+        self.assertEqual(self.get_register("endorse", date_to="2026-09-30").data["count"], 0)
+
     def test_confirmation_fifo_cancellation_and_channel_card_tie(self):
         order = self.order(datetime(2026, 8, 10, 12, tzinfo=WIB))
         old = SalesOrderItemFactory(
