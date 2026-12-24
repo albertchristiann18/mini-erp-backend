@@ -1,5 +1,6 @@
 import datetime as dt
 from decimal import Decimal
+from typing import Any
 
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
@@ -605,7 +606,6 @@ class SalesOrderChannelListTest(APITestCase):
         self.assertEqual(self._ids(platform="SHOPEE"), {str(self.shopee_order.id)})
         self.assertEqual(self._ids(platform="TIKTOK"), {str(self.tiktok_order.id)})
         self.assertEqual(self._ids(platform="MANUAL"), {str(self.manual_order.id)})
-        self.assertEqual(self._ids(platform="UNKNOWN"), set())
 
     def test_platform_channel_and_status_filters_intersect(self):
         channel = str(self.shopee.id)
@@ -659,3 +659,124 @@ class FilterByPlatformTest(APITestCase):
 
         self.assertEqual(list(filter_by_platform(orders, "SHOPEE")), [shopee_order])
         self.assertEqual(list(filter_by_platform(orders, "TIKTOK")), [tiktok_order])
+
+
+class SalesOrderSummaryTest(APITestCase):
+    def setUp(self):
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.client.force_authenticate(user=UserProfileFactory(company=self.company).user)
+
+    def _order(self, day: int = 1, hour: int = 12, **fields: object) -> SalesOrder:
+        return SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            order_date=dt.datetime(2026, 3, day, hour, tzinfo=dt.timezone.utc),
+            **fields,
+        )
+
+    def _summary(self, **params: str) -> dict[str, Any]:
+        response = self.client.get("/sales-orders/summary/", params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    def test_totals_cover_every_order_beyond_one_page(self):
+        SalesOrderFactory.create_batch(
+            101, company=self.company, warehouse=self.warehouse, net_revenue=Decimal("10.25")
+        )
+
+        summary = self._summary()
+
+        self.assertEqual(summary["total_orders"], 101)
+        self.assertEqual(summary["net_revenue"], "1035.25")
+        self.assertEqual(sum(d["count"] for d in summary["daily_orders"]), 101)
+
+    def test_list_page_size_defaults_to_20_and_is_capped_at_100(self):
+        SalesOrderFactory.create_batch(101, company=self.company, warehouse=self.warehouse)
+
+        for params, size in (({}, 20), ({"page_size": "100"}, 100), ({"page_size": "500"}, 100)):
+            response = self.client.get("/sales-orders/", params)
+            self.assertEqual(len(response.data["results"]), size)
+
+    def test_daily_orders_are_grouped_by_utc_day_ascending(self):
+        self._order(day=3, hour=0)
+        self._order(day=2, hour=1)
+        self._order(day=2, hour=23)
+
+        self.assertEqual(
+            self._summary()["daily_orders"],
+            [{"date": "2026-03-02", "count": 2}, {"date": "2026-03-03", "count": 1}],
+        )
+
+    def test_cancelled_order_counts_in_every_total(self):
+        self._order(status=SalesOrder.OrderStatus.CANCELLED, net_revenue=Decimal("1500"))
+        self._order(net_revenue=Decimal("500"))
+
+        self.assertEqual(
+            self._summary(),
+            {
+                "total_orders": 2,
+                "net_revenue": "2000.00",
+                "cancelled_orders": 1,
+                "daily_orders": [{"date": "2026-03-01", "count": 2}],
+            },
+        )
+
+    def test_list_filters_narrow_the_summary(self):
+        tiktok = MarketplaceConnectionFactory(company=self.company, platform="TIKTOK")
+        self._order(day=1, net_revenue=Decimal("1"))
+        self._order(
+            day=5,
+            net_revenue=Decimal("2"),
+            status=SalesOrder.OrderStatus.COMPLETED,
+            sales_channel=tiktok,
+        )
+
+        for params, revenue in (
+            ({"date_from": "2026-03-02"}, "2.00"),
+            ({"date_to": "2026-03-02"}, "1.00"),
+            ({"status": "COMPLETED"}, "2.00"),
+            ({"platform": "TIKTOK"}, "2.00"),
+            ({"sales_channel": str(tiktok.id)}, "2.00"),
+        ):
+            with self.subTest(params=params):
+                summary = self._summary(**params)
+                self.assertEqual(summary["total_orders"], 1)
+                self.assertEqual(summary["net_revenue"], revenue)
+
+    def test_invalid_filter_values_are_rejected(self):
+        for params in (
+            {"date_from": "not-a-date"},
+            {"date_to": "2026-13-01"},
+            {"status": "UNKNOWN"},
+            {"platform": "UNKNOWN"},
+        ):
+            for url in ("/sales-orders/", "/sales-orders/summary/"):
+                with self.subTest(url=url, params=params):
+                    response = self.client.get(url, params)
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_blank_filters_are_ignored(self):
+        self._order()
+
+        blank = {"status": "", "platform": "", "date_from": "", "date_to": ""}
+
+        self.assertEqual(self._summary(**blank)["total_orders"], 1)
+        self.assertEqual(self.client.get("/sales-orders/", blank).data["count"], 1)
+
+    def test_range_without_orders_returns_zeros(self):
+        self._order()
+
+        self.assertEqual(
+            self._summary(date_from="2027-01-01"),
+            {"total_orders": 0, "net_revenue": "0.00", "cancelled_orders": 0, "daily_orders": []},
+        )
+
+    def test_other_company_orders_and_channels_stay_hidden(self):
+        foreign = SalesOrderFactory(net_revenue=Decimal("999"))
+
+        self.assertEqual(self._summary()["total_orders"], 0)
+        response = self.client.get(
+            "/sales-orders/summary/", {"sales_channel": str(foreign.sales_channel.id)}
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
