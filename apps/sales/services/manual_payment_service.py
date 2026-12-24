@@ -17,10 +17,8 @@ def record_manual_payment(order: SalesOrder, cash_account_id: str, paid_at: date
     order = SalesOrder.objects.select_for_update().get(pk=order.pk, company=order.company)
     channel = order.sales_channel
     if (
-        order.source_platform != SalesOrder.SourcePlatform.MANUAL
-        or order.status != SalesOrder.OrderStatus.DELIVERED
+        order.status != SalesOrder.OrderStatus.DELIVERED
         or not order.confirmed_date
-        or channel is None
         or channel.platform != "MANUAL"
         or channel.company != order.company
     ):

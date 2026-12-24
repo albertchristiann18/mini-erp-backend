@@ -40,6 +40,7 @@ class OrderLineEntitySnapshotTest(TestCase):
             remaining_qty=100,
             cogs_amount=50000,
         )
+        self.shop_channel = MarketplaceConnectionFactory(company=self.company)
 
     def _manual_order(self, **extra: object) -> SalesOrder:
         return SalesOrderService().create_sales_order(
@@ -47,6 +48,7 @@ class OrderLineEntitySnapshotTest(TestCase):
                 "warehouse_id": str(self.warehouse.id),
                 "company_id": str(self.company.id),
                 "order_date": timezone.now(),
+                "sales_channel_id": self.shop_channel.pk,
                 "items": [
                     {
                         "product_variant_id": str(self.variant.id),
@@ -83,6 +85,7 @@ class OrderLineEntitySnapshotTest(TestCase):
             warehouse=self.warehouse,
             variant_map={self.variant.sku_variant_code: str(self.variant.id)},
             parsed_orders=[parsed],
+            channel_id=str(self.shop_channel.id),
         )
         return SalesOrder.objects.get(order_number="PKG-SNAP-1")
 
@@ -140,6 +143,7 @@ class OrderLineEntitySnapshotTest(TestCase):
                 "warehouse_id": str(self.warehouse.id),
                 "company_id": str(self.company.id),
                 "order_date": timezone.now(),
+                "sales_channel_id": self.shop_channel.pk,
                 "items": [
                     {
                         "product_variant_id": str(foreign_variant.id),

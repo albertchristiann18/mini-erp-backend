@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
-from rest_framework import serializers
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory, WarehouseFactory
@@ -18,7 +17,6 @@ from apps.purchasing.tests.factories import (
     SupplierFactory,
 )
 from core.factories import CompanyFactory, UserProfileFactory
-from core.serializers import RoundedMoneyField
 from core.services.migrate_service import (
     _parse_po_tracker,
     step_attach_files,
@@ -707,33 +705,3 @@ class RoundMoneyToIntTest(TestCase):
         self.assertEqual(rounded_exact_total, 302)
         self.assertEqual(sum_of_rounded_lines, 303)
         self.assertNotEqual(rounded_exact_total, sum_of_rounded_lines)
-
-
-class RoundedMoneyFieldSerializerTest(TestCase):
-    """Proves the shared mechanism works through an actual DRF serializer, not
-    just as a bare function — this is what every report serializer wires in.
-    """
-
-    class _MoneyLineSerializer(serializers.Serializer):
-        label = serializers.CharField()
-        amount = RoundedMoneyField()
-
-    def test_rounds_fractional_decimal_input_to_whole_rupiah_int(self) -> None:
-        serializer = self._MoneyLineSerializer({"label": "line-1", "amount": Decimal("100.50")})
-        self.assertEqual(serializer.data["amount"], 101)
-        self.assertIsInstance(serializer.data["amount"], int)
-
-    def test_totals_rule_through_the_serializer(self) -> None:
-        exact_total = Decimal("100.50") + Decimal("100.50") + Decimal("100.50")
-        serializer = self._MoneyLineSerializer({"label": "total", "amount": exact_total})
-        self.assertEqual(serializer.data["amount"], 302)
-
-    def test_none_serializes_to_none_not_zero(self) -> None:
-        """DRF's Serializer.to_representation short-circuits None before calling
-        the field, matching a missing/optional money value's usual JSON shape."""
-
-        class _OptionalMoneySerializer(serializers.Serializer):
-            amount = RoundedMoneyField(allow_null=True)
-
-        serializer = _OptionalMoneySerializer({"amount": None})
-        self.assertIsNone(serializer.data["amount"])

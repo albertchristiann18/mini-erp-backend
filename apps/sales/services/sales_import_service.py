@@ -18,12 +18,27 @@ from typing import TYPE_CHECKING
 
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
+from rest_framework.exceptions import NotFound
 
+from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.selectors import get_company_channel
 from core.parsers.import_sales_parser import ParsedSalesOrder
 
 if TYPE_CHECKING:
     from apps.inventory.models import Warehouse
     from core.models import Company
+
+
+def get_import_channel(company: "Company", channel_id: str) -> MarketplaceConnection:
+    """The company's Shopee sales channel, else ValidationError."""
+    message = f"'{channel_id}' is not a Shopee sales channel of this company."
+    try:
+        channel = get_company_channel(company, channel_id)
+    except NotFound as err:
+        raise ValidationError(message) from err
+    if channel.platform != "SHOPEE":
+        raise ValidationError(message)
+    return channel
 
 
 @dataclass
@@ -43,6 +58,7 @@ class SalesImportService:
         warehouse: "Warehouse",
         variant_map: dict[str, str],  # sku_code → str(variant_id)
         parsed_orders: list[ParsedSalesOrder],
+        channel_id: str,
     ) -> SalesImportResult:
         """
         Import parsed sales orders for a company into the database.
@@ -69,6 +85,8 @@ class SalesImportService:
         from apps.sales.models import SalesOrder, SalesOrderItem
         from apps.sales.services.cogs_consumption import CogsConsumptionService
         from apps.sales.services.sales_service import business_entity_ids_by_variant
+
+        sales_channel = get_import_channel(company, channel_id)
 
         if (
             ProductCogs.objects.filter(company=company)
@@ -168,10 +186,9 @@ class SalesImportService:
                 marketplace_order_id=order.order_number,
                 marketplace_order_number=order.order_number,
                 status=order.status,
-                source_platform=SalesOrder.SourcePlatform.SHOPEE,
+                sales_channel=sales_channel,
                 warehouse=warehouse,
                 company=company,
-                marketplace=None,
                 customer_name=order.customer_name,
                 courier_name=order.courier_name,
                 tracking_number=order.tracking_number,

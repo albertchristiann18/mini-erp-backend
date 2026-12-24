@@ -142,7 +142,6 @@ class SalesOrderAPITest(APITestCase):
             company=self.company,
             warehouse=self.warehouse,
             sales_channel=self.channel,
-            source_platform="MANUAL",
             status="DELIVERED",
             confirmed_date=paid_at - dt.timedelta(days=1),
             net_revenue=100,
@@ -171,7 +170,6 @@ class SalesOrderAPITest(APITestCase):
             company=self.company,
             warehouse=self.warehouse,
             sales_channel=self.channel,
-            source_platform="MANUAL",
             status="DELIVERED",
             confirmed_date=paid_at - dt.timedelta(days=1),
             net_revenue=100,
@@ -577,10 +575,10 @@ class SalesOrderChannelListTest(APITestCase):
         self.client.force_authenticate(user=self.user)
         self.shopee = MarketplaceConnectionFactory(company=self.company, platform="SHOPEE")
         self.tiktok = MarketplaceConnectionFactory(company=self.company, platform="TIKTOK")
-        # source_platform keeps its MANUAL default, disagreeing with the linked channel
-        self.linked = self._order(sales_channel=self.shopee, total_cogs=Decimal("1250.50"))
-        self.unlinked = self._order(source_platform="TIKTOK")
-        self.unlinked_manual = self._order(source_platform="MANUAL")
+        self.manual = MarketplaceConnectionFactory(company=self.company, platform="MANUAL")
+        self.shopee_order = self._order(sales_channel=self.shopee, total_cogs=Decimal("1250.50"))
+        self.tiktok_order = self._order(sales_channel=self.tiktok)
+        self.manual_order = self._order(sales_channel=self.manual)
 
     def _order(self, **fields: object) -> SalesOrder:
         return SalesOrderFactory(company=self.company, warehouse=self.warehouse, **fields)
@@ -596,24 +594,22 @@ class SalesOrderChannelListTest(APITestCase):
     def test_list_shows_channel_platform_and_cogs(self):
         rows = {row["id"]: row for row in self._list()}
 
-        linked = rows[str(self.linked.id)]
-        self.assertEqual(linked["sales_channel"], str(self.shopee.id))
-        self.assertEqual(linked["platform"], "SHOPEE")
-        self.assertIsInstance(linked["total_cogs"], str)
-        self.assertEqual(Decimal(linked["total_cogs"]), Decimal("1250.50"))
-        unlinked = rows[str(self.unlinked.id)]
-        self.assertIsNone(unlinked["sales_channel"])
-        self.assertEqual(unlinked["platform"], "TIKTOK")
+        row = rows[str(self.shopee_order.id)]
+        self.assertEqual(row["sales_channel"], str(self.shopee.id))
+        self.assertEqual(row["platform"], "SHOPEE")
+        self.assertIsInstance(row["total_cogs"], str)
+        self.assertEqual(Decimal(row["total_cogs"]), Decimal("1250.50"))
+        self.assertNotIn("source_platform", row)
 
-    def test_platform_filter_follows_channel_then_legacy_source(self):
-        self.assertEqual(self._ids(platform="SHOPEE"), {str(self.linked.id)})
-        self.assertEqual(self._ids(platform="TIKTOK"), {str(self.unlinked.id)})
-        self.assertEqual(self._ids(platform="MANUAL"), {str(self.unlinked_manual.id)})
+    def test_platform_filter_follows_channel(self):
+        self.assertEqual(self._ids(platform="SHOPEE"), {str(self.shopee_order.id)})
+        self.assertEqual(self._ids(platform="TIKTOK"), {str(self.tiktok_order.id)})
+        self.assertEqual(self._ids(platform="MANUAL"), {str(self.manual_order.id)})
         self.assertEqual(self._ids(platform="UNKNOWN"), set())
 
     def test_platform_channel_and_status_filters_intersect(self):
         channel = str(self.shopee.id)
-        linked = {str(self.linked.id)}
+        linked = {str(self.shopee_order.id)}
 
         self.assertEqual(self._ids(sales_channel=channel), linked)
         self.assertEqual(self._ids(sales_channel=channel, platform="SHOPEE"), linked)
@@ -629,19 +625,12 @@ class SalesOrderChannelListTest(APITestCase):
 
                 self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_legacy_source_platform_filter_keeps_raw_meaning(self):
-        self.assertEqual(
-            self._ids(source_platform="MANUAL"),
-            {str(self.linked.id), str(self.unlinked_manual.id)},
-        )
-        self.assertEqual(self._ids(source_platform="SHOPEE"), set())
-
     def test_other_company_orders_never_appear(self):
-        SalesOrderFactory(source_platform="TIKTOK")
+        SalesOrderFactory()
 
-        own = {str(o.id) for o in (self.linked, self.unlinked, self.unlinked_manual)}
+        own = {str(o.id) for o in (self.shopee_order, self.tiktok_order, self.manual_order)}
         self.assertEqual(self._ids(), own)
-        self.assertEqual(self._ids(platform="TIKTOK"), {str(self.unlinked.id)})
+        self.assertEqual(self._ids(platform="SHOPEE"), {str(self.shopee_order.id)})
 
     def test_query_count_does_not_grow_with_more_orders(self):
         with CaptureQueriesContext(connection) as before:
@@ -660,12 +649,13 @@ class SalesOrderChannelListTest(APITestCase):
 
 
 class FilterByPlatformTest(APITestCase):
-    def test_linked_order_follows_channel_and_unlinked_follows_source(self):
+    def test_order_follows_its_channel(self):
         company = CompanyFactory()
-        channel = MarketplaceConnectionFactory(company=company, platform="SHOPEE")
-        linked = SalesOrderFactory(company=company, sales_channel=channel, source_platform="TIKTOK")
-        unlinked = SalesOrderFactory(company=company, source_platform="TIKTOK")
+        shopee = MarketplaceConnectionFactory(company=company, platform="SHOPEE")
+        tiktok = MarketplaceConnectionFactory(company=company, platform="TIKTOK")
+        shopee_order = SalesOrderFactory(company=company, sales_channel=shopee)
+        tiktok_order = SalesOrderFactory(company=company, sales_channel=tiktok)
         orders = SalesOrder.objects.filter(company=company)
 
-        self.assertEqual(list(filter_by_platform(orders, "SHOPEE")), [linked])
-        self.assertEqual(list(filter_by_platform(orders, "TIKTOK")), [unlinked])
+        self.assertEqual(list(filter_by_platform(orders, "SHOPEE")), [shopee_order])
+        self.assertEqual(list(filter_by_platform(orders, "TIKTOK")), [tiktok_order])

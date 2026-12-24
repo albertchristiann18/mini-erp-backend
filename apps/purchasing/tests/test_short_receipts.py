@@ -7,11 +7,10 @@ from rest_framework import exceptions
 from rest_framework.test import APITestCase
 
 from apps.catalog.tests.factories import ProductVariantFactory
-from apps.finance.models import AccountsPayable, PurchaseOrderUpcomingEntry
+from apps.finance.models import AccountsPayable, PurchaseOrderUpcomingEntry, RecapTransaction
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.period_service import COMPANY_TZ, period_for
 from apps.finance.services.purchase_order_finance_service import record_freight_payment
-from apps.finance.services.report_service import ReportService
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     CashAccountFactory,
@@ -638,10 +637,10 @@ class ShortReceiptAPITest(APITestCase):
             format="json",
         )
         self.assertEqual(fully_funded.status_code, 201, fully_funded.data)
-        cash_flow = ReportService().cash_flow_statement(
-            str(self.company.pk), now.date(), now.date()
-        )
-        self.assertEqual(cash_flow["operating"]["cash_out_purchases"], Decimal("50.00"))
+        cash_out = RecapTransaction.objects.filter(
+            company=self.company, occurred_at=now, direction=RecapTransaction.Direction.OUT
+        ).values_list("amount", flat=True)
+        self.assertEqual(list(cash_out), [Decimal("50.00")])
         self.assertCountEqual(
             PurchaseOrderUpcomingEntry.objects.filter(action__request_id="mixed-credit-payment")
             .exclude(kind="GOODS_PAYMENT")

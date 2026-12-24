@@ -10,6 +10,8 @@ from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
+from django.db.models import F, Sum
+from django.db.models.functions import Coalesce
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework import status
@@ -24,7 +26,6 @@ from apps.catalog.tests.factories import (
 from apps.finance.models import PurchaseOrderUpcomingEntry
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.period_service import COMPANY_TZ, PeriodClosed, period_for
-from apps.finance.services.report_service import ReportService
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     PaymentRecordFactory,
@@ -474,9 +475,9 @@ class PurchaseOrderFreightSettlementTest(TestCase):
         self.complete(actual_shipping_fee=Decimal("0.01"))
 
         def inventory_value():
-            return ReportService().balance_sheet(str(self.company.pk), date.today())["assets"][
-                "inventory_value"
-            ]
+            return ProductCogs.objects.filter(company=self.company, remaining_qty__gt=0).aggregate(
+                total=Sum(Coalesce("remaining_cost", F("remaining_qty") * F("cogs_amount")))
+            )["total"]
 
         self.assertEqual(inventory_value(), Decimal("30000.01"))
         sales_item = SalesOrderItemFactory(

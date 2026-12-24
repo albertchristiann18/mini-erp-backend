@@ -3,6 +3,8 @@ from django.utils import timezone
 
 from apps.catalog.tests.factories import ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory
+from apps.marketplace.models import BusinessEntity, MarketplaceConnection
+from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.sales.models import (
     SalesOrder,
     SalesOrderCogsDetail,
@@ -11,6 +13,18 @@ from apps.sales.models import (
     SalesReturnItem,
 )
 from core.factories import CompanyFactory, WarehouseFactory
+from core.models import Company
+
+
+def _default_channel(company: Company) -> MarketplaceConnection:
+    """One Shopee channel per company, on the company's existing entity when it has one."""
+    name = "Factory channel"
+    channel = MarketplaceConnection.objects.filter(company=company, display_name=name).first()
+    if channel:
+        return channel
+    entity = BusinessEntity.objects.filter(company=company).order_by("cdate").first()
+    extra = {"business_entity": entity} if entity else {}
+    return MarketplaceConnectionFactory(company=company, display_name=name, **extra)  # type: ignore[no-untyped-call,return-value]
 
 
 class SalesOrderFactory(factory.django.DjangoModelFactory):
@@ -22,6 +36,7 @@ class SalesOrderFactory(factory.django.DjangoModelFactory):
     order_date = factory.LazyFunction(lambda: timezone.now())  # type: ignore[no-untyped-call]
     status = SalesOrder.OrderStatus.PENDING
     order_number = factory.Sequence(lambda n: f"SO-TEST-{n:04d}")  # type: ignore[no-untyped-call]
+    sales_channel = factory.LazyAttribute(lambda o: _default_channel(o.company))  # type: ignore[no-untyped-call]
 
 
 class SalesOrderItemFactory(factory.django.DjangoModelFactory):

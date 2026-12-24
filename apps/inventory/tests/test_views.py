@@ -38,7 +38,6 @@ from apps.inventory.tests.factories import (
 )
 from apps.marketplace.tests.factories import (
     BusinessEntityFactory,
-    CompanyMarketplaceFactory,
     MarketplaceConnectionFactory,
 )
 from apps.purchasing.tests.factories import PurchaseOrderFactory
@@ -1251,25 +1250,6 @@ class MarketplaceReconcileTest(APITestCase):
 
                     self.assertEqual(response.status_code, 404)
                     self._assert_nothing_written(stock)
-
-    def test_channel_and_marketplace_id_together_are_rejected(self):
-        stock = self._stocked_variant()
-        channel = MarketplaceConnectionFactory(company=self.company)
-
-        response = self._post_reconcile(channel=str(channel.id), marketplace_id="Shopee")
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("error", response.data)
-        self._assert_nothing_written(stock)
-
-    def test_legacy_marketplace_id_still_names_the_note(self):
-        self._stocked_variant()
-        marketplace = CompanyMarketplaceFactory(company=self.company, name="Legacy Store")
-
-        response = self._post_reconcile(marketplace_id=str(marketplace.id), channel="")
-
-        self.assertEqual(response.status_code, 200)
-        self._assert_movement_noted("Legacy Store")
 
     def test_warehouse_the_company_does_not_own_is_not_found(self):
         foreign = WarehouseFactory(company=CompanyFactory())

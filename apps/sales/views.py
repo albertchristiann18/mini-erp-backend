@@ -46,11 +46,8 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             return SalesOrder.objects.none()
         qs = SalesOrder.objects.filter(company=self.request.user.profile.company)
         status_filter = self.request.query_params.get("status")
-        source_platform_filter = self.request.query_params.get("source_platform")
         if status_filter:
             qs = qs.filter(status=status_filter)
-        if source_platform_filter:
-            qs = qs.filter(source_platform=source_platform_filter)
         platform = self.request.query_params.get("platform")
         if platform:
             qs = filter_by_platform(qs, platform)

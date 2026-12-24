@@ -414,9 +414,7 @@ def sales_postings(
             and order.confirmed_date <= opening_ends[entity]
         ):
             continue
-        card = channel(
-            entity, str(order.sales_channel.pk if order.sales_channel else order.source_platform)
-        )
+        card = channel(entity, str(order.sales_channel.pk))
         card["confirmed_gross"] += item.line_total
         card["confirmed_cogs"] += confirmed_sale_cogs(item, item.returned_cogs)
 
@@ -434,9 +432,7 @@ def sales_postings(
             and order.confirmed_date <= opening_ends[entity]
         ):
             continue
-        card = channel(
-            entity, str(order.sales_channel.pk if order.sales_channel else order.source_platform)
-        )
+        card = channel(entity, str(order.sales_channel.pk))
         card["cancellation_gross"] -= cancelled_item.line_total
         card["cancellation_cogs"] -= sum(
             (
@@ -464,7 +460,6 @@ def sales_postings(
             entity = next(iter(affected))
         elif (
             not booked
-            and order.sales_channel
             and order.sales_channel.company.pk == company.pk
             and order.sales_channel.business_entity
         ):
@@ -474,7 +469,7 @@ def sales_postings(
         if entity in entity_ids:
             channel(
                 entity,
-                str(order.sales_channel.pk if order.sales_channel else order.source_platform),
+                str(order.sales_channel.pk),
             )["refunds"] += returned.refund_amount
 
     for return_item in inputs["return_items"]:
@@ -486,7 +481,7 @@ def sales_postings(
         order = return_item.sales_order_item.sales_order
         channel(
             str(return_item.sales_order_item.business_entity.pk),
-            str(order.sales_channel.pk if order.sales_channel else order.source_platform),
+            str(order.sales_channel.pk),
         )["returned_cogs"] -= return_item.reversed_cogs_total
 
     if income_entries is None:

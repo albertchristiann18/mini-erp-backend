@@ -66,6 +66,7 @@ class ShopeeOrderSyncTest(TestCase):
             marketplace=self.marketplace,
             default_warehouse=self.warehouse,
         )
+        self.channel = MarketplaceConnectionFactory(company=self.company, shopee_shop=self.shop)
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
     def test_order_upsert_creates_sales_order(self, MockClient):
@@ -366,6 +367,7 @@ class TestShopeeOrderWebhook(TestCase):
             marketplace=self.marketplace,
             default_warehouse=self.warehouse,
         )
+        self.channel = MarketplaceConnectionFactory(company=self.company, shopee_shop=self.shop)
 
     def _order_detail_payload(self, sku: str, order_sn: str = "SH_WH_001") -> dict:
         return {
@@ -451,8 +453,8 @@ class TestShopeeOrderWebhook(TestCase):
         self.assertEqual(self.shop.shop_name, original_name)
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
-    def test_order_upsert_source_platform_is_shopee(self, MockClient):
-        """SalesOrder created from Shopee sync has source_platform=SHOPEE, not MANUAL."""
+    def test_order_upsert_uses_the_shops_sales_channel(self, MockClient):
+        """SalesOrder created from Shopee sync belongs to the channel linked to the shop."""
         sku = self.variant.sku_variant_code
         MockClient.return_value.get_order_detail.return_value = self._order_detail_payload(
             sku, "SH_PLAT_001"
@@ -464,7 +466,7 @@ class TestShopeeOrderWebhook(TestCase):
         so = syncer.sync_order_by_sn("SH_PLAT_001")
 
         self.assertIsNotNone(so)
-        self.assertEqual(so.source_platform, SalesOrder.SourcePlatform.SHOPEE)
+        self.assertEqual(so.sales_channel, self.channel)
 
     def test_find_variant_restricted_to_company(self):
         """_find_variant returns None for a variant that belongs to a different company."""
@@ -488,6 +490,9 @@ class TestShopeeOrderWebhook(TestCase):
             company=self.company,
             marketplace=self.marketplace,
             default_warehouse=None,
+        )
+        MarketplaceConnectionFactory(
+            company=self.company, shopee_shop=shop_no_wh, display_name="No warehouse shop"
         )
         MockClient.return_value.get_order_detail.return_value = self._order_detail_payload(
             sku, "SH_NOWH_001"
@@ -1816,41 +1821,6 @@ class TestShopeeManageOrder(TestCase):
         )
 
         self.assertEqual(resp.status_code, 400)
-
-    def test_sales_order_list_filterable_by_source_platform(self):
-        """GET /sales-orders/?source_platform=SHOPEE returns only Shopee-sourced orders."""
-        SalesOrder.objects.create(
-            company=self.company,
-            warehouse=self.warehouse,
-            order_date=timezone.now(),
-            status=SalesOrder.OrderStatus.CONFIRMED,
-            source_platform=SalesOrder.SourcePlatform.SHOPEE,
-            marketplace_order_id="SH-MANAGE-001",
-        )
-        SalesOrder.objects.create(
-            company=self.company,
-            warehouse=self.warehouse,
-            order_date=timezone.now(),
-            status=SalesOrder.OrderStatus.CONFIRMED,
-            source_platform=SalesOrder.SourcePlatform.MANUAL,
-            marketplace_order_id="MANUAL-001",
-        )
-
-        from django.contrib.auth import get_user_model
-
-        User = get_user_model()
-        list_user = User.objects.create_user(username="listuser", password="pass")
-        UserProfile.objects.create(user=list_user, company=self.company, role="viewer")
-
-        client = APIClient()
-        client.force_authenticate(user=list_user)
-        resp = client.get("/sales-orders/?source_platform=SHOPEE")
-
-        self.assertEqual(resp.status_code, 200)
-        results = resp.data.get("results", resp.data)
-        order_ids = [o["marketplace_order_id"] for o in results]
-        self.assertIn("SH-MANAGE-001", order_ids)
-        self.assertNotIn("MANUAL-001", order_ids)
 
 
 class TestShopeePriceSync(TestCase):

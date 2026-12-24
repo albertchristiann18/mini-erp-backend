@@ -7,6 +7,7 @@ from django.utils import timezone
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.models import StockMovement
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder, SalesOrderCogsDetail, SalesReturn
 from apps.sales.services.cogs_consumption import CogsConsumptionService
 from apps.sales.services.sales_service import SalesOrderService, SalesReturnService
@@ -54,6 +55,7 @@ class SalesOrderServiceTest(TestCase):
             "warehouse_id": str(self.warehouse.id),
             "company_id": str(self.company.id),
             "order_date": timezone.now(),
+            "sales_channel_id": MarketplaceConnectionFactory(company=self.company).pk,
             "items": [
                 {
                     "product_variant_id": str(self.variant.id),
@@ -402,7 +404,6 @@ class SalesReturnServiceTest(TestCase):
         from apps.finance.tests.factories import PeriodCloseFactory
         from apps.marketplace.tests.factories import (
             BusinessEntityFactory,
-            MarketplaceConnectionFactory,
         )
 
         so = self._create_confirmed_so(10)
@@ -650,6 +651,7 @@ class EdgeCaseSalesTests(TestCase):
             "warehouse_id": str(self.warehouse.id),
             "company_id": str(self.company.id),
             "order_date": timezone.now(),
+            "sales_channel_id": MarketplaceConnectionFactory(company=self.company).pk,
             "items": [
                 {
                     "product_variant_id": str(self.variant.id),
@@ -669,6 +671,7 @@ class EdgeCaseSalesTests(TestCase):
             "warehouse_id": str(self.warehouse.id),
             "company_id": str(self.company.id),
             "order_date": timezone.now(),
+            "sales_channel_id": MarketplaceConnectionFactory(company=self.company).pk,
             "items": [
                 {
                     "product_variant_id": str(self.variant.id),
@@ -688,6 +691,7 @@ class EdgeCaseSalesTests(TestCase):
             "warehouse_id": str(self.warehouse.id),
             "company_id": str(self.company.id),
             "order_date": timezone.now(),
+            "sales_channel_id": MarketplaceConnectionFactory(company=self.company).pk,
             "items": [
                 {
                     "product_variant_id": str(self.variant.id),
@@ -1167,6 +1171,26 @@ class SalesImportServiceTest(TestCase):
             cogs_amount=50000,
         )
         self.variant_map: dict[str, str] = {self.variant.sku_variant_code: str(self.variant.id)}
+        self.channel = MarketplaceConnectionFactory(company=self.company)
+
+    def test_channel_that_is_not_the_companys_shopee_channel_deletes_nothing(self):
+        from apps.sales.services.sales_import_service import SalesImportService
+
+        existing_sale = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
+        tiktok = MarketplaceConnectionFactory(company=self.company, platform="TIKTOK")
+        foreign = MarketplaceConnectionFactory(company=CompanyFactory())
+
+        for channel_id in (str(tiktok.id), str(foreign.id), "not-a-channel"):
+            with self.subTest(channel_id=channel_id):
+                with self.assertRaisesMessage(ValidationError, "is not a Shopee sales channel"):
+                    SalesImportService().import_sales(
+                        self.company,
+                        self.warehouse,
+                        self.variant_map,
+                        [self._make_order()],
+                        channel_id,
+                    )
+                self.assertTrue(SalesOrder.objects.filter(pk=existing_sale.pk).exists())
 
     def test_replacement_preserves_sales_when_exact_inventory_cost_exists(self):
         from apps.sales.services.sales_import_service import SalesImportService
@@ -1180,7 +1204,11 @@ class SalesImportServiceTest(TestCase):
             ValidationError, "Sales replacement would rewrite FIFO costs"
         ):
             SalesImportService().import_sales(
-                self.company, self.warehouse, self.variant_map, [self._make_order()]
+                self.company,
+                self.warehouse,
+                self.variant_map,
+                [self._make_order()],
+                str(self.channel.id),
             )
 
         existing_sale.refresh_from_db()
@@ -1229,6 +1257,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         self.assertEqual(result.orders_created, 1)
@@ -1239,7 +1268,7 @@ class SalesImportServiceTest(TestCase):
         so = SalesOrder.objects.get(company=self.company)
         self.assertEqual(so.order_number, "PKG-001")
         self.assertEqual(so.status, "COMPLETED")
-        self.assertEqual(so.source_platform, "SHOPEE")
+        self.assertEqual(so.sales_channel, self.channel)
         self.assertEqual(so.subtotal, 10 * 100000)
 
     def test_fifo_consumption_deducts_cogs_layer(self):
@@ -1253,6 +1282,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         self.cogs_layer.refresh_from_db()
@@ -1271,6 +1301,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         self.assertEqual(result.fifo_shortage_warnings, 1)
@@ -1291,6 +1322,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         self.pvw.refresh_from_db()
@@ -1309,6 +1341,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         movements = StockMovement.objects.filter(
@@ -1334,6 +1367,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
         self.assertEqual(SalesOrder.objects.filter(company=self.company).count(), 1)
 
@@ -1343,6 +1377,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
         self.assertEqual(SalesOrder.objects.filter(company=self.company).count(), 1)
         self.assertEqual(SalesOrderItem.objects.filter(company=self.company).count(), 1)
@@ -1358,6 +1393,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         # No FIFO consumed for CANCELLED
@@ -1383,6 +1419,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order1, order2],
+            channel_id=str(self.channel.id),
         )
 
         self.assertEqual(result.orders_skipped_duplicate, 1)
@@ -1400,6 +1437,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map={},  # empty
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         self.assertEqual(result.items_skipped_no_sku, 1)
@@ -1442,6 +1480,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         soi = SalesOrderItem.objects.get(company=self.company)
@@ -1459,6 +1498,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=self.variant_map,
             parsed_orders=[order],
+            channel_id=str(self.channel.id),
         )
 
         so = SalesOrder.objects.get(company=self.company)
@@ -1501,6 +1541,7 @@ class SalesImportServiceTest(TestCase):
             warehouse=self.warehouse,
             variant_map=variant_map,
             parsed_orders=[parsed],
+            channel_id=str(self.channel.id),
         )
 
         layer1.refresh_from_db()

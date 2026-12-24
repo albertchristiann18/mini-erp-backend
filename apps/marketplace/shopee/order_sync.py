@@ -7,9 +7,15 @@ from datetime import (
 from typing import Optional
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
+from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.services.skipped_sync_order_service import (
+    clear_skipped_sync_orders,
+    mark_skipped_sync_order,
+)
 from apps.marketplace.shopee.client import ShopeeAPIError, ShopeeClient
 from apps.marketplace.shopee.models import ShopeeShop, ShopeeSyncLog
 from apps.sales.models import SalesOrder
@@ -33,6 +39,9 @@ class ShopeeOrderSyncer:
     def __init__(self, shop: ShopeeShop):
         self.shop = shop
         self.client = ShopeeClient(shop)
+        self.channel = MarketplaceConnection.objects.filter(
+            shopee_shop=shop, company=shop.company, platform="SHOPEE"
+        ).first()
 
     def sync_recent_orders(self, hours_back: int = 24) -> int:
         """Sync recent orders for this shop within the time window. Returns count of orders synced."""
@@ -64,8 +73,8 @@ class ShopeeOrderSyncer:
                     try:
                         detail_response = self.client.get_order_detail(batch)
                         for order_data in detail_response.get("order_list", []):
-                            self._upsert_order(order_data)
-                            count += 1
+                            if self._upsert_order(order_data):
+                                count += 1
                     except ShopeeAPIError as e:
                         logger.error(f"Failed to get order details: {e}")
 
@@ -102,14 +111,22 @@ class ShopeeOrderSyncer:
         shopee_status = shopee_order.get("order_status", "UNPAID")
         internal_status = SHOPEE_TO_INTERNAL_STATUS.get(shopee_status, "PENDING")
 
+        if not self.channel:
+            mark_skipped_sync_order(self.shop.company, "SHOPEE", self.shop.shop_id, order_sn)
+            return None
+
         # Check if order already exists
+        # A Data Pesanan upload stores only the order number.
         existing = SalesOrder.objects.filter(
-            marketplace_order_id=order_sn,
-            marketplace=self.shop.marketplace,
+            Q(marketplace_order_id=order_sn) | Q(marketplace_order_number=order_sn),
+            sales_channel=self.channel,
         ).first()
 
         if existing:
-            self._update_order_status(existing, internal_status)
+            # The upload owns the status, dates and stock of its own orders.
+            if existing.marketplace_order_id == order_sn:
+                self._update_order_status(existing, internal_status)
+            clear_skipped_sync_orders(self.shop.company, "SHOPEE", [order_sn])
             return existing
 
         # Create new order
@@ -152,11 +169,10 @@ class ShopeeOrderSyncer:
         so_data = {
             "company_id": str(self.shop.company.pk),
             "warehouse_id": str(self.shop.default_warehouse.pk),
-            "marketplace_id": str(self.shop.marketplace.pk) if self.shop.marketplace else None,
+            "sales_channel_id": self.channel.pk,
             "marketplace_order_id": order_sn,
             "marketplace_order_number": order_sn,
             "status": internal_status,
-            "source_platform": SalesOrder.SourcePlatform.SHOPEE,
             "customer_name": recipient.get("name", ""),
             "customer_phone": recipient.get("phone", ""),
             "shipping_address": recipient.get("full_address", ""),
@@ -171,6 +187,7 @@ class ShopeeOrderSyncer:
 
         service = SalesOrderService()
         so = service.create_sales_order(so_data)
+        clear_skipped_sync_orders(self.shop.company, "SHOPEE", [order_sn])
         logger.info(f"Created SalesOrder {so.order_number} from Shopee order {order_sn}")
         return so
 

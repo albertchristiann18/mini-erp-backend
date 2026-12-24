@@ -48,7 +48,6 @@ class FinancialPositionSalesTest(TestCase):
         order = SalesOrderFactory(
             company=company,
             sales_channel=channel,
-            source_platform="MANUAL",
             status="COMPLETED",
             confirmed_date=datetime(2026, 9, 2, tzinfo=timezone.utc),
             completed_date=paid,

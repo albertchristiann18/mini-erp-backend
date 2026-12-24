@@ -255,11 +255,10 @@ class CogsRegistersTest(APITestCase):
                 self.get_register(register, scope=f"entity:{foreign.id}").status_code, 404
             )
 
-    def test_legacy_channel_and_incomplete_fifo_layers(self):
+    def test_incomplete_fifo_layers_are_flagged(self):
         order = SalesOrderFactory(
             company=self.company,
-            sales_channel=None,
-            source_platform="MANUAL",
+            sales_channel=self.channel,
             confirmed_date=datetime(2026, 9, 10, 12, tzinfo=WIB),
         )
         SalesOrderItemFactory(
@@ -269,27 +268,69 @@ class CogsRegistersTest(APITestCase):
             line_total=Decimal("100"),
             actual_cogs_total=Decimal("40"),
         )
-        response = self.get_register("sales", channel="MANUAL")
+        response = self.get_register("sales", channel=str(self.channel.id))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["summary"]["gross"], "100")
-        self.assertEqual(response.data["results"][0]["channel"], "MANUAL")
+        self.assertEqual(response.data["results"][0]["channel"], str(self.channel.id))
         self.assertFalse(response.data["results"][0]["fifo_layers_complete"])
 
-    def test_company_scope_entity_filter_separates_shared_legacy_channel(self):
+    def test_platform_name_as_channel_is_empty_and_unknown_channel_is_not_found(self):
+        order = SalesOrderFactory(
+            company=self.company,
+            sales_channel=self.channel,
+            confirmed_date=datetime(2026, 9, 10, 12, tzinfo=WIB),
+        )
+        SalesOrderItemFactory(sales_order=order, business_entity=self.entity)
+
+        for platform in ("SHOPEE", "TIKTOK", "MANUAL"):
+            with self.subTest(platform=platform):
+                response = self.get_register("sales", channel=platform)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 0)
+        self.assertEqual(self.get_register("sales", channel="not-a-channel").status_code, 404)
+
+    def test_closed_period_rows_keyed_by_platform_name_are_still_filtered_by_it(self):
+        frozen = {
+            "id": "frozen-line",
+            "channel": "MANUAL",
+            "confirmed": "2026-09-10T12:00:00+07:00",
+            "sku": "OLD-SKU",
+        }
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={
+                "cogs_sales": {
+                    "summaries": {"MANUAL": {"confirmed_gross": "100", "confirmed_cogs": "40"}},
+                    "rows": [frozen],
+                }
+            },
+        )
+
+        response = self.get_register("sales", channel="MANUAL")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["summary"]["gross"], "100")
+        self.assertEqual([row["id"] for row in response.data["results"]], ["frozen-line"])
+        self.assertEqual(self.get_register("sales", channel="SHOPEE").data["count"], 0)
+
+    def test_company_scope_entity_filter_separates_shared_channel(self):
         other = BusinessEntityFactory(company=self.company)
         for entity, gross in ((self.entity, "100"), (other, "200")):
             order = SalesOrderFactory(
                 company=self.company,
-                sales_channel=None,
-                source_platform="MANUAL",
+                sales_channel=self.channel,
                 confirmed_date=datetime(2026, 9, 10, 12, tzinfo=WIB),
             )
             SalesOrderItemFactory(
                 sales_order=order, business_entity=entity, line_total=Decimal(gross)
             )
-        combined = self.get_register("sales", scope="company", channel="MANUAL")
+        channel = str(self.channel.id)
+        combined = self.get_register("sales", scope="company", channel=channel)
         filtered = self.get_register(
-            "sales", scope="company", channel="MANUAL", entity=str(other.id)
+            "sales", scope="company", channel=channel, entity=str(other.id)
         )
         self.assertEqual(combined.data["summary"]["gross"], "300")
         self.assertEqual(combined.data["count"], 2)

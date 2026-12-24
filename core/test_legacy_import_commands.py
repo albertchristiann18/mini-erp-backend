@@ -8,14 +8,20 @@ from openpyxl import Workbook
 
 from apps.catalog.models import Product, ProductVariant
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse, Warehouse
+from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.tests.factories import SupplierFactory
 from apps.sales.models import SalesOrder, SalesOrderItem
+from apps.sales.tests.factories import SalesOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
 
 pytestmark = pytest.mark.django_db
 
 LEGACY_IMPORTS = ("import_master_data", "import_purchase_orders", "import_sales")
+
+
+def _extra_options(command: str) -> dict[str, str]:
+    return {"channel": "unused"} if command == "import_sales" else {}
 
 
 def _write_workbook(path: Path, sheets: dict[str, list[list[str | int]]]) -> None:
@@ -55,7 +61,12 @@ def _write_master_data(path: Path, *, cogs: str = "50000") -> None:
 @pytest.mark.parametrize("command", LEGACY_IMPORTS)
 def test_legacy_import_reports_unknown_company(command: str, tmp_path: Path) -> None:
     with pytest.raises(CommandError, match="Company 'Missing Company' not found"):
-        call_command(command, file=str(tmp_path / "unused.xlsx"), company="Missing Company")
+        call_command(
+            command,
+            file=str(tmp_path / "unused.xlsx"),
+            company="Missing Company",
+            **_extra_options(command),
+        )
 
 
 @pytest.mark.parametrize("command", LEGACY_IMPORTS)
@@ -65,7 +76,13 @@ def test_legacy_import_reports_unreadable_workbook(command: str, tmp_path: Path)
     path.write_text("not a workbook")
 
     with pytest.raises(CommandError, match="Cannot open workbook"):
-        call_command(command, file=str(path), company=company.name, stdout=StringIO())
+        call_command(
+            command,
+            file=str(path),
+            company=company.name,
+            stdout=StringIO(),
+            **_extra_options(command),
+        )
 
 
 def test_master_import_requires_both_sheets(tmp_path: Path) -> None:
@@ -129,7 +146,13 @@ def test_import_stops_when_all_sheets_are_unusable(
     output = StringIO()
 
     with pytest.raises(CommandError, match=error):
-        call_command(command, file=str(path), company=company.name, stdout=output)
+        call_command(
+            command,
+            file=str(path),
+            company=company.name,
+            stdout=output,
+            **_extra_options(command),
+        )
 
     assert f"[SKIP] Could not parse sheet: {title!r}" in output.getvalue()
     assert not model.objects.filter(company=company).exists()
@@ -138,6 +161,7 @@ def test_import_stops_when_all_sheets_are_unusable(
 @pytest.mark.django_db(transaction=True)
 def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_path: Path) -> None:
     company = CompanyFactory()
+    channel = MarketplaceConnectionFactory(company=company)
     master = tmp_path / "master.xlsx"
     po_detail = tmp_path / "po.xlsx"
     po_tracker = tmp_path / "tracker.xlsx"
@@ -187,6 +211,8 @@ def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_
         "--skip-reset",
         "--skip-seed",
         "--skip-files",
+        "--channel",
+        str(channel.id),
     ]
     first_output = StringIO()
 
@@ -219,6 +245,7 @@ def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_
     detail = PurchaseOrderDetail.objects.get(purchase_order=purchase)
     assert detail.ordered_qty == 5
     sale = SalesOrder.objects.get(company=company, order_number="PACKAGE-001")
+    assert sale.sales_channel == channel
     item = SalesOrderItem.objects.get(sales_order=sale)
     assert item.product_variant_id == detail.product_variant_id
     assert item.quantity == 2
@@ -232,6 +259,26 @@ def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_
     assert "[SKIP] Could not parse sheet: 'Sales June 2025'" in output
     assert "All checks passed" in output
     assert "Migration complete." in output
+
+
+@pytest.mark.parametrize("channel", [[], ["--channel", "not-a-channel"]])
+def test_migration_checks_the_sales_channel_before_the_reset(
+    channel: list[str], tmp_path: Path
+) -> None:
+    company = CompanyFactory()
+    existing = SalesOrderFactory(company=company)
+    path = tmp_path / "input.xlsx"
+    path.write_text("unused")
+    arguments = ["--company", company.name, *channel]
+    for name in ("--finops-file", "--po-detail-file", "--po-tracker-file", "--sales-file"):
+        arguments += [name, str(path)]
+    output = StringIO()
+
+    with pytest.raises(CommandError, match="sales channel|--channel"):
+        call_command("migrate_all_mirako", *arguments, stdout=output)
+
+    assert output.getvalue() == ""
+    assert SalesOrder.objects.filter(pk=existing.pk).exists()
 
 
 def test_migration_reports_missing_input_before_running_steps(tmp_path: Path) -> None:
