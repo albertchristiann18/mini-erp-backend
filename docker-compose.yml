@@ -3,7 +3,7 @@ x-backend-build: &backend-build
   target: runtime
 x-backend-environment: &backend-environment
   DEBUG: 'false'
-  SECRET_KEY: '${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}'
+  SECRET_KEY: '${SECRET_KEY:?Set SECRET_KEY}'
   DB_HOST: db
   DB_PORT: '5432'
   DB_NAME: '${DB_NAME:?Set DB_NAME}'
@@ -20,7 +20,7 @@ services:
     environment:
       POSTGRES_DB: '${DB_NAME:?Set DB_NAME}'
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: '${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}'
+      POSTGRES_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
       DB_USER: '${DB_USER:?Set DB_USER}'
       DB_PASSWORD: '${DB_PASSWORD:?Set DB_PASSWORD}'
     healthcheck:

@@ -22,7 +22,7 @@ Make sure these are installed before you start:
 
 ## Run the app from this checkout
 
-Copy `.env.example` to `.env` and replace the placeholders. Docker Compose interpolates the whole file, so every required value (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`, `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD`, `UPLOADS_DIR`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`) must be in `.env` for any `docker compose` command. `DB_NAME`, `DB_USER` and `DB_PASSWORD` are the app's database login. Use different `POSTGRES_PASSWORD` and `DB_PASSWORD` values. Create the `UPLOADS_DIR` directory first.
+Copy `.env.example` to `.env` and replace the placeholders. Docker Compose interpolates the whole file, so every required value (`SECRET_KEY`, `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD`, `UPLOADS_DIR`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`) must be in `.env` for any `docker compose` command. `DB_NAME`, `DB_USER` and `DB_PASSWORD` are the app's database login. `DB_PASSWORD` is also the password of the database admin user `postgres`. Create the `UPLOADS_DIR` directory first.
 
 ```bash
 docker compose up -d
