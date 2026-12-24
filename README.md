@@ -30,6 +30,8 @@ docker compose up -d
 
 This builds `setup` and `backend` from the checkout, starts PostgreSQL (`db`, new volume `app_db_data`, no host port), migrates, creates the first admin only when none exists, and serves the API on `http://localhost:8000`. No demo data. Browser origins come from `CORS_ALLOWED_ORIGINS` in `.env` (comma-separated; unset uses the local 5173 and 3000 origins). Check `docker compose logs setup` if startup fails.
 
+To open the app database in DBeaver, run `make db-tunnel` and connect to `localhost:5434` with `DB_NAME`, `DB_USER` and `DB_PASSWORD` from `.env`; `make db-tunnel-stop` closes it. This is a real login that can change data.
+
 ## ⚙️ Setup (Development)
 
 ### 1️⃣ Create your `.env` file

@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: setup test lint fmt type-check docker-up docker-down docker-restart docker-reset create-user run
+.PHONY: setup test lint fmt type-check docker-up docker-down docker-restart docker-reset create-user run db-tunnel db-tunnel-stop
 
 run:
 	docker compose up -d --build backend
@@ -41,6 +41,14 @@ docker-reset:
 	@read -p "Type 'yes' to continue: " confirm && [ "$$confirm" = "yes" ] || (echo "Aborted."; exit 1)
 	docker compose down -v
 	docker compose up -d
+
+# Open the app database to DBeaver on localhost:5434 (this computer only). Needs the app running.
+db-tunnel:
+	@docker rm -f mini-erp-db-tunnel >/dev/null 2>&1 || true
+	docker run -d --name mini-erp-db-tunnel --network mini-erp-backend_default -p 127.0.0.1:5434:5432 alpine/socat tcp-listen:5432,fork,reuseaddr tcp-connect:db:5432
+
+db-tunnel-stop:
+	docker rm -f mini-erp-db-tunnel
 
 # example -> make create-user username=albert role=finance password=secret123 company=Acme
 create-user:
