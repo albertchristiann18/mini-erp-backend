@@ -326,6 +326,21 @@ class CostedStockAdjustmentAPITest(APITestCase):
         self.assertEqual(self.stock.physical_qty, 5)
         self.assertFalse(StockMovement.objects.exists())
 
+    def test_costed_first_entry_creates_the_missing_stock_record(self):
+        variant = ProductVariantFactory(
+            company=self.company, product__company=self.company, product__business_entity=self.owner
+        )
+
+        response = self.post_adjustments(
+            self.adjustment("set", 4, variant_id=str(variant.id), unit_cost="50000")
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        stock = ProductVariantWarehouse.objects.get(
+            product_variant=variant, warehouse=self.stock.warehouse
+        )
+        self.assertEqual(stock.physical_qty, 4)
+
 
 class AvgSalesViewTest(APITestCase):
     """Tests for GET /avg-sales/ endpoint"""
