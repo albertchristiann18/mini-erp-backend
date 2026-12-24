@@ -6,6 +6,7 @@ from django.db.models import (
     Case,
     DecimalField,
     F,
+    Prefetch,
     Q,
     QuerySet,
     Sum,
@@ -20,6 +21,7 @@ from apps.finance.models import (
     CashAccount,
     PeriodClose,
     PeriodCloseBalance,
+    PeriodCloseHistory,
     RecapTransaction,
     Subcategory,
 )
@@ -103,6 +105,31 @@ def resolve_scope(company: Company, scope: str) -> QuerySet[BusinessEntity]:
 def frozen_period_q() -> Q:
     return Q(status=PeriodClose.Status.CLOSED) & (
         Q(is_opening=False) | Q(snapshot__retroloaded=True)
+    )
+
+
+def later_closes(entity: BusinessEntity, period: str) -> QuerySet[PeriodClose]:
+    """The later closed months that reopening `period` makes outdated."""
+    return PeriodClose.objects.filter(
+        business_entity=entity,
+        period__gt=period,
+        is_opening=False,
+        status=PeriodClose.Status.CLOSED,
+    ).filter(Q(snapshot__retroloaded__isnull=True) | ~Q(snapshot__retroloaded=True))
+
+
+def later_closed_periods(entity: BusinessEntity, period: str) -> list[str]:
+    return list(later_closes(entity, period).order_by("period").values_list("period", flat=True))
+
+
+def period_close_history(entity: BusinessEntity, period: str) -> QuerySet[PeriodCloseHistory]:
+    """One month's close history, newest first."""
+    return (
+        PeriodCloseHistory.objects.filter(business_entity=entity, period=period)
+        .select_related("user", "caused_by")
+        .prefetch_related(
+            Prefetch("outdated", queryset=PeriodCloseHistory.objects.order_by("period"))
+        )
     )
 
 

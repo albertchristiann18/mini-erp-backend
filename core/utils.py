@@ -2,7 +2,7 @@ import io
 import os
 import tempfile
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import fitz
 from django.core.exceptions import ValidationError
@@ -12,10 +12,19 @@ from PIL import Image
 from ulid.api.api import Api
 from ulid.providers import DEFAULT
 
+if TYPE_CHECKING:
+    from django.contrib.auth.models import User
+
 
 def generate_ulid() -> Any:
     """Generate a new ULID for use as default in Django models."""
     return Api(DEFAULT).new()
+
+
+def user_display_name(user: "User | None") -> str | None:
+    if user:
+        return user.get_full_name() or user.username
+    return None
 
 
 def round_decimal(value: Any, places: int = 3) -> Decimal:

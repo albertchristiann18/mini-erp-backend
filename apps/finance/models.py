@@ -228,6 +228,40 @@ class PeriodClose(DefaultModel):
         return f"PeriodClose {self.period}"
 
 
+class PeriodCloseHistory(DefaultModel):
+    """Append-only log of closes, reopens and months a reopen marked outdated."""
+
+    class Action(models.TextChoices):
+        CLOSED = "CLOSED", "Closed"
+        REOPENED = "REOPENED", "Reopened"
+        MARKED_OUTDATED = "MARKED_OUTDATED", "Marked outdated"
+
+    id = ULIDField(
+        primary_key=True, default=generate_ulid, editable=False, db_column="period_close_history_id"
+    )
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        related_name="period_close_history",
+    )
+    period = models.CharField(max_length=7)  # "YYYY-MM"
+    action = models.CharField(max_length=20, choices=Action.choices)
+    user = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    reason = models.CharField(max_length=500, null=True, blank=True)
+    # The REOPENED row, not its month: one month can be reopened more than once.
+    caused_by = models.ForeignKey(
+        "self", on_delete=models.PROTECT, null=True, blank=True, related_name="outdated"
+    )
+
+    class Meta:
+        ordering = ["-cdate", "-id"]
+
+    def __str__(self) -> str:
+        return f"{self.action} {self.period}"
+
+
 class PeriodCloseBalance(DefaultModel):
     """Per-account Statement Balance kept with a period close."""
 
