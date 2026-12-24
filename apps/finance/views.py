@@ -53,6 +53,7 @@ from apps.finance.serializers import (
     CogsReportSerializer,
     CogsSalesQuerySerializer,
     CompanyCutoffSerializer,
+    DashboardKPIQuerySerializer,
     DashboardKPISerializer,
     HeldShopeeOrderFixSerializer,
     IncomeStatementSerializer,
@@ -73,6 +74,7 @@ from apps.finance.serializers import (
     SubcategorySerializer,
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
+from apps.finance.services.dashboard_service import dashboard_kpis
 from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
 from apps.finance.services.period_close_checks import check_period_close
@@ -114,6 +116,15 @@ from core.private_media import local_file_response
 from core.selectors import get_or_not_found
 
 MAX_OPENINGS_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024  # Multipart fields and framing.
+
+
+class DashboardKPIView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        query = DashboardKPIQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return Response(dashboard_kpis(request.user.profile.company, **query.validated_data))
 
 
 class CogsRegisterView(APIView):

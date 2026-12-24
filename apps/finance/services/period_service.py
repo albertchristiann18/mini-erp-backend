@@ -29,6 +29,17 @@ def _shift(year: int, month: int, delta: int) -> tuple[int, int]:
     return index // 12, index % 12 + 1
 
 
+MAX_REPORT_MONTHS = 120
+
+
+def months_between(first: str, last: str) -> list[str]:
+    """Ascending "YYYY-MM" months from `first` to `last`, both inclusive."""
+    year, month = int(first[:4]), int(first[5:])
+    count = (int(last[:4]) - year) * 12 + int(last[5:]) - month + 1
+    shifted = (_shift(year, month, offset) for offset in range(count))
+    return [f"{y:04d}-{m:02d}" for y, m in shifted]
+
+
 def period_bounds(company: Company, period: str) -> tuple[datetime, datetime]:
     """Period "YYYY-MM" = the one whose cutoff falls in that month: (previous cutoff, this]."""
     year, month = (int(part) for part in period.split("-"))

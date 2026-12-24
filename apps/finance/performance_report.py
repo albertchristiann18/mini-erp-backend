@@ -8,7 +8,12 @@ from apps.finance.models import PeriodClose, RecapCategory
 from apps.finance.report_selectors import ZERO, _money, load_performance_inputs, pnl_report
 from apps.finance.selectors import frozen_period_q, resolve_scope
 from apps.finance.services.openings_service import OPENINGS_REQUIRED, OpeningsConflict
-from apps.finance.services.period_service import _shift, period_for
+from apps.finance.services.period_service import (
+    MAX_REPORT_MONTHS,
+    _shift,
+    months_between,
+    period_for,
+)
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
@@ -134,9 +139,9 @@ def pnl_performance_report(company: Company, params: dict[str, Any]) -> dict[str
     if start < "0001-03" or start > end:
         raise ValidationError({"from": "Must be a supported month on or before to."})
     count = (int(end[:4]) - int(start[:4])) * 12 + int(end[5:]) - int(start[5:]) + 1
-    if count > 120:
-        raise ValidationError({"to": "The range cannot exceed 120 months."})
-    months = [_month_shift(start, offset) for offset in range(count)]
+    if count > MAX_REPORT_MONTHS:
+        raise ValidationError({"to": f"The range cannot exceed {MAX_REPORT_MONTHS} months."})
+    months = months_between(start, end)
     prior = _month_shift(start, -1)
     closes = {
         (str(getattr(close, "business_entity_id")), close.period): close

@@ -5,6 +5,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.db.models import Case, CharField, DecimalField, F, Q, Sum, Value, When
+from django.db.models.functions import TruncMonth
 from django.db.models.query import QuerySet
 
 from apps.finance.models import PeriodClose, RecapCategory, RecapTransaction, ShopeeIncomeEntry
@@ -15,7 +16,7 @@ from apps.finance.selectors import (
     resolve_scope,
 )
 from apps.finance.services.go_live_wallet_service import go_live_wallet_sales
-from apps.finance.services.period_service import period_bounds, period_for
+from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import BusinessEntity
 from apps.sales.models import SalesOrderItem, SalesReturn, SalesReturnItem
@@ -567,12 +568,18 @@ def _signed_expense() -> Case:
 
 
 def load_performance_inputs(
-    company: Company, entities: list[BusinessEntity], months: list[str]
+    company: Company,
+    entities: list[BusinessEntity],
+    months: list[str],
+    *,
+    calendar_window: tuple[datetime, datetime] | None = None,
 ) -> dict[str, dict[str, Any]]:
     if not months:
         return {}
-    start = period_bounds(company, months[0])[0]
-    end = period_bounds(company, months[-1])[1]
+    start, end = calendar_window or (
+        period_bounds(company, months[0])[0],
+        period_bounds(company, months[-1])[1],
+    )
     sales = _sales_inputs(company, entities, start, end)
     buckets: dict[str, dict[str, Any]] = {
         month: {
@@ -597,7 +604,12 @@ def load_performance_inputs(
 
     def add(key: str, rows: Any, moment: Any) -> None:
         for row in rows:
-            month = period_for(company, moment(row))
+            occurred = moment(row)
+            if calendar_window is not None:
+                local = occurred.astimezone(COMPANY_TZ)
+                month = f"{local.year:04d}-{local.month:02d}"
+            else:
+                month = period_for(company, occurred)
             if month in buckets:
                 buckets[month][key].append(row)
 
@@ -617,31 +629,39 @@ def load_performance_inputs(
         lambda row: row.cdate,
     )
     add("corrections", _correction_rows(company, entities, start, end), lambda row: row.occurred_at)
-    month_case = Case(
-        *(
-            When(
-                occurred_at__gt=period_bounds(company, month)[0],
-                occurred_at__lte=period_bounds(company, month)[1],
-                then=Value(month),
-            )
-            for month in months
-        ),
-        output_field=CharField(),
+    month_expression = (
+        TruncMonth("occurred_at", tzinfo=COMPANY_TZ)
+        if calendar_window is not None
+        else Case(
+            *(
+                When(
+                    occurred_at__gt=period_bounds(company, month)[0],
+                    occurred_at__lte=period_bounds(company, month)[1],
+                    then=Value(month),
+                )
+                for month in months
+            ),
+            output_field=CharField(),
+        )
     )
     wallet = (
         go_live_wallet_sales(company, entities, start, end)
-        .annotate(report_month=month_case)
+        .annotate(report_month=month_expression)
         .values("report_month", "cash_account__business_entity_id", "go_live_sales_channel_id")
         .annotate(total=Sum("amount"))
     )
     expenses = (
         _expense_rows(company, entities, start, end)
-        .annotate(report_month=month_case)
+        .annotate(report_month=month_expression)
         .values("report_month", "cash_account__business_entity_id", "category")
         .annotate(total=Sum(_signed_expense()))
     )
     for key, rows in (("wallet", wallet), ("expenses", expenses)):
         for row in rows:
+            if calendar_window is not None:
+                row["report_month"] = (
+                    f"{row['report_month'].year:04d}-{row['report_month'].month:02d}"
+                )
             if row["report_month"] in buckets:
                 buckets[row["report_month"]][key].append(row)
     return buckets
@@ -655,6 +675,7 @@ def pnl_report(
     round_lines: bool = True,
     _entities: list[BusinessEntity] | None = None,
     _inputs: dict[str, Any] | None = None,
+    _window: tuple[datetime, datetime] | None = None,
 ) -> dict[str, Any]:
     entities = list(resolve_scope(company, params["scope"])) if _entities is None else _entities
     if _entities is None and not params["scope"].startswith("entity:"):
@@ -707,7 +728,7 @@ def pnl_report(
     def money(value: Decimal) -> str:
         return _money(value) if round_lines else str(value)
 
-    start, end = period_bounds(company, params["period"])
+    start, end = _window or period_bounds(company, params["period"])
     values: dict[str, dict[str, Decimal]] = {
         str(entity.id): defaultdict(Decimal) for entity in entities
     }
