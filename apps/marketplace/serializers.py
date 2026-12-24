@@ -99,8 +99,11 @@ class CompanyMarketplaceWriteSerializer(serializers.Serializer):
 
 class BrandSerializer(serializers.ModelSerializer):
     company_id = serializers.CharField(source="company.id", read_only=True)
-    marketplace_id = serializers.CharField(source="marketplace.id", read_only=True)
-    marketplace_name = serializers.CharField(source="marketplace.name", read_only=True)
+    # allow_null: without it DRF drops the key when there is no marketplace
+    marketplace_id = serializers.CharField(source="marketplace.id", read_only=True, allow_null=True)
+    marketplace_name = serializers.CharField(
+        source="marketplace.name", read_only=True, allow_null=True
+    )
 
     class Meta:
         model = Brand
@@ -118,16 +121,11 @@ class BrandSerializer(serializers.ModelSerializer):
 
 
 class BrandWriteSerializer(serializers.ModelSerializer):
-    marketplace_id = serializers.CharField(write_only=True)
+    marketplace_id = serializers.CharField(write_only=True, required=False)
 
     class Meta:
         model = Brand
         fields = ["name", "marketplace_id", "is_active"]
-
-    def validate_marketplace_id(self, value: str) -> str:
-        if not value:
-            raise serializers.ValidationError("marketplace_id is required")
-        return value
 
 
 class ProductBusinessEntitySerializer(serializers.ModelSerializer):
@@ -136,9 +134,11 @@ class ProductBusinessEntitySerializer(serializers.ModelSerializer):
     product_sku = serializers.CharField(source="product.sku_code", read_only=True)
     business_entity_id = serializers.CharField(source="business_entity.id", read_only=True)
     business_entity_name = serializers.CharField(source="business_entity.name", read_only=True)
-    marketplace_id = serializers.CharField(source="business_entity.marketplace.id", read_only=True)
+    marketplace_id = serializers.CharField(
+        source="business_entity.marketplace.id", read_only=True, allow_null=True
+    )
     marketplace_name = serializers.CharField(
-        source="business_entity.marketplace.name", read_only=True
+        source="business_entity.marketplace.name", read_only=True, allow_null=True
     )
 
     class Meta:

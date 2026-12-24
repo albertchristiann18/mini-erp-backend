@@ -116,6 +116,8 @@ class Brand(DefaultModel):
         CompanyMarketplace,
         on_delete=models.PROTECT,
         related_name="business_entities",
+        null=True,
+        blank=True,
     )
     is_active = models.BooleanField(default=True)
 
@@ -124,6 +126,8 @@ class Brand(DefaultModel):
         unique_together = [("company", "name")]
 
     def __str__(self) -> str:
+        if self.marketplace is None:
+            return self.name
         return f"{self.name} ({self.marketplace.name})"
 
 

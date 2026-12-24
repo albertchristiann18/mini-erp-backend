@@ -35,23 +35,25 @@ class BusinessEntityService:
         )
 
         # Marketplace conflict check (exclude the same business_entity for idempotency)
-        conflict = (
-            ProductBusinessEntity.objects.filter(
-                product=product,
-                business_entity__marketplace=business_entity.marketplace,
+        marketplace = business_entity.marketplace
+        if marketplace is not None:
+            conflict = (
+                ProductBusinessEntity.objects.filter(
+                    product=product,
+                    business_entity__marketplace=marketplace,
+                )
+                .exclude(business_entity=business_entity)
+                .select_related("business_entity")
+                .first()
             )
-            .exclude(business_entity=business_entity)
-            .select_related("business_entity")
-            .first()
-        )
 
-        if conflict:
-            raise ValueError(
-                f"Product '{product.sku_code}' is already attached to "
-                f"'{conflict.business_entity.name}' which uses the same marketplace "
-                f"({business_entity.marketplace.name}). "
-                f"A product can only be attached to one business entity per marketplace."
-            )
+            if conflict:
+                raise ValueError(
+                    f"Product '{product.sku_code}' is already attached to "
+                    f"'{conflict.business_entity.name}' which uses the same marketplace "
+                    f"({marketplace.name}). "
+                    f"A product can only be attached to one business entity per marketplace."
+                )
 
         obj, created = ProductBusinessEntity.objects.get_or_create(
             product=product,

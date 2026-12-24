@@ -128,6 +128,47 @@ class TestBusinessEntityAPI(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(response.data["marketplace_name"], "Shopee")
 
+    def test_create_brand_without_marketplace_reports_null_marketplace(self):
+        created = self.client.post("/business-entities/", {"name": "CV A"}, format="json")
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+
+        listed = self.client.get("/business-entities/")
+        for data in (created.data, listed.data["results"][0]):
+            self.assertIn("marketplace_id", data)
+            self.assertIn("marketplace_name", data)
+            self.assertIsNone(data["marketplace_id"])
+            self.assertIsNone(data["marketplace_name"])
+
+    def test_create_brand_with_another_companys_marketplace_is_rejected(self):
+        foreign = CompanyMarketplaceFactory(company=self.other_company, name="Foreign")
+        response = self.client.post(
+            "/business-entities/",
+            {"name": "CV A", "marketplace_id": str(foreign.id)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("marketplace_id", response.data)
+
+    def test_renaming_brand_keeps_its_marketplace(self):
+        brand = BrandFactory(company=self.company, marketplace=self.marketplace_shopee)
+        response = self.client.patch(
+            f"/business-entities/{brand.id}/", {"name": "Renamed"}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["marketplace_id"], str(self.marketplace_shopee.id))
+
+    def test_product_brand_list_reports_null_marketplace(self):
+        product = ProductFactory(company=self.company, category__company=self.company)
+        brand = BrandFactory(company=self.company, marketplace=None)
+        ProductBusinessEntityFactory(product=product, business_entity=brand, company=self.company)
+
+        response = self.client.get(f"/product-business-entities/?product_id={product.id}")
+        data = response.data["results"][0]
+        self.assertIn("marketplace_id", data)
+        self.assertIn("marketplace_name", data)
+        self.assertIsNone(data["marketplace_id"])
+        self.assertIsNone(data["marketplace_name"])
+
     def test_create_duplicate_name_same_company_fails(self):
         """POST with duplicate name for same company — 400."""
         self.client.post(

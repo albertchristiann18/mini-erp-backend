@@ -102,6 +102,30 @@ class TestBusinessEntityService(TestCase):
         ).count()
         self.assertEqual(count, 1)
 
+    def test_attach_product_to_two_brands_without_marketplace_allowed(self):
+        for _ in range(2):
+            brand = BrandFactory(company=self.company, marketplace=None)
+            result = self.service.attach_product(
+                product_id=str(self.product.id),
+                business_entity_id=str(brand.id),
+                company_id=str(self.company.id),
+            )
+            self.assertTrue(result["created"])
+
+    def test_attach_product_with_marketplace_brand_also_attaches_to_brand_without(self):
+        brand = BrandFactory(company=self.company, marketplace=None)
+        for brand_id in (self.be_shopee_a.id, brand.id):
+            result = self.service.attach_product(
+                product_id=str(self.product.id),
+                business_entity_id=str(brand_id),
+                company_id=str(self.company.id),
+            )
+            self.assertTrue(result["created"])
+
+    def test_brand_without_marketplace_displays_as_its_name(self):
+        brand = BrandFactory(company=self.company, name="Acme", marketplace=None)
+        self.assertEqual(str(brand), "Acme")
+
     def test_detach_product_success(self):
         """Detach an existing assignment — row is deleted."""
         assignment = ProductBusinessEntityFactory(
