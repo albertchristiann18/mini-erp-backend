@@ -2,7 +2,6 @@ from decimal import Decimal
 from typing import Any
 
 from django.conf import settings
-from django.db.models import QuerySet
 from django.urls import reverse
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
@@ -22,6 +21,7 @@ from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.services.short_receipt_service import ReceiptResolution
 from core.models import Company
 from core.selectors import get_or_not_found
+from core.serializers import require_own
 from core.utils import compress_pdf_iterative
 
 PURCHASE_ORDER_ATTACHMENT_FIELDS = (
@@ -72,18 +72,12 @@ class ProductSupplierSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "cdate", "udate"]
 
     def validate_supplier_id(self, value: str) -> str:
-        return self._require_own(Supplier.objects.all(), value, "Supplier not found.")
+        company = self.context["request"].user.profile.company
+        return require_own(company, Supplier.objects.all(), value, "Supplier not found.")
 
     def validate_product_id(self, value: str) -> str:
-        return self._require_own(Product.objects.all(), value, "Product not found.")
-
-    def _require_own(self, queryset: QuerySet, value: str, message: str) -> str:
         company = self.context["request"].user.profile.company
-        try:
-            get_or_not_found(queryset, message, id=value, company=company)
-        except NotFound as error:
-            raise serializers.ValidationError(message) from error
-        return value
+        return require_own(company, Product.objects.all(), value, "Product not found.")
 
     def create(self, validated_data: dict[str, Any]) -> "ProductSupplier":
         company = self.context["request"].user.profile.company
