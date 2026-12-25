@@ -8,6 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.catalog.tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
     MAX_STOCK_QUANTITY,
     ProductCogs,
@@ -33,7 +34,9 @@ class StockClosingReportTest(TestCase):
         warehouse_a, warehouse_b, quiet_warehouse, later_warehouse = WarehouseFactory.create_batch(
             4, company=company
         )
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 4, 30, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 4, 30, tzinfo=COMPANY_TZ)
+        ):
             for warehouse, physical_qty in (
                 (warehouse_a, 18),
                 (warehouse_b, 22),
@@ -48,7 +51,9 @@ class StockClosingReportTest(TestCase):
                 )
 
         movement_type = StockMovement.MovementType
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=COMPANY_TZ)
+        ):
             for warehouse, kind, quantity, field_change in (
                 (warehouse_a, movement_type.INBOUND, 5, "physical_qty"),
                 (warehouse_a, movement_type.INBOUND, -1, "physical_qty"),
@@ -64,11 +69,12 @@ class StockClosingReportTest(TestCase):
                     movement_type=kind,
                     quantity=quantity,
                     field_change=field_change,
-                    occurred_at=datetime(2026, 5, 1, tzinfo=UTC),
+                    occurred_at=datetime(2026, 5, 1, tzinfo=COMPANY_TZ),
                 )
 
         with patch(
-            "django.utils.timezone.now", return_value=datetime(2026, 5, 31, 23, 59, tzinfo=UTC)
+            "django.utils.timezone.now",
+            return_value=datetime(2026, 5, 31, 23, 59, tzinfo=COMPANY_TZ),
         ):
             StockMovementFactory(
                 company=company,
@@ -76,11 +82,13 @@ class StockClosingReportTest(TestCase):
                 warehouse=warehouse_b,
                 movement_type=movement_type.RETURN,
                 quantity=1,
-                occurred_at=datetime(2026, 5, 31, 23, 59, tzinfo=UTC),
+                occurred_at=datetime(2026, 5, 31, 23, 59, tzinfo=COMPANY_TZ),
             )
             StockMovementFactory()
 
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 6, 1, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 6, 1, tzinfo=COMPANY_TZ)
+        ):
             StockMovementFactory(
                 company=company,
                 product_variant=variant,
@@ -88,7 +96,7 @@ class StockClosingReportTest(TestCase):
                 movement_type=movement_type.ADJUSTMENT,
                 quantity=-3,
                 field_change="physical_qty",
-                occurred_at=datetime(2026, 6, 1, tzinfo=UTC),
+                occurred_at=datetime(2026, 6, 1, tzinfo=COMPANY_TZ),
             )
             ProductVariantWarehouseFactory(
                 company=company, product_variant=variant, warehouse=later_warehouse, physical_qty=11

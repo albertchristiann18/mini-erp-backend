@@ -22,6 +22,7 @@ from apps.inventory.models import (
 )
 from apps.inventory.serializers import (
     CostedStockAdjustmentSerializer,
+    PlainStockAdjustmentSerializer,
     StockClosingQuerySerializer,
     StockMovementSerializer,
     WarehouseSerializer,
@@ -41,7 +42,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         updates = request.data
         if not isinstance(updates, list):
             return Response({"error": "Expected JSON array"}, status=400)
-        return self._adjust_stock_batch(request, updates)
+        return self._adjust_plain_stock_batch(request, updates)
 
     @action(detail=False, methods=["post"], url_path="adjust")
     def adjust(self, request: Request) -> Response:
@@ -61,17 +62,15 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         if adj_type not in ("add", "min", "set"):
             return Response({"error": "type must be add, min, or set"}, status=400)
 
-        return self._adjust_stock_batch(
-            request,
-            [
-                {
-                    "variant_id": variant_id,
-                    "warehouse_id": warehouse_id,
-                    "qty": qty,
-                    "type": adj_type,
-                }
-            ],
-        )
+        update = {
+            "variant_id": variant_id,
+            "warehouse_id": warehouse_id,
+            "qty": qty,
+            "type": adj_type,
+        }
+        if "occurred_at" in request.data:
+            update["occurred_at"] = request.data["occurred_at"]
+        return self._adjust_plain_stock_batch(request, [update])
 
     @action(detail=False, methods=["post"], url_path="adjust-costed")
     def adjust_costed(self, request: Request) -> Response:
@@ -80,6 +79,13 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         )
         serializer.is_valid(raise_exception=True)
         return self._adjust_stock_batch(request, serializer.validated_data, costed=True)
+
+    def _adjust_plain_stock_batch(
+        self, request: Request, updates: list[dict[str, Any]]
+    ) -> Response:
+        serializer = PlainStockAdjustmentSerializer(data=updates, many=True)
+        serializer.is_valid(raise_exception=True)
+        return self._adjust_stock_batch(request, serializer.validated_data)
 
     def _adjust_stock_batch(
         self, request: Request, updates: list[dict[str, Any]], *, costed: bool = False

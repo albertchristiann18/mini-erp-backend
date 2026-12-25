@@ -10,12 +10,12 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
+from apps.finance.serializers import OccurredAtSerializer
 from apps.finance.services.period_service import COMPANY_TZ
 from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesReturn
 from apps.sales.selectors import filter_by_platform, sales_order_summary
 from apps.sales.serializers import (
-    SalesActionDateSerializer,
     SalesOrderCreateSerializer,
     SalesOrderDetailSerializer,
     SalesOrderListSerializer,
@@ -145,7 +145,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm(self, request: Request, pk: Any = None) -> Response:
         so = self.get_object()
-        serializer = SalesActionDateSerializer(data=request.data)
+        serializer = OccurredAtSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             service = SalesOrderService()
@@ -157,7 +157,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request: Request, pk: Any = None) -> Response:
         so = self.get_object()
-        serializer = SalesActionDateSerializer(data=request.data)
+        serializer = OccurredAtSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             service = SalesOrderService()
@@ -225,7 +225,7 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def receive(self, request: Request, pk: Any = None) -> Response:
         sales_return = self.get_object()
-        serializer = SalesActionDateSerializer(data=request.data)
+        serializer = OccurredAtSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             service = SalesReturnService()

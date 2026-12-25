@@ -1,8 +1,9 @@
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from rest_framework.exceptions import APIException
 
@@ -56,6 +57,19 @@ def period_for(company: Company, moment: datetime) -> str:
     return f"{year:04d}-{month:02d}"
 
 
+def action_time(occurred_at: datetime | None, now: datetime) -> datetime:
+    """When an action happened: the given moment, else now."""
+    moment = occurred_at or now
+    if moment > now:
+        raise ValidationError("Date cannot be in the future.")
+    return moment
+
+
+def day_start(day: date, now: datetime) -> datetime:
+    """A date-only value as a moment: 00:00 WIB, never later than now."""
+    return min(datetime.combine(day, time.min, tzinfo=COMPANY_TZ), now)
+
+
 class PeriodClosed(APIException):
     status_code = 409
 
@@ -70,18 +84,23 @@ def closed_period_q(period: str) -> Q:
     )
 
 
-def lock_company_entities(company: Company) -> None:
-    # All, in pk order, before any order row: month close and intercompany posting lock entities too.
+def lock_company_entities(company: Company, entity_id: Any = None) -> list[Any]:
+    """Lock one entity, or all of the company's when none is named; return the locked ids."""
+    # pk order. Sales paths lock these before the order row; purchase-order update locks it first.
     # NO KEY: conflicts with month close and itself, not with inserts that reference an entity.
-    entities = BusinessEntity.objects.select_for_update(no_key=True)
-    list(entities.filter(company=company).order_by("pk"))
+    entities = BusinessEntity.objects.select_for_update(no_key=True).filter(company=company)
+    if entity_id is not None:
+        entities = entities.filter(pk=entity_id)
+    return list(entities.order_by("pk").values_list("pk", flat=True))
 
 
-def assert_periods_open(company: Company, entity_ids: Iterable[Any], moment: datetime) -> None:
-    """Reject a moment inside a closed period, or at/before an openings period, of any entity."""
-    period = period_for(company, moment)
-    closes = PeriodClose.objects.filter(business_entity__in=entity_ids)
-    if closes.filter(closed_period_q(period)).exists():
+def assert_periods_open(company: Company, entity_ids: Iterable[Any], *moments: datetime) -> None:
+    """Reject any moment in a closed period, or at/before an openings period, of any entity."""
+    closed = Q()
+    for period in {period_for(company, moment) for moment in moments}:
+        closed |= closed_period_q(period)
+    # An empty Q would match every close.
+    if moments and PeriodClose.objects.filter(closed, business_entity__in=entity_ids).exists():
         raise PeriodClosed()
 
 
