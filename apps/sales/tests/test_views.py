@@ -17,6 +17,7 @@ from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWar
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder, SalesOrderItem, SalesReturn
 from apps.sales.selectors import filter_by_platform
+from apps.sales.serializers import SalesReturnCreateSerializer
 from apps.sales.services.sales_service import SalesOrderService
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory, SalesReturnFactory
 from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
@@ -468,6 +469,12 @@ class SalesOrderAPITest(APITestCase):
         self.assertEqual(self.client.get(return_url).data, received.data)
         self.pvw.refresh_from_db()
         self.assertEqual(Decimal(self.pvw.physical_qty), Decimal("97"))
+
+    def test_return_optional_text_fields_accept_empty_string(self) -> None:
+        serializer = SalesReturnCreateSerializer(
+            data={"sales_order_id": "x", "reason": "", "note": "", "items": []}
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
 
     def test_create_return_rejects_missing_order_and_excess_quantity(self) -> None:
         order = SalesOrderFactory(company=self.company, warehouse=self.warehouse)

@@ -297,9 +297,9 @@ class SalesReturnItemCreateSerializer(serializers.Serializer):
 
 class SalesReturnCreateSerializer(serializers.Serializer):
     sales_order_id = serializers.CharField()
-    reason = serializers.CharField(required=False, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, default="")
     refund_amount = serializers.DecimalField(
         max_digits=18, decimal_places=2, required=False, default=Decimal("0")
     )
-    note = serializers.CharField(required=False, default="")
+    note = serializers.CharField(required=False, allow_blank=True, default="")
     items = SalesReturnItemCreateSerializer(many=True)

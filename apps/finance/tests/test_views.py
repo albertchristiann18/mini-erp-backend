@@ -7,10 +7,12 @@ from django.contrib.auth.models import User
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework import status
+from rest_framework.serializers import Serializer
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
-from apps.finance.models import AccountsPayable, AccountsReceivable
+from apps.finance.models import AccountsPayable, AccountsReceivable, PaymentRecord
+from apps.finance.serializers import RecordPaymentSerializer, SettleReceivableSerializer
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     AccountsReceivableFactory,
@@ -74,6 +76,53 @@ class AccountsPayableAPITest(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         ap.refresh_from_db()
         self.assertEqual(ap.status, AccountsPayable.PaymentStatus.PARTIAL)
+
+    def test_record_payment_accepts_empty_note(self) -> None:
+        ap = AccountsPayableFactory(company=self.company, total_amount=1000000)
+        response = self.client.post(
+            f"/accounts-payable/{ap.id}/record-payment/",
+            {
+                "amount": 400000,
+                "payment_date": str(date.today()),
+                "payment_method": "TRANSFER",
+                "note": "",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(PaymentRecord.objects.get(accounts_payable=ap).note, "")
+        ap.refresh_from_db()
+        self.assertEqual(ap.remaining_amount, Decimal("600000"))
+        self.assertEqual(ap.status, AccountsPayable.PaymentStatus.PARTIAL)
+
+    def _reference_serializers(self, value: str) -> dict[str, Serializer]:
+        """Valid payloads for both serializers, keyed by the reference field set to value."""
+        return {
+            "reference_number": RecordPaymentSerializer(
+                data={
+                    "amount": "1.00",
+                    "payment_date": str(date.today()),
+                    "payment_method": "TRANSFER",
+                    "reference_number": value,
+                }
+            ),
+            "marketplace_settlement_id": SettleReceivableSerializer(
+                data={
+                    "settled_amount": "1.00",
+                    "settlement_date": str(date.today()),
+                    "marketplace_settlement_id": value,
+                }
+            ),
+        }
+
+    def test_optional_text_fields_accept_empty_string(self) -> None:
+        for serializer in self._reference_serializers("").values():
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_reference_fields_refuse_more_than_255_characters(self) -> None:
+        for field, serializer in self._reference_serializers("x" * 256).items():
+            self.assertFalse(serializer.is_valid())
+            self.assertEqual(list(serializer.errors), [field])
 
     def test_payment_proof_download_uses_private_local_route(self) -> None:
         payable = AccountsPayableFactory(company=self.company)
