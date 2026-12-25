@@ -9,6 +9,7 @@ from django.http import Http404
 
 from apps.catalog.models import Category, Product, ProductVariant
 from apps.purchasing.models import ColorAbbreviation, PurchaseOrder, PurchaseOrderDetail
+from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.services.sourcing_service import generate_variant_suffix
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,33 @@ def _build_sourcing_row(
     )
 
 
+def _check_unit_price(unit_price: object, i: int) -> None:
+    if unit_price is None or Decimal(str(unit_price)) <= 0:
+        raise ValidationError(f"Row {i}: unit_price must be > 0.")
+
+
+def _check_qty_suggested(qty: int, i: int) -> None:
+    if qty < 0:
+        raise ValidationError(f"Row {i}: qty_suggested must be >= 0.")
+
+
+def _lock_for_new_lines(po: PurchaseOrder) -> dict[str, int]:
+    """Lock the order, refuse a closed one, and return its quantities before new lines."""
+    po.refresh_from_db(
+        from_queryset=PurchaseOrder.objects.filter(company=po.company).select_for_update()
+    )
+    if po.status not in [PurchaseOrder.POStatus.DRAFT, PurchaseOrder.POStatus.ORDERED]:
+        raise ValidationError(f"Cannot add items to a PO with status {po.status}.")
+    return PurchaseOrderService.ordered_qty_by_variant(po)
+
+
+def _sync_after_new_lines(po: PurchaseOrder, posted_qty: dict[str, int]) -> None:
+    service = PurchaseOrderService()
+    if po.status == PurchaseOrder.POStatus.ORDERED:
+        service.post_incoming_change(po, posted_qty)
+    service._recalculate_po_totals(po)
+
+
 class SourcingProductService:
     @transaction.atomic
     def import_and_add(
@@ -189,8 +217,7 @@ class SourcingProductService:
         rows: list[dict],
         dim_mismatch_resolutions: dict[str, str] | None = None,
     ) -> dict:
-        if po.status not in [PurchaseOrder.POStatus.DRAFT, PurchaseOrder.POStatus.ORDERED]:
-            raise ValidationError(f"Cannot add items to a PO with status {po.status}.")
+        posted_qty = _lock_for_new_lines(po)
 
         from apps.purchasing.models import Supplier
 
@@ -204,8 +231,7 @@ class SourcingProductService:
 
         for i, row in enumerate(rows):
             unit_price_raw = row.get("unit_price")
-            if unit_price_raw is None or Decimal(str(unit_price_raw)) <= 0:
-                raise ValidationError(f"Row {i}: unit_price must be > 0.")
+            _check_unit_price(unit_price_raw, i)
 
             variant_name = _derive_variant_name(row)
 
@@ -228,8 +254,7 @@ class SourcingProductService:
             qty_raw = row.get("qty_suggested")
             if qty_raw is not None:
                 qty = int(qty_raw)
-                if qty < 0:
-                    raise ValidationError(f"Row {i}: qty_suggested must be >= 0.")
+                _check_qty_suggested(qty, i)
                 row["qty_suggested"] = qty
 
             row_key = _derive_row_key(row, i, variant_name)
@@ -556,9 +581,7 @@ class SourcingProductService:
                     po_detail = _create_po_detail(po, variant_b.id, sr, ordered_qty)
                     _record_added(added, sr, po_detail)
 
-        from apps.purchasing.services.purchasing_service import PurchaseOrderService
-
-        PurchaseOrderService()._recalculate_po_totals(po)
+        _sync_after_new_lines(po, posted_qty)
 
         return {
             "added": added,
@@ -572,8 +595,7 @@ class SourcingProductService:
         po: PurchaseOrder,
         resolutions: list[dict],
     ) -> dict:
-        if po.status not in [PurchaseOrder.POStatus.DRAFT, PurchaseOrder.POStatus.ORDERED]:
-            raise ValidationError(f"Cannot add items to a PO with status {po.status}.")
+        posted_qty = _lock_for_new_lines(po)
 
         color_map: dict[str, str] = {
             ca.color_name.lower(): ca.abbreviation
@@ -623,6 +645,10 @@ class SourcingProductService:
                     _record_skipped(skipped, sr, "Product not found")
                     continue
 
+                _check_unit_price(sr.unit_price, i)
+                if sr.qty_suggested is not None:
+                    _check_qty_suggested(sr.qty_suggested, i)
+
                 if sr.variant_code:
                     sku_variant_code = sr.variant_code
                 else:
@@ -663,8 +689,6 @@ class SourcingProductService:
             else:
                 raise ValidationError(f"Unknown action '{action}' for row_key={sr.row_key}")
 
-        from apps.purchasing.services.purchasing_service import PurchaseOrderService
-
-        PurchaseOrderService()._recalculate_po_totals(po)
+        _sync_after_new_lines(po, posted_qty)
 
         return {"added": added, "skipped": skipped}

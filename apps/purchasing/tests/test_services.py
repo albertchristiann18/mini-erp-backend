@@ -4819,3 +4819,329 @@ class PurchaseOrderImportServiceTest(TestCase):
         )
 
         self.assertEqual(result.details_created, 0)
+
+
+class ChangedOrderSyncTest(TestCase):
+    """Incoming stock and the supplier bill follow changes made to an ordered PO."""
+
+    def setUp(self):
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.category = CategoryFactory(company=self.company, category_code="SYNC")
+        self.product = ProductFactory(category=self.category, company=self.company)
+        self.variant = ProductVariantFactory(product=self.product, company=self.company)
+        self.other_variant = ProductVariantFactory(product=self.product, company=self.company)
+        self.service = PurchaseOrderService()
+
+    def _line(self, variant, qty):
+        return {
+            "product_variant_id": str(variant.id),
+            "ordered_qty": qty,
+            "unit_price_foreign": Decimal("10"),
+        }
+
+    def _draft(self, *lines):
+        return self.service.create_purchase_order(
+            {
+                "warehouse_id": str(self.warehouse.id),
+                "company_id": str(self.company.id),
+                "currency": "RMB",
+                "exchange_rate": Decimal("2000"),
+                "order_details": list(lines),
+            }
+        )
+
+    def _order(self, *lines):
+        po = self._draft(*lines)
+        self.service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.ORDERED})
+        return po
+
+    def _detail_id(self, po, variant):
+        return str(po.order_details.get(product_variant=variant).id)
+
+    def _change(self, po, qty, **data):
+        line = {"id": self._detail_id(po, self.variant), "ordered_qty": qty}
+        self.service.update_purchase_order(po, {"order_details": [line], **data})
+
+    def _receive(self, po, *quantities):
+        """Quantities are for self.variant, then self.other_variant."""
+        self.service.update_purchase_order(po, {"status": PurchaseOrder.POStatus.SHIPPED})
+        lines = [
+            {"id": self._detail_id(po, variant), "received_qty": qty}
+            for variant, qty in zip((self.variant, self.other_variant), quantities, strict=False)
+        ]
+        self.service.update_purchase_order(
+            po, {"status": PurchaseOrder.POStatus.DELIVERED, "order_details": lines}
+        )
+
+    def _incoming(self, variant):
+        """(incoming in this warehouse, incoming across warehouses)"""
+        stock = ProductVariantWarehouse.objects.filter(
+            product_variant=variant, warehouse=self.warehouse
+        ).first()
+        variant.refresh_from_db()
+        return (stock.incoming_qty if stock else 0, variant.total_incoming_qty)
+
+    def _pay(self, po, amount):
+        AccountsPayableService().record_payment(
+            po.payable, {"amount": Decimal(amount), "payment_date": date.today()}
+        )
+
+    def _payable(self, po):
+        payable = po.payable
+        payable.refresh_from_db()
+        return payable
+
+    def test_raised_total_reopens_a_paid_bill(self):
+        po = self._order(self._line(self.variant, 8))
+        self._change(po, 10)
+        self.assertEqual(self._payable(po).status, "UNPAID")
+        self._pay(po, "200000")
+
+        self._change(po, 12)
+
+        payable = self._payable(po)
+        self.assertEqual((payable.total_amount, payable.status), (Decimal("240000"), "PARTIAL"))
+        self.assertIn(payable, AccountsPayableService().get_outstanding(str(self.company.id)))
+
+    def test_unpaid_bill_with_a_zero_total_stays_unpaid(self):
+        # Regression guard: passes before the fix too.
+        po = self._order(self._line(self.variant, 10))
+
+        self._change(po, 0)
+
+        payable = self._payable(po)
+        self.assertEqual((payable.total_amount, payable.status), (Decimal("0"), "UNPAID"))
+
+    def test_total_lowered_to_or_below_the_paid_amount_marks_the_bill_paid(self):
+        for qty in (5, 4):
+            with self.subTest(qty=qty):
+                po = self._order(self._line(self.variant, 10))
+                self._pay(po, "100000")
+
+                self._change(po, qty)
+
+                self.assertEqual(self._payable(po).status, "PAID")
+
+    def test_raised_quantity_raises_incoming_and_records_the_difference(self):
+        po = self._order(self._line(self.variant, 10))
+
+        self._change(po, 12)
+
+        self.assertEqual(self._incoming(self.variant), (12, 12))
+        po.refresh_from_db()
+        self.assertTrue(
+            StockMovement.objects.filter(
+                reference_number=po.purchase_order_number,
+                movement_type=StockMovement.MovementType.PURCHASE,
+                quantity=2,
+                balance_before=10,
+                balance_after=12,
+            ).exists()
+        )
+
+    def test_lowered_quantity_lowers_incoming_and_receipt_clears_it(self):
+        po = self._order(self._line(self.variant, 12))
+
+        self._change(po, 7)
+
+        self.assertEqual(self._incoming(self.variant), (7, 7))
+        self._receive(po, 7)
+        self.assertEqual(self._incoming(self.variant), (0, 0))
+
+    def test_line_added_to_an_ordered_po_raises_incoming(self):
+        po = self._order(self._line(self.variant, 10))
+
+        self.service.update_purchase_order(
+            po,
+            {
+                "order_details": [
+                    {"id": self._detail_id(po, self.variant)},
+                    self._line(self.other_variant, 5),
+                ]
+            },
+        )
+
+        self.assertEqual(self._incoming(self.variant), (10, 10))
+        self.assertEqual(self._incoming(self.other_variant), (5, 5))
+        self._receive(po, 10, 5)
+        self.assertEqual(self._incoming(self.variant), (0, 0))
+        self.assertEqual(self._incoming(self.other_variant), (0, 0))
+
+    def test_line_removed_from_an_ordered_po_lowers_incoming(self):
+        po = self._order(self._line(self.variant, 10), self._line(self.other_variant, 5))
+
+        self.service.update_purchase_order(
+            po, {"order_details": [{"id": self._detail_id(po, self.variant)}]}
+        )
+
+        self.assertEqual(self._incoming(self.variant), (10, 10))
+        self.assertEqual(self._incoming(self.other_variant), (0, 0))
+        self._receive(po, 10)
+        self.assertEqual(self._incoming(self.variant), (0, 0))
+        self.assertEqual(self._incoming(self.other_variant), (0, 0))
+
+    def test_variant_assigned_to_a_blank_line_after_ordering_raises_incoming(self):
+        for order_status in (PurchaseOrder.POStatus.ORDERED, PurchaseOrder.POStatus.SHIPPED):
+            with self.subTest(status=order_status):
+                variant = ProductVariantFactory(product=self.product, company=self.company)
+                po = self._order(self._line(self.variant, 10))
+                if order_status == PurchaseOrder.POStatus.SHIPPED:
+                    self.service.update_purchase_order(po, {"status": order_status})
+                blank = PurchaseOrderDetailFactory(
+                    purchase_order=po, company=self.company, product_variant=None, ordered_qty=3
+                )
+
+                self.service.update_purchase_order(
+                    po,
+                    {
+                        "order_details": [
+                            {"id": self._detail_id(po, self.variant)},
+                            {"id": str(blank.id), "product_variant_id": str(variant.id)},
+                        ]
+                    },
+                )
+
+                self.assertEqual(self._incoming(variant), (3, 3))
+
+    def test_draft_edits_wait_for_ordering_and_the_ordering_save_counts_final_lines(self):
+        po = self._draft(self._line(self.variant, 10), self._line(self.other_variant, 5))
+        self.service.update_purchase_order(
+            po,
+            {
+                "order_details": [
+                    {"id": self._detail_id(po, self.variant), "ordered_qty": 12},
+                    {"id": self._detail_id(po, self.other_variant)},
+                ]
+            },
+        )
+        self.assertEqual(self._incoming(self.variant), (0, 0))
+        added = ProductVariantFactory(product=self.product, company=self.company)
+
+        self.service.update_purchase_order(
+            po,
+            {
+                "status": PurchaseOrder.POStatus.ORDERED,
+                "order_details": [
+                    {"id": self._detail_id(po, self.variant)},
+                    self._line(added, 4),
+                ],
+            },
+        )
+
+        self.assertEqual(self._incoming(self.variant), (12, 12))
+        self.assertEqual(self._incoming(self.other_variant), (0, 0))
+        self.assertEqual(self._incoming(added), (4, 4))
+
+    def test_quantity_changed_while_shipping_is_counted_once(self):
+        po = self._order(self._line(self.variant, 10))
+
+        self._change(po, 12, status=PurchaseOrder.POStatus.SHIPPED)
+
+        self.assertEqual(self._incoming(self.variant), (12, 12))
+
+    def test_receiving_a_changed_order_leaves_the_other_open_order_incoming(self):
+        po = self._order(self._line(self.variant, 10))
+        self._order(self._line(self.variant, 4))
+        self._change(po, 12)
+
+        self._receive(po, 12)
+
+        self.assertEqual(self._incoming(self.variant), (4, 4))
+
+    def test_quantity_change_leaves_another_warehouse_untouched(self):
+        other = ProductVariantWarehouseFactory(
+            product_variant=self.variant,
+            warehouse=WarehouseFactory(company=self.company),
+            company=self.company,
+            incoming_qty=8,
+        )
+        ProductVariant.objects.filter(pk=self.variant.pk).update(total_incoming_qty=8)
+        po = self._order(self._line(self.variant, 10))
+
+        self._change(po, 12)
+
+        other.refresh_from_db()
+        self.assertEqual(other.incoming_qty, 8)
+        self.assertEqual(self._incoming(self.variant), (12, 20))
+
+    def test_lowered_quantity_never_takes_incoming_below_zero(self):
+        po = self._order(self._line(self.variant, 10))
+        ProductVariantWarehouse.objects.filter(
+            product_variant=self.variant, warehouse=self.warehouse
+        ).update(incoming_qty=4)
+        ProductVariant.objects.filter(pk=self.variant.pk).update(total_incoming_qty=4)
+
+        self._change(po, 2)
+
+        self.assertEqual(self._incoming(self.variant), (0, 0))
+
+    def test_sourcing_import_on_an_ordered_po_raises_incoming(self):
+        po = self._order(self._line(self.variant, 10))
+        prefetched = PurchaseOrder.objects.prefetch_related("order_details").get(pk=po.pk)
+
+        SourcingProductService().import_and_add(
+            po=prefetched,
+            supplier_id=str(SupplierFactory(company=self.company).id),
+            rows=[
+                {
+                    "product_name": "Sync product",
+                    "variant_name": "Red",
+                    "variant_id": str(self.variant.id),
+                    "category_id": str(self.category.id),
+                    "unit_price": "10.000",
+                    "qty_suggested": 5,
+                }
+            ],
+        )
+
+        self.assertEqual(self._incoming(self.variant), (15, 15))
+        self.assertEqual(self._payable(po).total_amount, Decimal("300000"))
+
+    def test_resolved_sourcing_conflict_on_an_ordered_po_raises_incoming(self):
+        po = self._order(self._line(self.variant, 10))
+
+        result = SourcingProductService().resolve_sourcing_conflicts(
+            po=po,
+            resolutions=[
+                {
+                    "action": "add_to_existing",
+                    "product_id": str(self.product.pk),
+                    "row": {"variant_code": "SYNC-NEW", "unit_price": "10.000", "qty_suggested": 3},
+                }
+            ],
+        )
+
+        added = PurchaseOrderDetail.objects.get(pk=result["added"][0]["po_detail_id"])
+        self.assertEqual(self._incoming(added.product_variant), (3, 3))
+
+    def test_resolved_sourcing_conflict_with_a_bad_quantity_or_price_changes_nothing(self):
+        cases = (
+            ({"unit_price": "10.000", "qty_suggested": -1}, "Row 1: qty_suggested must be >= 0."),
+            ({"unit_price": "0", "qty_suggested": 3}, "Row 1: unit_price must be > 0."),
+        )
+        po = self._order(self._line(self.variant, 10))
+        for bad_row, message in cases:
+            with self.subTest(message=message):
+                resolutions = [
+                    {
+                        "action": "add_to_existing",
+                        "product_id": str(self.product.pk),
+                        "row": {"variant_code": code, **row},
+                    }
+                    for code, row in (
+                        ("SYNC-GOOD", {"unit_price": "10.000", "qty_suggested": 3}),
+                        ("SYNC-BAD", bad_row),
+                    )
+                ]
+
+                with self.assertRaisesMessage(ValidationError, message):
+                    SourcingProductService().resolve_sourcing_conflicts(
+                        po=po, resolutions=resolutions
+                    )
+
+                self.assertEqual(
+                    [(str(d.product_variant_id), d.ordered_qty) for d in po.order_details.all()],
+                    [(str(self.variant.pk), 10)],
+                )
+                self.assertEqual(self._incoming(self.variant), (10, 10))

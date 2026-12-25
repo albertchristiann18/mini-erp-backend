@@ -213,6 +213,10 @@ class AccountsPayableAPITest(APITestCase):
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"],
+            "Payment amount 1500000.00 exceeds remaining amount 1000000.00.",
+        )
 
 
 class AccountsReceivableAPITest(APITestCase):

@@ -59,6 +59,14 @@ def _payment_proof_digest(proof: UploadedFile) -> str:
     return digest
 
 
+def payable_status(payable: AccountsPayable) -> str:
+    if not payable.paid_amount:
+        return AccountsPayable.PaymentStatus.UNPAID
+    if payable.paid_amount >= payable.total_amount:
+        return AccountsPayable.PaymentStatus.PAID
+    return AccountsPayable.PaymentStatus.PARTIAL
+
+
 class AccountsPayableService:
     @transaction.atomic
     def create_payable_from_po(self, po: PurchaseOrder) -> AccountsPayable:
@@ -186,12 +194,7 @@ class AccountsPayableService:
         )
 
         payable.paid_amount += amount
-        if payable.paid_amount >= payable.total_amount:
-            payable.status = AccountsPayable.PaymentStatus.PAID
-        elif payable.paid_amount > 0:
-            payable.status = AccountsPayable.PaymentStatus.PARTIAL
-        else:
-            payable.status = AccountsPayable.PaymentStatus.UNPAID
+        payable.status = payable_status(payable)
         payable.save()
 
         return payment

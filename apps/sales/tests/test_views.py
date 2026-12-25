@@ -359,6 +359,24 @@ class SalesOrderAPITest(APITestCase):
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, 95)
 
+    def test_refused_confirm_returns_plain_error_text(self):
+        so = SalesOrderFactory(warehouse=self.warehouse, company=self.company)
+        SalesOrderItemFactory(
+            sales_order=so,
+            product_variant=self.product_variant,
+            company=self.company,
+            quantity=101,
+        )
+
+        response = self.client.post(f"/sales-orders/{so.id}/confirm/", format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"],
+            f"Insufficient stock for variant {self.product_variant.name}. "
+            "Available: 100, Required: 101.",
+        )
+
     def test_cancel_pending_order(self):
         so = SalesOrderFactory(warehouse=self.warehouse, company=self.company)
         SalesOrderItemFactory(

@@ -165,7 +165,7 @@ class PurchaseOrderAPITest(TestCase):
             format="json",
         )
         self.assertEqual(shipped.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("Cannot add items to a PO with status", shipped.data["error"])
+        self.assertEqual(shipped.data["error"], "Cannot add items to a PO with status SHIPPED.")
 
         response = self.client.post(url, {"resolutions": resolutions}, format="json")
 
