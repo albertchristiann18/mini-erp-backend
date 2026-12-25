@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from core.parsers.import_purchase_orders_parser import ParsedPoSheet
 from core.utils import round_money_to_int
@@ -93,10 +94,18 @@ class PurchaseOrderImportService:
 
         # Inline imports to avoid circular dependency at module load time
         from apps.catalog.selectors import check_purchase_variants
+        from apps.finance.services.period_service import day_start, lock_company_entities
         from apps.inventory.models import (
             ProductCogs,
             ProductVariantWarehouse,
             StockMovement,
+            StockValueEntry,
+        )
+        from apps.inventory.services.stock_value_service import (
+            LayerValue,
+            reversal_changes,
+            stock_change,
+            write_stock_values,
         )
         from apps.purchasing.models import (
             PurchaseOrder,
@@ -154,10 +163,22 @@ class PurchaseOrderImportService:
             company=company,
         ).delete()
 
-        ProductCogs.objects.filter(
+        # Entities before layers, as sales lock them.
+        lock_company_entities(company)
+        replaced_layers = ProductCogs.objects.filter(
             reference_number__in=all_po_numbers,
             warehouse=warehouse,
-        ).delete()
+        )
+        replaced_ids = [str(layer.pk) for layer in replaced_layers.select_for_update()]
+        # Before the details are deleted, so their SET_NULL also reaches the reversing rows.
+        write_stock_values(
+            company,
+            StockValueEntry.Cause.IMPORT_REVERSAL,
+            reversal_changes(
+                StockValueEntry.objects.filter(company=company, layer_id__in=replaced_ids)
+            ),
+        )
+        replaced_layers.delete()
 
         if existing_po_ids:
             PurchaseOrderDetail.objects.filter(purchase_order_id__in=existing_po_ids).delete()
@@ -308,6 +329,15 @@ class PurchaseOrderImportService:
         created_details = PurchaseOrderDetail.objects.bulk_create(details_to_create, batch_size=100)
         created_cogs = ProductCogs.objects.bulk_create(cogs_to_create, batch_size=100)
         created_movements = StockMovement.objects.bulk_create(movements_to_create, batch_size=100)
+
+        now = timezone.now()
+        receipts = []
+        for layer, detail in zip(created_cogs, created_details):
+            change = stock_change(layer, LayerValue(), day_start(layer.transaction_date, now))
+            # On the row only: the layer itself stays linked by PO number.
+            change.purchase_order_detail_id = str(detail.pk)
+            receipts.append(change)
+        write_stock_values(company, StockValueEntry.Cause.RECEIPT, receipts)
 
         # ------------------------------------------------------------------ #
         # Step 5: Update PO totals                                            #

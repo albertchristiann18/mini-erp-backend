@@ -118,9 +118,9 @@ def step_reset(stdout: Any) -> None:
             TRUNCATE TABLE
                 sales_salesreturnitem, sales_salesreturn,
                 sales_salesordercogsdetail, sales_salesorderitem, sales_salesorder,
-                inventory_productcogs,
+                inventory_productcogs, inventory_stockvalueentry,
                 finance_paymentrecord, finance_accountspayable,
-                finance_accountsreceivable, finance_cashtransaction,
+                finance_accountsreceivable,
                 purchasing_purchaseorderstatushistory,
                 purchasing_purchaseorderdetail, purchasing_purchaseorder,
                 po_number_counter,
@@ -128,7 +128,6 @@ def step_reset(stdout: Any) -> None:
                 inventory_productvariantwarehouse, master_productvariantmarketplace,
                 inventory_productsupplier,
                 inventory_productdimensionimage, master_productphoto,
-                purchasing_sourcingpoolitem, purchasing_sourcingpool,
                 master_productvariant, master_product,
                 inventory_supplier, master_category
             RESTART IDENTITY CASCADE

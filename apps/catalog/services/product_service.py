@@ -473,6 +473,8 @@ class ProductService:
             {
                 "id": str(product.id),
                 "name": product.name,
+                # Set by a DB trigger, so the instance is stale; use the re-read value.
+                "sku_code": sku_map[product_index_map[i]],
                 "variants": [
                     {
                         "id": str(v.id),

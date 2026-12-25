@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
+from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
 from apps.marketplace.models import MarketplaceConnection
@@ -83,6 +84,58 @@ class SalesImportResult:
 
 
 class SalesImportService:
+    @staticmethod
+    def _reverse_stock_values(company: "Company") -> None:
+        """Stock value rows for the reset of every layer to its original quantity."""
+        from apps.inventory.models import ProductCogs, StockValueEntry
+        from apps.inventory.services.stock_value_service import (
+            StockChange,
+            layer_value,
+            reversal_changes,
+            stock_change,
+            write_stock_values,
+        )
+
+        layers = list(ProductCogs.objects.select_for_update().filter(company=company))
+        entries = StockValueEntry.objects.filter(
+            company=company, layer_id__in=[str(layer.pk) for layer in layers]
+        )
+        changes = reversal_changes(
+            entries.filter(
+                cause__in=[
+                    StockValueEntry.Cause.SALE,
+                    StockValueEntry.Cause.CANCEL,
+                    StockValueEntry.Cause.RETURN,
+                    StockValueEntry.Cause.IMPORT_REVERSAL,
+                ]
+            )
+        )
+        undone: dict[str, list[StockChange]] = {}
+        for change in changes:
+            undone.setdefault(change.layer_id, []).append(change)
+        starts = {
+            entry.layer_id: entry
+            for entry in entries.filter(cause=StockValueEntry.Cause.STARTING_BALANCE)
+        }
+        now = timezone.now()
+        for layer in layers:
+            before = layer_value(layer)
+            layer.remaining_qty = layer.original_qty
+            start = starts.get(str(layer.pk))
+            # What the rows do not explain was used before the starting balance.
+            rest = stock_change(
+                layer,
+                before,
+                start.occurred_at if start else now,
+                floor_period=start.owner_period if start else "",
+            )
+            for change in undone.get(rest.layer_id, []):
+                rest.quantity -= change.quantity
+                rest.remaining_cost -= change.remaining_cost
+                rest.received_cost -= change.received_cost
+            changes.append(rest)
+        write_stock_values(company, StockValueEntry.Cause.IMPORT_REVERSAL, changes)
+
     @transaction.atomic
     def import_sales(
         self,
@@ -109,6 +162,7 @@ class SalesImportService:
         from django.db.models.functions import Coalesce
 
         from apps.catalog.models import ProductVariant
+        from apps.finance.services.period_service import lock_company_entities
         from apps.inventory.models import (
             ProductCogs,
             ProductVariantWarehouse,
@@ -144,6 +198,9 @@ class SalesImportService:
         # Step 1: Idempotency reset (ORM, no raw SQL)
         # ------------------------------------------------------------------
 
+        # Entities before order and layer rows, as the other sales paths lock them.
+        lock_company_entities(company)
+
         # Delete all sales data for this company (cascade covers SOI and CogsDetail)
         SalesOrder.objects.filter(company=company).delete()
 
@@ -159,6 +216,7 @@ class SalesImportService:
         ).delete()
 
         # Reset FIFO layers: remaining_qty = original_qty
+        self._reverse_stock_values(company)
         ProductCogs.objects.filter(company=company).update(remaining_qty=F("original_qty"))
 
         # Reset ProductVariantWarehouse: physical_qty from COGS sums, outgoing_qty=0

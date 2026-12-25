@@ -907,8 +907,8 @@ class PurchaseOrderService:
                     for decision in decisions
                     if decision.resolution == ReceiptResolution.SPREAD
                 }
-                adjustments = inventory_service.settle_po_goods_cost(po, targets)
                 assert closing_at is not None
+                adjustments = inventory_service.settle_po_goods_cost(po, targets, closing_at)
                 post_completion_entries(po, decisions, adjustments, closing_at)
             if receipts:
                 variant_ids = [str(item["product_variant_id"]) for item in receipts]

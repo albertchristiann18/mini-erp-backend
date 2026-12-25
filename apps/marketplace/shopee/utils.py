@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import time
@@ -26,7 +27,14 @@ def sign_public_api(partner_id: int, path: str, timestamp: int, partner_key: str
     return hmac.new(partner_key.encode(), base.encode(), hashlib.sha256).hexdigest()
 
 
-def verify_webhook_signature(partner_key: str, raw_body: bytes, shopee_signature: str) -> bool:
+def verify_webhook_signature(partner_key: str, url: str, raw_body: bytes, signature: str) -> bool:
     """Verify incoming webhook signature from Shopee."""
-    computed = hmac.new(partner_key.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(computed, shopee_signature)
+    if not partner_key or not signature:
+        return False
+    base = url.encode() + b"|" + raw_body
+    digest = hmac.new(partner_key.encode(), base, hashlib.sha256).digest()
+    received = signature.encode(errors="replace")
+    # Sources disagree on whether Shopee sends hex or base64, so accept both forms of the digest.
+    return hmac.compare_digest(received, digest.hex().encode()) or hmac.compare_digest(
+        received, base64.b64encode(digest)
+    )

@@ -6,8 +6,13 @@ from django.db import transaction
 from django.db.models import Case, F, Max, Q, QuerySet, Sum, When
 from rest_framework.exceptions import APIException, ValidationError
 
-from apps.finance.models import IntercompanyFifoPosting, PeriodClose, RecapTransaction
-from apps.finance.services.period_service import _shift, period_bounds, period_for
+from apps.finance.models import IntercompanyFifoPosting, RecapTransaction
+from apps.finance.services.period_service import (
+    entity_closes,
+    first_open_period,
+    period_bounds,
+    period_for,
+)
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.selectors import get_company_entity
 from apps.sales.models import SalesOrderItem
@@ -281,14 +286,6 @@ def intercompany_positions(
     }
 
 
-def _first_open_period(period: str, closed: set[str], opening: str) -> str:
-    while period in closed or period <= opening:
-        year, month = (int(part) for part in period.split("-"))
-        year, month = _shift(year, month, 1)
-        period = f"{year:04d}-{month:02d}"
-    return period
-
-
 @transaction.atomic
 def record_intercompany_fifo(
     item: SalesOrderItem, occurred_at: datetime | None, costs_by_owner: dict[object, Decimal]
@@ -334,15 +331,7 @@ def record_intercompany_fifo(
         }
     if not costs:
         return
-    closed: dict[str, set[str]] = {key: set() for key in entities}
-    openings: dict[str, str] = {key: "" for key in entities}
-    for entity_id, period, is_opening in PeriodClose.objects.filter(
-        company=company, business_entity__in=entities.values(), status=PeriodClose.Status.CLOSED
-    ).values_list("business_entity_id", "period", "is_opening"):
-        key = str(entity_id)
-        closed[key].add(period)
-        if is_opening:
-            openings[key] = period
+    closes = entity_closes(company, entities)
     initial_period = period_for(company, occurred_at)
     IntercompanyFifoPosting.objects.bulk_create(
         [
@@ -352,15 +341,13 @@ def record_intercompany_fifo(
                 seller=entities[seller_id],
                 sales_order_item_id=str(item.pk),
                 occurred_at=occurred_at,
-                owner_period=_first_open_period(
+                owner_period=first_open_period(
                     max(initial_period, original_periods.get(owner, ("", ""))[0]),
-                    closed[owner],
-                    openings[owner],
+                    closes[owner],
                 ),
-                seller_period=_first_open_period(
+                seller_period=first_open_period(
                     max(initial_period, original_periods.get(owner, ("", ""))[1]),
-                    closed[seller_id],
-                    openings[seller_id],
+                    closes[seller_id],
                 ),
                 amount=cost,
             )
