@@ -10,6 +10,7 @@ from apps.marketplace.tiktok.client import TikTokAPIError
 from apps.marketplace.tiktok.models import TikTokSyncLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory
 from apps.sales.models import SalesOrder
+from apps.sales.tests.factories import SalesOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
 
 
@@ -123,6 +124,24 @@ class TikTokOrderSyncTest(TestCase):
         self.assertIsNotNone(so1)
         self.assertIsNotNone(so2)
         self.assertEqual(SalesOrder.objects.filter(marketplace_order_id="TT_ORDER_DUP").count(), 1)
+
+    @patch("apps.marketplace.tiktok.order_sync.TikTokClient")
+    def test_order_known_only_by_its_number_is_reused(self, client_class: MagicMock) -> None:
+        existing = SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            marketplace_order_number="TT_NUMBER_ONLY",
+        )
+
+        from apps.marketplace.tiktok.order_sync import TikTokOrderSyncer
+
+        synced = TikTokOrderSyncer(self.shop).upsert_order(
+            {"order_id": "TT_NUMBER_ONLY", "status": "UNPAID"}
+        )
+
+        self.assertIsNotNone(synced)
+        self.assertEqual(SalesOrder.objects.get().pk, existing.pk)
 
     def assert_local_stock_unchanged(self) -> None:
         self.pvw.refresh_from_db()

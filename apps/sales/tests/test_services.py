@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.utils import timezone
 
@@ -1574,3 +1575,20 @@ class SalesImportServiceTest(TestCase):
         so = SalesOrder.objects.get(order_number="PKG-FIFO", company=self.company)
         expected_cogs = (5 * 40000) + (3 * 60000)
         self.assertEqual(so.total_cogs, expected_cogs)
+
+
+class SalesOrderNumberConstraintTest(TestCase):
+    def test_database_refuses_a_second_order_with_the_same_number_in_a_channel(self) -> None:
+        first = SalesOrderFactory(marketplace_order_number="DB-1")
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            SalesOrderFactory(company=first.company, marketplace_order_number="DB-1")
+
+        self.assertEqual(SalesOrder.objects.count(), 1)
+
+    def test_channel_holds_many_orders_without_a_number(self) -> None:
+        first = SalesOrderFactory()
+        second = SalesOrderFactory(company=first.company)
+
+        self.assertEqual(first.sales_channel, second.sales_channel)
+        self.assertEqual(SalesOrder.objects.filter(marketplace_order_number="").count(), 2)

@@ -58,6 +58,15 @@ class SalesOrder(DefaultModel):
     gross_profit = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     note = models.TextField(blank=True, default="")
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sales_channel", "marketplace_order_number"],
+                condition=~models.Q(marketplace_order_number=""),
+                name="unique_sales_order_number_per_channel",
+            )
+        ]
+
     def __str__(self) -> str:
         return self.order_number
 
