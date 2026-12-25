@@ -70,6 +70,13 @@ class ShopeeOrderUploadTest(APITestCase):
         data = BytesIO()
         workbook.save(data)
         moment = datetime(2026, 5, 10, 12, tzinfo=timezone.utc)
+        # The cancellation month is closed: a cancelled file row must still be accepted.
+        PeriodCloseFactory(
+            company=admin.company,
+            business_entity=channel.business_entity,
+            period="2026-05",
+            is_opening=False,
+        )
         for _ in range(2):
             with patch("django.utils.timezone.now", return_value=moment):
                 response = self.client.post(
@@ -88,6 +95,83 @@ class ShopeeOrderUploadTest(APITestCase):
         self.assertEqual(AccountsReceivable.objects.count(), 0)
         stock.refresh_from_db()
         self.assertEqual(stock.physical_qty, 10)
+
+    def test_pending_order_is_cancelled_by_upload_in_a_closed_month(self) -> None:
+        admin = UserProfileFactory(role="admin")
+        warehouse = WarehouseFactory(company=admin.company)
+        channel = MarketplaceConnectionFactory(company=admin.company, default_warehouse=warehouse)
+        product = ProductFactory(
+            company=admin.company,
+            category__company=admin.company,
+            business_entity=channel.business_entity,
+        )
+        variant = ProductVariantFactory(
+            product=product, company=admin.company, total_available_qty=10
+        )
+        ProductVariantWarehouseFactory(
+            company=admin.company, warehouse=warehouse, product_variant=variant, physical_qty=10
+        )
+        PeriodCloseFactory(
+            company=admin.company, business_entity=channel.business_entity, period="2025-12"
+        )
+        self.client.force_authenticate(user=admin.user)
+
+        def upload(order_status: str) -> SimpleUploadedFile:
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(
+                [
+                    "No. Pesanan",
+                    "Status Pesanan",
+                    "Waktu Pesanan Dibuat",
+                    "Waktu Pembayaran Dilakukan",
+                    "Waktu Pesanan Selesai",
+                    "SKU Induk",
+                    "Nomor Referensi SKU",
+                    "Jumlah",
+                    "Subtotal Pesanan",
+                    "Harga Setelah Diskon",
+                ]
+            )
+            sheet.append(
+                [
+                    "SYNTHETIC-PENDING-CANCEL",
+                    order_status,
+                    "2026-04-02 10:00",
+                    "-",
+                    "",
+                    "",
+                    variant.sku_variant_code,
+                    "2",
+                    "119.000",
+                    "59.500",
+                ]
+            )
+            data = BytesIO()
+            workbook.save(data)
+            return SimpleUploadedFile("orders.xlsx", data.getvalue())
+
+        moment = datetime(2026, 5, 10, 12, tzinfo=timezone.utc)
+        for order_status, expected in (
+            ("Belum Bayar", SalesOrder.OrderStatus.PENDING),
+            ("Batal", SalesOrder.OrderStatus.CANCELLED),
+        ):
+            with patch("django.utils.timezone.now", return_value=moment):
+                response = self.client.post(
+                    "/finance/uploads/shopee/pesanan/",
+                    {"channel": str(channel.id), "file": upload(order_status)},
+                    format="multipart",
+                )
+            self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(SalesOrder.objects.get().status, expected)
+            if expected == SalesOrder.OrderStatus.PENDING:
+                PeriodCloseFactory(
+                    company=admin.company,
+                    business_entity=channel.business_entity,
+                    period="2026-05",
+                    is_opening=False,
+                )
 
     def test_pending_order_is_booked_once_when_paid(self) -> None:
         admin = UserProfileFactory(role="admin")

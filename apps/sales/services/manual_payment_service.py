@@ -7,13 +7,18 @@ from rest_framework.exceptions import ValidationError
 from apps.finance.models import AccountsReceivable, RecapCategory, RecapTransaction
 from apps.finance.selectors import get_company_cash_account
 from apps.finance.services.accounts_payable_service import AccountsPayableService
-from apps.finance.services.period_service import COMPANY_TZ, assert_period_open
+from apps.finance.services.period_service import (
+    COMPANY_TZ,
+    assert_period_open,
+    lock_company_entities,
+)
 from apps.marketplace.models import BusinessEntity, MarketplaceConnection
 from apps.sales.models import SalesOrder, SalesReturn
 
 
 @transaction.atomic
 def record_manual_payment(order: SalesOrder, cash_account_id: str, paid_at: datetime) -> SalesOrder:
+    lock_company_entities(order.company)
     order = SalesOrder.objects.select_for_update().get(pk=order.pk, company=order.company)
     channel = order.sales_channel
     if (
