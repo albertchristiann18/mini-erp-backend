@@ -12,10 +12,11 @@ def filter_by_platform(orders: QuerySet[SalesOrder], platform: str) -> QuerySet[
 
 
 def sales_order_summary(orders: QuerySet[SalesOrder]) -> dict[str, Any]:
+    cancelled = Q(status=SalesOrder.OrderStatus.CANCELLED)
     totals = orders.aggregate(
         total_orders=Count("id"),
-        net_revenue=Sum("net_revenue"),
-        cancelled_orders=Count("id", filter=Q(status=SalesOrder.OrderStatus.CANCELLED)),
+        net_revenue=Sum("net_revenue", filter=~cancelled),
+        cancelled_orders=Count("id", filter=cancelled),
     )
     # order_by on the day keeps any earlier ordering out of GROUP BY
     days = orders.values(date=TruncDate("order_date")).annotate(count=Count("id")).order_by("date")

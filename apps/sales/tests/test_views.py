@@ -860,7 +860,7 @@ class SalesOrderSummaryTest(APITestCase):
             [{"date": "2026-03-02", "count": 2}, {"date": "2026-03-03", "count": 1}],
         )
 
-    def test_cancelled_order_counts_in_every_total(self):
+    def test_cancelled_order_is_counted_but_earns_no_net_revenue(self):
         self._order(status=SalesOrder.OrderStatus.CANCELLED, net_revenue=Decimal("1500"))
         self._order(net_revenue=Decimal("500"))
 
@@ -868,9 +868,18 @@ class SalesOrderSummaryTest(APITestCase):
             self._summary(),
             {
                 "total_orders": 2,
-                "net_revenue": "2000.00",
+                "net_revenue": "500.00",
                 "cancelled_orders": 1,
                 "daily_orders": [{"date": "2026-03-01", "count": 2}],
+            },
+        )
+        self.assertEqual(
+            self._summary(status="CANCELLED"),
+            {
+                "total_orders": 1,
+                "net_revenue": "0.00",
+                "cancelled_orders": 1,
+                "daily_orders": [{"date": "2026-03-01", "count": 1}],
             },
         )
 
