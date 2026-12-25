@@ -30,7 +30,7 @@ from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.selectors import get_company_channel
 from core.permissions import IsStaffOrReadOnly
 from core.selectors import get_or_not_found
-from core.utils import round_money_to_int
+from core.utils import active_unless_asked, round_money_to_int
 
 
 class InventoryBulkViewSet(viewsets.ViewSet):
@@ -226,7 +226,9 @@ class InventorySummaryView(APIView):
             .prefetch_related(
                 Prefetch(
                     "variants",
-                    queryset=InventoryService.active_variants_with_unit_cost(company)
+                    queryset=InventoryService.with_stock_cost(
+                        InventoryService.active_variants_with_unit_cost(company)
+                    )
                     .order_by("sku_variant_code")
                     .prefetch_related("warehouse_stocks"),
                     to_attr="active_variants",
@@ -251,7 +253,8 @@ class InventorySummaryView(APIView):
                 pvw_list = list(v.warehouse_stocks.all())
                 total_qty = sum(pvw.physical_qty for pvw in pvw_list)
                 warehouse_stocks = {str(pvw.warehouse_id): pvw.physical_qty for pvw in pvw_list}  # type: ignore[attr-defined]
-                total_cogs_stock += v.current_cogs * total_qty
+                unit_stock_cost, stock_cost_total = InventoryService.stock_cost(v)
+                total_cogs_stock += stock_cost_total
                 total_selling_price += v.base_price * total_qty
                 total_variants += 1
                 latest_layer_unit_cost: Decimal | None = getattr(v, "latest_layer_unit_cost")
@@ -264,6 +267,8 @@ class InventorySummaryView(APIView):
                         "total_qty": total_qty,
                         "warehouse_stocks": warehouse_stocks,
                         "current_cogs": round_money_to_int(v.current_cogs),
+                        "unit_stock_cost": format(unit_stock_cost, ".2f"),
+                        "stock_cost_total": format(stock_cost_total, ".2f"),
                         "latest_layer_unit_cost": (
                             format(latest_layer_unit_cost, ".2f")
                             if latest_layer_unit_cost is not None
@@ -370,4 +375,6 @@ class WarehouseViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:
             return Warehouse.objects.none()
-        return Warehouse.objects.filter(is_active=True, company=self.request.user.profile.company)
+        return active_unless_asked(
+            Warehouse.objects.filter(company=self.request.user.profile.company), self
+        )

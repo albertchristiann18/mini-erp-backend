@@ -74,12 +74,10 @@ class TikTokShopViewSet(viewsets.ModelViewSet):
     permission_classes = [IsStaffOrReadOnly]
 
     def get_queryset(self) -> QuerySet[TikTokShop]:
-        user = self.request.user
-        if user.is_authenticated:
-            profile = getattr(user, "profile", None)
-            if profile:
-                return TikTokShop.objects.filter(company=profile.company)
-        return TikTokShop.objects.all()
+        profile = getattr(self.request.user, "profile", None)
+        if not profile:
+            return TikTokShop.objects.none()
+        return TikTokShop.objects.filter(company=profile.company)
 
     @action(detail=True, methods=["post"], url_path="refresh-token")
     def refresh_token(self, request: Request, pk: str | None = None) -> Response:
@@ -99,17 +97,10 @@ class TikTokWebhookLogViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsStaffOrReadOnly]
 
     def get_queryset(self) -> QuerySet[TikTokWebhookLog]:
-        user = self.request.user
-        if user.is_authenticated:
-            profile = getattr(user, "profile", None)
-            if profile:
-                qs = TikTokWebhookLog.objects.filter(shop__company=profile.company).order_by(
-                    "-cdate"
-                )
-            else:
-                qs = TikTokWebhookLog.objects.all().order_by("-cdate")
-        else:
-            qs = TikTokWebhookLog.objects.all().order_by("-cdate")
+        profile = getattr(self.request.user, "profile", None)
+        if not profile:
+            return TikTokWebhookLog.objects.none()
+        qs = TikTokWebhookLog.objects.filter(shop__company=profile.company).order_by("-cdate")
         shop_id = self.request.query_params.get("shop_id")
         processed = self.request.query_params.get("processed")
         if shop_id:

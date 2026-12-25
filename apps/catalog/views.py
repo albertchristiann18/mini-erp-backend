@@ -39,6 +39,7 @@ from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
 from core.permissions import IsStaffOrReadOnly
 from core.private_media import local_file_response
+from core.utils import active_unless_asked
 
 
 def _prepare_uploaded_photo(upload: UploadedFile) -> None:
@@ -56,9 +57,8 @@ class CategoryViewSet(viewsets.ModelViewSet):
         serializer.save(company=self.request.user.profile.company)
 
     def get_queryset(self) -> QuerySet["Category"]:
-        qs = Category.objects.filter(
-            company=self.request.user.profile.company,
-            is_active=True,
+        qs = active_unless_asked(
+            Category.objects.filter(company=self.request.user.profile.company), self
         )
         search = self.request.query_params.get("search")
         if search:

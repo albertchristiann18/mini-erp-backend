@@ -14,6 +14,8 @@ from ulid.providers import DEFAULT
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import User
+    from django.db.models import QuerySet
+    from rest_framework.viewsets import GenericViewSet
 
 
 def generate_ulid() -> Any:
@@ -391,3 +393,12 @@ def compress_pdf_file(uploaded_file: Any, power: int = 3) -> ContentFile:
             os.remove(input_path)
         if os.path.exists(output_path):
             os.remove(output_path)
+
+
+def active_unless_asked(queryset: "QuerySet[Any]", view: "GenericViewSet") -> "QuerySet[Any]":
+    """Hide inactive rows from destroy, and from list unless ?include_inactive=true."""
+    include = view.request.query_params.get("include_inactive") == "true"
+    # destroy stays blocked: deleting a warehouse cascades to its stock and orders.
+    if view.action == "destroy" or (view.action == "list" and not include):
+        return queryset.filter(is_active=True)
+    return queryset

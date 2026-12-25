@@ -9,6 +9,7 @@ from django.utils import timezone
 from apps.finance.models import PurchaseOrderUpcomingEntry
 from apps.finance.report_selectors import sales_postings
 from apps.inventory.models import ProductCogs, StockMovement
+from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
@@ -140,13 +141,7 @@ def financial_position_stock(company: Company, entity: BusinessEntity) -> dict[s
     money = DecimalField(max_digits=28, decimal_places=2)
     layers = ProductCogs.objects.filter(company=company, buying_entity=entity)
     inventory = layers.filter(is_active=True).aggregate(
-        total=Sum(
-            Coalesce(
-                "remaining_cost",
-                ExpressionWrapper(F("cogs_amount") * F("remaining_qty"), output_field=money),
-                output_field=money,
-            )
-        )
+        total=Sum(InventoryService.inventory_cost_expression())
     )["total"] or Decimal("0")
     entries = (
         PurchaseOrderUpcomingEntry.objects.filter(

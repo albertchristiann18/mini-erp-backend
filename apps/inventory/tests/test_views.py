@@ -103,6 +103,35 @@ class CompanyScopedViewsTest(APITestCase):
         listing = self.client.get("/warehouse/")
         self.assertIn(response.data["id"], [w["id"] for w in listing.data["results"]])
 
+    def test_switched_off_warehouse_can_be_found_and_switched_on_again(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        off = WarehouseFactory(company=self.company_a, is_active=False)
+        foreign = WarehouseFactory(company=self.company_b, is_active=False)
+
+        active_only = self.client.get("/warehouse/").data["results"]
+        everything = self.client.get("/warehouse/?include_inactive=true").data["results"]
+        self.assertNotIn(str(off.id), [w["id"] for w in active_only])
+        self.assertIn(str(off.id), [w["id"] for w in everything])
+        self.assertNotIn(str(foreign.id), [w["id"] for w in everything])
+        self.assertEqual(
+            self.client.get(f"/warehouse/{foreign.id}/").status_code, status.HTTP_404_NOT_FOUND
+        )
+
+        response = self.client.patch(f"/warehouse/{off.id}/", {"is_active": True}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        off.refresh_from_db()
+        self.assertTrue(off.is_active)
+
+    def test_switched_off_warehouse_cannot_be_deleted(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        off = WarehouseFactory(company=self.company_a, is_active=False)
+
+        for query in ("", "?include_inactive=true"):
+            response = self.client.delete(f"/warehouse/{off.id}/{query}")
+            self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.assertTrue(Warehouse.objects.filter(pk=off.pk).exists())
+
     def test_new_warehouse_cannot_be_assigned_to_another_company(self) -> None:
         self.client.force_authenticate(user=self.user_a)
         payload = {"name": "Overflow Store", "is_active": True, "company": str(self.company_b.id)}
@@ -622,6 +651,83 @@ class InventorySummaryAPITest(APITestCase):
         summary = response.data["summary"]
         self.assertEqual(summary["total_cogs_stock"], 500000)
         self.assertEqual(summary["total_selling_price"], 1000000)
+
+    def test_received_stock_shows_cost_from_its_layers_not_current_cogs(self) -> None:
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=0,
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=variant, warehouse=self.warehouse, physical_qty=10
+        )
+        # A partly consumed layer is valued at its remaining_cost, not quantity x unit cost.
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("50000"),
+            remaining_qty=4,
+            remaining_cost=Decimal("200000.02"),
+        )
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("50000"),
+            remaining_qty=6,
+        )
+
+        response = self.client.get("/inventory-summary/")
+
+        row = response.data["products"][0]["variants"][0]
+        self.assertEqual(row["stock_cost_total"], "500000.02")
+        self.assertEqual(row["unit_stock_cost"], "50000.00")
+        self.assertEqual(response.data["summary"]["total_cogs_stock"], 500000)
+
+    def test_stock_added_through_adjustment_is_costed_from_its_layers(self) -> None:
+        BusinessEntityFactory(company=self.company)
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=0,
+        )
+        for qty, unit_cost in ((3, Decimal("40000")), (7, Decimal("50000"))):
+            InventoryService().adjust_stock_batch(
+                [
+                    {
+                        "warehouse_id": str(self.warehouse.pk),
+                        "variant_id": str(variant.pk),
+                        "type": "add",
+                        "qty": qty,
+                        "unit_cost": unit_cost,
+                    }
+                ],
+                company_id=str(self.company.pk),
+                costed=True,
+            )
+
+        response = self.client.get("/inventory-summary/")
+
+        row = response.data["products"][0]["variants"][0]
+        self.assertEqual(row["stock_cost_total"], "470000.00")
+        self.assertEqual(row["unit_stock_cost"], "47000.00")
+        self.assertEqual(response.data["summary"]["total_cogs_stock"], 470000)
+
+    def test_stock_without_layers_is_costed_at_current_cogs(self) -> None:
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=Decimal("1500.50"),
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=variant, warehouse=self.warehouse, physical_qty=4
+        )
+
+        row = self.client.get("/inventory-summary/").data["products"][0]["variants"][0]
+
+        self.assertEqual(row["stock_cost_total"], "6002.00")
+        self.assertEqual(row["unit_stock_cost"], "1500.50")
 
     def test_unauthenticated_returns_403(self):
         """Unauthenticated request returns 403."""

@@ -1156,13 +1156,11 @@ class PurchaseOrderService:
             )
 
     def _recalculate_item_prices(self, po: "PurchaseOrder") -> None:
-        """Recalculate all item base prices using the PO's current exchange_rate.
+        """Recalculate all item totals; base prices need the PO's exchange_rate.
 
         Called on create, on exchange_rate updates, and on DRAFT/ORDERED item edits.
         """
-        if not po.exchange_rate:
-            return
-        exchange_rate = Decimal(str(po.exchange_rate))
+        exchange_rate = Decimal(str(po.exchange_rate)) if po.exchange_rate else None
         details = list(po.order_details.all())
         to_update = []
         for detail in details:
@@ -1171,12 +1169,13 @@ class PurchaseOrderService:
             unit_price_foreign = Decimal(str(detail.unit_price_foreign))
             disc_foreign = Decimal(str(detail.discounted_unit_price_foreign or unit_price_foreign))
             ordered_qty = detail.ordered_qty or 0
-            detail.unit_price_base = Decimal(round(unit_price_foreign * exchange_rate))
-            detail.discounted_unit_price_base = Decimal(round(disc_foreign * exchange_rate))
             detail.total_price_foreign = unit_price_foreign * ordered_qty
             detail.discounted_total_price_foreign = disc_foreign * ordered_qty
-            detail.total_price_base = detail.unit_price_base * ordered_qty
-            detail.discounted_total_price_base = detail.discounted_unit_price_base * ordered_qty
+            if exchange_rate is not None:
+                detail.unit_price_base = Decimal(round(unit_price_foreign * exchange_rate))
+                detail.discounted_unit_price_base = Decimal(round(disc_foreign * exchange_rate))
+                detail.total_price_base = detail.unit_price_base * ordered_qty
+                detail.discounted_total_price_base = detail.discounted_unit_price_base * ordered_qty
             to_update.append(detail)
         if to_update:
             PurchaseOrderDetail.objects.bulk_update(

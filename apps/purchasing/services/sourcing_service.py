@@ -41,6 +41,17 @@ def generate_variant_suffix(
     return "-".join(parts)
 
 
+def _refused_preview(row: int, message: str) -> dict[str, list[dict]]:
+    """A file refused as a whole still returns every key the preview screen reads."""
+    return {
+        "valid": [],
+        "errors": [{"row": row, "message": message}],
+        "missing_colors": [],
+        "missing_product_names": [],
+        "dim_mismatches": [],
+    }
+
+
 class SourcingService:
     def build_template_workbook(self, company: Company) -> openpyxl.Workbook:
         wb = openpyxl.Workbook()
@@ -164,45 +175,27 @@ class SourcingService:
                 filename=io.BytesIO(file_bytes), read_only=True, data_only=True
             )
         except Exception:
-            return {
-                "valid": [],
-                "errors": [{"row": 0, "message": "File is not a valid Excel workbook (.xlsx)."}],
-            }
+            return _refused_preview(0, "File is not a valid Excel workbook (.xlsx).")
 
         if "Items" not in wb.sheetnames:
-            return {
-                "valid": [],
-                "errors": [{"row": 0, "message": "Sheet named 'Items' not found."}],
-            }
+            return _refused_preview(0, "Sheet named 'Items' not found.")
 
         ws = wb["Items"]
         rows = list(ws.iter_rows(values_only=True))
         MAX_ROWS = 5000
         if len(rows) > MAX_ROWS + 1:
-            return {
-                "valid": [],
-                "errors": [
-                    {
-                        "row": 0,
-                        "message": f"File exceeds the {MAX_ROWS}-row limit. Split into smaller files.",
-                    }
-                ],
-            }
+            return _refused_preview(
+                0, f"File exceeds the {MAX_ROWS}-row limit. Split into smaller files."
+            )
         if not rows:
-            return {"valid": [], "errors": [{"row": 0, "message": "Items sheet is empty."}]}
+            return _refused_preview(0, "Items sheet is empty.")
 
         header_row = [str(h).strip().lower() if h is not None else "" for h in rows[0]]
         missing_required = REQUIRED_COLUMNS - set(header_row)
         if missing_required:
-            return {
-                "valid": [],
-                "errors": [
-                    {
-                        "row": 1,
-                        "message": f"Missing required columns: {', '.join(sorted(missing_required))}",
-                    }
-                ],
-            }
+            return _refused_preview(
+                1, f"Missing required columns: {', '.join(sorted(missing_required))}"
+            )
 
         col_index: dict[str, int] = {col: header_row.index(col) for col in header_row if col}
 

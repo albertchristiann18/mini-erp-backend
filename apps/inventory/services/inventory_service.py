@@ -7,7 +7,20 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Case, Count, F, OuterRef, Prefetch, Q, QuerySet, Subquery, Sum, When
+from django.db.models import (
+    Case,
+    Count,
+    DecimalField,
+    ExpressionWrapper,
+    F,
+    OuterRef,
+    Prefetch,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+    When,
+)
 from django.db.models.functions import Abs, Coalesce
 from django.utils import timezone
 from django_ulid.models import ULIDField
@@ -593,6 +606,60 @@ class InventoryService:
         return ProductVariant.objects.filter(is_active=True, company=company).annotate(
             latest_layer_unit_cost=Subquery(latest_layer.values("cogs_amount")[:1])
         )
+
+    @staticmethod
+    def inventory_cost_expression() -> Coalesce:
+        """SQL form of ProductCogs.inventory_cost, for aggregates."""
+        money: DecimalField = DecimalField(max_digits=28, decimal_places=2)
+        return Coalesce(
+            "remaining_cost",
+            ExpressionWrapper(F("cogs_amount") * F("remaining_qty"), output_field=money),
+            output_field=money,
+        )
+
+    @staticmethod
+    def with_stock_cost(variants: QuerySet[ProductVariant]) -> QuerySet[ProductVariant]:
+        """Annotate what stock_cost() needs, so a list of variants costs one query."""
+        layers = (
+            ProductCogs.objects.filter(
+                product_variant_id=OuterRef("pk"),
+                company_id=OuterRef("company_id"),
+                warehouse__company_id=OuterRef("company_id"),
+                is_active=True,
+                remaining_qty__gt=0,
+            )
+            .order_by()
+            .values("product_variant_id")
+        )
+        stocks = (
+            ProductVariantWarehouse.objects.filter(product_variant_id=OuterRef("pk"))
+            .order_by()
+            .values("product_variant_id")
+        )
+        return variants.annotate(
+            layer_cost=Subquery(
+                layers.annotate(total=Sum(InventoryService.inventory_cost_expression())).values(
+                    "total"
+                )
+            ),
+            layer_qty=Subquery(layers.annotate(total=Sum("remaining_qty")).values("total")),
+            stock_qty=Subquery(stocks.annotate(total=Sum("physical_qty")).values("total")),
+        )
+
+    @staticmethod
+    def stock_cost(variant: ProductVariant) -> tuple[Decimal, Decimal]:
+        """(unit cost, total cost) of the variant's stock, from its remaining FIFO layers.
+
+        Without remaining layers, falls back to current_cogs.
+        The variant must come from with_stock_cost().
+        """
+        layer_qty: int | None = getattr(variant, "layer_qty")
+        if layer_qty:
+            total: Decimal = getattr(variant, "layer_cost")
+            unit = (total / layer_qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            return unit, total
+        stock_qty: int = getattr(variant, "stock_qty") or 0
+        return variant.current_cogs, variant.current_cogs * stock_qty
 
     def _create_missing_stock_records(
         self, updates: list[dict], *, company_id: str, warehouse_id: str
