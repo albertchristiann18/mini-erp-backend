@@ -1,6 +1,9 @@
+import hashlib
+import hmac
 import json
 from unittest.mock import MagicMock, patch
 
+from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
@@ -9,11 +12,70 @@ from apps.marketplace.tiktok.tests.factories import TikTokShopFactory, TikTokWeb
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
+def _sign(app_key: str, app_secret: str, body: bytes) -> str:
+    return hmac.new(app_secret.encode(), app_key.encode() + body, hashlib.sha256).hexdigest()
+
+
 class TikTokWebhookAPITest(APITestCase):
     def setUp(self):
         self.client = APIClient()
         self.company = CompanyFactory()
         self.shop = TikTokShopFactory(company=self.company)
+
+    def _post(self, body: bytes, signature: str | None = None) -> HttpResponse:
+        headers = {} if signature is None else {"HTTP_AUTHORIZATION": signature}
+        return self.client.generic(
+            "POST", "/tiktok/webhook/", body, content_type="application/json", **headers
+        )
+
+    def _body(self, **payload: object) -> bytes:
+        return json.dumps({"type": "authorization.removed", **payload}).encode()
+
+    def _assert_refused(self, body: bytes, signature: str | None) -> None:
+        with patch("apps.marketplace.tiktok.views.WebhookProcessor") as processor:
+            response = self._post(body, signature)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"error": "invalid signature"})
+        self.assertEqual(TikTokWebhookLog.objects.count(), 0)
+        processor.assert_not_called()
+
+    def test_webhook_refuses_bad_signature(self):
+        body = self._body(shop_id=self.shop.shop_id)
+        for signature in (None, "", "wrong", "s\u00efgn\u00e9"):
+            with self.subTest(signature=signature):
+                self._assert_refused(body, signature)
+
+    def test_refused_authorization_removed_leaves_shop_active(self):
+        response = self._post(self._body(shop_id=self.shop.shop_id), "wrong")
+        self.assertEqual(response.status_code, 401)
+        self.shop.refresh_from_db()
+        self.assertTrue(self.shop.is_active)
+
+    def test_webhook_refuses_unusable_shop(self):
+        inactive = TikTokShopFactory(company=self.company, is_active=False)
+        payloads = [{"shop_id": "unknown"}, {"shop_id": inactive.shop_id}, {}]
+        payloads += [{"shop_id": value} for value in ([1], {"a": 1}, "abc", True, "\x00", "\ud800")]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                body = self._body(**payload)
+                self._assert_refused(body, _sign(self.shop.app_key, self.shop.app_secret, body))
+
+    def test_webhook_refuses_empty_credentials(self):
+        for field in ("app_key", "app_secret"):
+            with self.subTest(field=field):
+                shop = TikTokShopFactory(company=self.company, **{field: ""})
+                body = self._body(shop_id=shop.shop_id)
+                self._assert_refused(body, _sign(shop.app_key, shop.app_secret, body))
+
+    def test_webhook_rejects_non_object_body(self):
+        for body in (b"[1]", b'{"a": "\xff"}', '{"a": 1}'.encode("utf-16")):
+            with self.subTest(body=body):
+                with patch("apps.marketplace.tiktok.views.WebhookProcessor") as processor:
+                    response = self._post(body)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {"error": "invalid json"})
+                processor.assert_not_called()
+                self.assertEqual(TikTokWebhookLog.objects.count(), 0)
 
     def test_webhook_receives_order_event(self):
         payload = {
@@ -22,11 +84,8 @@ class TikTokWebhookAPITest(APITestCase):
             "order_id": "TT_ORDER_001",
             "status": "AWAITING_SHIPMENT",
         }
-        response = self.client.post(
-            "/tiktok/webhook/",
-            data=json.dumps(payload),
-            content_type="application/json",
-        )
+        body = json.dumps(payload).encode()
+        response = self._post(body, _sign(self.shop.app_key, self.shop.app_secret, body))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(TikTokWebhookLog.objects.count(), 1)
         log = TikTokWebhookLog.objects.first()
