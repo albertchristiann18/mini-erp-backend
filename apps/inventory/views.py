@@ -15,12 +15,14 @@ from rest_framework.views import APIView
 from apps.catalog.models import Product, ProductPhoto, ProductVariant
 from apps.catalog.photos import catalog_photo_url
 from apps.catalog.services.product_service import PhotoSource
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
     StockMovement,
     Warehouse,
 )
 from apps.inventory.serializers import (
     CostedStockAdjustmentSerializer,
+    PlainStockAdjustmentSerializer,
     StockClosingQuerySerializer,
     StockMovementSerializer,
     WarehouseSerializer,
@@ -29,7 +31,7 @@ from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.selectors import get_company_channel
 from core.permissions import IsStaffOrReadOnly
 from core.selectors import get_or_not_found
-from core.utils import round_money_to_int
+from core.utils import active_unless_asked, round_money_to_int
 
 
 class InventoryBulkViewSet(viewsets.ViewSet):
@@ -40,7 +42,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         updates = request.data
         if not isinstance(updates, list):
             return Response({"error": "Expected JSON array"}, status=400)
-        return self._adjust_stock_batch(request, updates)
+        return self._adjust_plain_stock_batch(request, updates)
 
     @action(detail=False, methods=["post"], url_path="adjust")
     def adjust(self, request: Request) -> Response:
@@ -60,17 +62,15 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         if adj_type not in ("add", "min", "set"):
             return Response({"error": "type must be add, min, or set"}, status=400)
 
-        return self._adjust_stock_batch(
-            request,
-            [
-                {
-                    "variant_id": variant_id,
-                    "warehouse_id": warehouse_id,
-                    "qty": qty,
-                    "type": adj_type,
-                }
-            ],
-        )
+        update = {
+            "variant_id": variant_id,
+            "warehouse_id": warehouse_id,
+            "qty": qty,
+            "type": adj_type,
+        }
+        if "occurred_at" in request.data:
+            update["occurred_at"] = request.data["occurred_at"]
+        return self._adjust_plain_stock_batch(request, [update])
 
     @action(detail=False, methods=["post"], url_path="adjust-costed")
     def adjust_costed(self, request: Request) -> Response:
@@ -79,6 +79,13 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         )
         serializer.is_valid(raise_exception=True)
         return self._adjust_stock_batch(request, serializer.validated_data, costed=True)
+
+    def _adjust_plain_stock_batch(
+        self, request: Request, updates: list[dict[str, Any]]
+    ) -> Response:
+        serializer = PlainStockAdjustmentSerializer(data=updates, many=True)
+        serializer.is_valid(raise_exception=True)
+        return self._adjust_stock_batch(request, serializer.validated_data)
 
     def _adjust_stock_batch(
         self, request: Request, updates: list[dict[str, Any]], *, costed: bool = False
@@ -193,13 +200,17 @@ class AvgSalesView(APIView):
         from apps.inventory.services.inventory_service import InventoryService
 
         service = InventoryService()
-        results = service.get_avg_sales_per_day(variant_ids=variant_ids, days=days)
+        results = service.get_avg_sales_per_day(
+            variant_ids=variant_ids,
+            days=days,
+            company_id=str(request.user.profile.company_id),
+        )
 
         from datetime import timedelta
 
         from django.utils import timezone
 
-        date_from = (timezone.now().date() - timedelta(days=days)).isoformat()
+        date_from = (timezone.localdate(timezone=COMPANY_TZ) - timedelta(days=days)).isoformat()
 
         return Response(
             {
@@ -226,7 +237,9 @@ class InventorySummaryView(APIView):
             .prefetch_related(
                 Prefetch(
                     "variants",
-                    queryset=InventoryService.active_variants_with_unit_cost(company)
+                    queryset=InventoryService.with_stock_cost(
+                        InventoryService.active_variants_with_unit_cost(company)
+                    )
                     .order_by("sku_variant_code")
                     .prefetch_related("warehouse_stocks"),
                     to_attr="active_variants",
@@ -251,7 +264,8 @@ class InventorySummaryView(APIView):
                 pvw_list = list(v.warehouse_stocks.all())
                 total_qty = sum(pvw.physical_qty for pvw in pvw_list)
                 warehouse_stocks = {str(pvw.warehouse_id): pvw.physical_qty for pvw in pvw_list}  # type: ignore[attr-defined]
-                total_cogs_stock += v.current_cogs * total_qty
+                unit_stock_cost, stock_cost_total = InventoryService.stock_cost(v)
+                total_cogs_stock += stock_cost_total
                 total_selling_price += v.base_price * total_qty
                 total_variants += 1
                 latest_layer_unit_cost: Decimal | None = getattr(v, "latest_layer_unit_cost")
@@ -264,6 +278,8 @@ class InventorySummaryView(APIView):
                         "total_qty": total_qty,
                         "warehouse_stocks": warehouse_stocks,
                         "current_cogs": round_money_to_int(v.current_cogs),
+                        "unit_stock_cost": format(unit_stock_cost, ".2f"),
+                        "stock_cost_total": format(stock_cost_total, ".2f"),
                         "latest_layer_unit_cost": (
                             format(latest_layer_unit_cost, ".2f")
                             if latest_layer_unit_cost is not None
@@ -370,4 +386,6 @@ class WarehouseViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:
             return Warehouse.objects.none()
-        return Warehouse.objects.filter(is_active=True, company=self.request.user.profile.company)
+        return active_unless_asked(
+            Warehouse.objects.filter(company=self.request.user.profile.company), self
+        )

@@ -17,6 +17,7 @@ from rest_framework.views import APIView
 
 from apps.finance.models import PurchaseOrderFinanceAction
 from apps.finance.serializers import (
+    OccurredAtSerializer,
     PurchaseOrderAmountSerializer,
     PurchaseOrderCashSerializer,
     PurchaseOrderRefundSerializer,
@@ -238,6 +239,9 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
                 )
                 choices.is_valid(raise_exception=True)
                 data["short_receipts"] = choices.validated_data
+            dated = OccurredAtSerializer(data=request.data)
+            dated.is_valid(raise_exception=True)
+            data.update(dated.validated_data)
             po = service.update_purchase_order(po, data, changed_by=request.user)
             return Response(PurchaseOrderReadSerializer(po).data, status=status.HTTP_200_OK)
         except ValidationError as e:
@@ -484,12 +488,18 @@ class ReplenishmentView(APIView):
 
         # Avg sales (7d + 30d)
         svc = InventoryService()
-        avg7 = svc.get_avg_sales_per_day(variant_ids=all_ids, days=7)
-        avg30 = svc.get_avg_sales_per_day(variant_ids=all_ids, days=30)
+        avg7 = svc.get_avg_sales_per_day(
+            variant_ids=all_ids, days=7, company_id=str(request.user.profile.company_id)
+        )
+        avg30 = svc.get_avg_sales_per_day(
+            variant_ids=all_ids, days=30, company_id=str(request.user.profile.company_id)
+        )
 
         avg7_map = {r["variant_id"]: r["avg_sales_per_day"] for r in avg7}
         avg30_map = {r["variant_id"]: r["avg_sales_per_day"] for r in avg30}
-        avg14 = svc.get_avg_sales_per_day(variant_ids=all_ids, days=14)
+        avg14 = svc.get_avg_sales_per_day(
+            variant_ids=all_ids, days=14, company_id=str(request.user.profile.company_id)
+        )
         avg14_map = {r["variant_id"]: r["avg_sales_per_day"] for r in avg14}
 
         # Variant metadata

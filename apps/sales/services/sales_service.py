@@ -12,8 +12,14 @@ from rest_framework.exceptions import APIException
 
 from apps.catalog.models import Product, ProductVariant
 from apps.catalog.selectors import mirror_variants, refuse_mirror_variants
+from apps.finance.services.period_service import (
+    action_time,
+    assert_period_open,
+    assert_periods_open,
+    lock_company_entities,
+)
 from apps.inventory.models import ProductVariantWarehouse, StockMovement, Warehouse
-from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.models import BusinessEntity, MarketplaceConnection
 from apps.sales.models import (
     SalesOrder,
     SalesOrderCogsDetail,
@@ -33,6 +39,20 @@ def business_entity_ids_by_variant(
         id__in=list(variant_ids), company_id=company_id
     ).values_list("id", "product__business_entity_id")
     return {str(v): str(e) if e else None for v, e in rows}
+
+
+def _action_moment(
+    company: Company,
+    occurred_at: datetime | None,
+    seller_ids: Iterable[object],
+    confirmed_date: datetime | None = None,
+) -> datetime:
+    """Date of a confirm, cancel or return (default now), checked against the sellers' months."""
+    moment = action_time(occurred_at, timezone.now())
+    if confirmed_date and moment < confirmed_date:
+        raise ValidationError("Date cannot be before the order was confirmed.")
+    assert_periods_open(company, seller_ids, moment)
+    return moment
 
 
 class DuplicateOrderNumber(APIException):
@@ -230,16 +250,18 @@ class SalesOrderService:
     @transaction.atomic
     def update_sales_order(self, so: SalesOrder, data: dict) -> SalesOrder:
         """Update SO fields. If status changes, validate transition and call appropriate handler."""
-        so = SalesOrder.objects.select_for_update().get(pk=so.pk)
         new_status = data.get("status")
+        if new_status in (SalesOrder.OrderStatus.CONFIRMED, SalesOrder.OrderStatus.CANCELLED):
+            lock_company_entities(so.company)  # must precede the order lock
+        so = SalesOrder.objects.select_for_update().get(pk=so.pk)
 
         if new_status and new_status != so.status:
             self._validate_transition(so.status, new_status)
 
             if new_status == SalesOrder.OrderStatus.CONFIRMED:
-                return self.confirm_order(so)
+                return self.confirm_order_at(so)
             elif new_status == SalesOrder.OrderStatus.CANCELLED:
-                return self.cancel_order(so)
+                return self.cancel_order_at(so)
             elif new_status == SalesOrder.OrderStatus.SHIPPING:
                 so.status = SalesOrder.OrderStatus.SHIPPING
                 so.shipped_date = data.get("shipped_date") or timezone.now()
@@ -288,6 +310,27 @@ class SalesOrderService:
                     f"Allowed transitions: {', '.join(allowed) if allowed else 'none'}"
                 }
             )
+
+    @transaction.atomic
+    def confirm_order_at(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:
+        """User-facing confirm: validates the date and the sellers' months."""
+        so = self._lock_for_action(so, SalesOrder.OrderStatus.CONFIRMED)
+        sellers = so.items.values_list("business_entity_id", flat=True)
+        return self.confirm_order(so, _action_moment(so.company, occurred_at, sellers))
+
+    @transaction.atomic
+    def cancel_order_at(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:
+        """User-facing cancel: validates the date and the sellers' months."""
+        so = self._lock_for_action(so, SalesOrder.OrderStatus.CANCELLED)
+        sellers = so.items.values_list("business_entity_id", flat=True)
+        moment = _action_moment(so.company, occurred_at, sellers, so.confirmed_date)
+        return self.cancel_order(so, moment)
+
+    def _lock_for_action(self, so: SalesOrder, new_status: str) -> SalesOrder:
+        lock_company_entities(so.company)
+        so = SalesOrder.objects.select_for_update().get(pk=so.pk)
+        self._validate_transition(so.status, new_status)
+        return so
 
     @transaction.atomic
     def confirm_order(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:
@@ -358,6 +401,7 @@ class SalesOrderService:
                 balance_after=variant.total_available_qty,
                 reference_number=so.order_number,
                 note=f"Sales order {so.order_number} confirmed",
+                occurred_at=occurred_at,
             )
 
         so.status = SalesOrder.OrderStatus.CONFIRMED
@@ -427,6 +471,7 @@ class SalesOrderService:
                     balance_after=variant.total_available_qty,
                     reference_number=so.order_number,
                     note=f"Sales order {so.order_number} cancelled - stock restored",
+                    occurred_at=occurred_at,
                 )
 
         so.status = SalesOrder.OrderStatus.CANCELLED
@@ -472,9 +517,6 @@ class SalesOrderService:
 class SalesReturnService:
     @transaction.atomic
     def correct_refund_date(self, sales_return: SalesReturn, refund_date: datetime) -> SalesReturn:
-        from apps.finance.services.period_service import assert_period_open
-        from apps.marketplace.models import BusinessEntity
-
         sales_return = SalesReturn.objects.select_related(
             "sales_order__sales_channel__business_entity"
         ).get(pk=sales_return.pk)
@@ -565,30 +607,14 @@ class SalesReturnService:
         return sales_return
 
     @transaction.atomic
-    def receive_return(self, sales_return: SalesReturn) -> SalesReturn:
+    def receive_return(
+        self, sales_return: SalesReturn, occurred_at: datetime | None = None
+    ) -> SalesReturn:
         """
         → RECEIVED
         Restores stock, partially reverses COGS, creates stock movements.
         """
-        sales_return = SalesReturn.objects.select_related("sales_order__sales_channel").get(
-            pk=sales_return.pk
-        )
-        entity = None
-        if sales_return.refund_date is not None:
-            from apps.marketplace.models import BusinessEntity
-
-            entity_ids = set(
-                sales_return.items.values_list("sales_order_item__business_entity_id", flat=True)
-            )
-            if len(entity_ids) != 1 or None in entity_ids:
-                raise ValidationError("Imported return item has no valid business entity.")
-            entity = (
-                BusinessEntity.objects.select_for_update()
-                .filter(pk=next(iter(entity_ids)), company=sales_return.company)
-                .first()
-            )
-            if entity is None:
-                raise ValidationError("Imported return item has no valid business entity.")
+        lock_company_entities(sales_return.company)
         sales_return = SalesReturn.objects.select_for_update().get(pk=sales_return.pk)
         if sales_return.status == SalesReturn.ReturnStatus.RECEIVED:
             raise ValidationError("This return has already been received.")
@@ -597,12 +623,7 @@ class SalesReturnService:
                 f"Return must be APPROVED before receiving. Current status: {sales_return.status}"
             )
 
-        sales_return.status = SalesReturn.ReturnStatus.RECEIVED
-        sales_return.return_date = timezone.now()
-
-        cogs_service = CogsConsumptionService()
         so = sales_return.sales_order
-
         return_items = list(
             sales_return.items.select_related(
                 "company",
@@ -613,21 +634,38 @@ class SalesReturnService:
             ).all()
         )
 
-        if sales_return.refund_date is not None:
-            from apps.finance.services.period_service import assert_period_open
-            from apps.sales.models import SalesOrderCogsDetail
+        seller_ids = {
+            item.sales_order_item.business_entity.pk
+            if item.sales_order_item.business_entity
+            else None
+            for item in return_items
+        }
+        sales_return.status = SalesReturn.ReturnStatus.RECEIVED
+        sales_return.return_date = _action_moment(
+            sales_return.company,
+            occurred_at,
+            seller_ids,
+            so.confirmed_date,
+        )
 
-            if entity is None:
-                raise ValidationError("Imported return changed while receiving; retry.")
-            if not return_items or any(
+        cogs_service = CogsConsumptionService()
+
+        if sales_return.refund_date is not None:
+            if len(seller_ids) != 1 or None in seller_ids:
+                raise ValidationError("Imported return item has no valid business entity.")
+            if not BusinessEntity.objects.filter(
+                pk__in=seller_ids, company=sales_return.company
+            ).exists():
+                raise ValidationError("Imported return item has no valid business entity.")
+            if any(
                 item.company != sales_return.company
                 or item.sales_order_item.company != sales_return.company
                 or item.sales_order_item.sales_order != so
-                or item.sales_order_item.business_entity != entity
                 for item in return_items
             ):
-                raise ValidationError("Imported return item has a different business entity.")
-            assert_period_open(entity, sales_return.return_date)
+                raise ValidationError(
+                    "Imported return item belongs to a different company or order."
+                )
             consumed = dict(
                 SalesOrderCogsDetail.objects.filter(
                     sales_order_item_id__in=[item.sales_order_item.pk for item in return_items]
@@ -675,6 +713,7 @@ class SalesReturnService:
                 balance_after=variant.total_available_qty,
                 reference_number=so.order_number,
                 note=f"Sales return {sales_return.return_number} received",
+                occurred_at=sales_return.return_date,
             )
 
         sales_return.save(update_fields=["status", "return_date", "udate"])

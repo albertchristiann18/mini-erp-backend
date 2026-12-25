@@ -6,7 +6,7 @@ from rest_framework.test import APIClient, APITestCase
 
 from apps.marketplace.tiktok.models import TikTokWebhookLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory, TikTokWebhookLogFactory
-from core.factories import CompanyFactory
+from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
 class TikTokWebhookAPITest(APITestCase):
@@ -47,6 +47,7 @@ class TikTokShopAPITest(APITestCase):
         self.client = APIClient()
         self.company = CompanyFactory()
         self.shop = TikTokShopFactory(company=self.company)
+        self.client.force_authenticate(user=UserProfileFactory(company=self.company).user)
 
     def test_tiktok_shop_api_list(self):
         response = self.client.get("/tiktok/shops/")
@@ -63,6 +64,7 @@ class TikTokRefreshTokenTest(APITestCase):
         self.client = APIClient()
         self.company = CompanyFactory()
         self.shop = TikTokShopFactory(company=self.company)
+        self.client.force_authenticate(user=UserProfileFactory(company=self.company).user)
 
     @patch("requests.post")
     def test_refresh_token_action(self, mock_post):
@@ -84,3 +86,26 @@ class TikTokRefreshTokenTest(APITestCase):
         self.shop.refresh_from_db()
         self.assertEqual(self.shop.access_token, "new_access_token")
         self.assertEqual(self.shop.refresh_token, "new_refresh_token")
+
+
+class TikTokCompanyScopeTest(APITestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.shop = TikTokShopFactory(company=self.company)
+
+    def test_tiktok_shop_reply_has_no_access_token(self) -> None:
+        self.client.force_authenticate(user=UserProfileFactory(company=self.company).user)
+
+        listed = self.client.get("/tiktok/shops/").data["results"]
+        detail = self.client.get(f"/tiktok/shops/{self.shop.id}/").data
+
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("access_token", listed[0])
+        self.assertNotIn("access_token", detail)
+
+    def test_user_without_profile_sees_no_tiktok_shops_or_logs(self) -> None:
+        TikTokWebhookLogFactory(shop=self.shop)
+        self.client.force_authenticate(user=UserFactory(is_superuser=True, is_staff=True))
+
+        for url in ("/tiktok/shops/", "/tiktok/webhook-logs/"):
+            self.assertEqual(self.client.get(url).data["results"], [], url)

@@ -1,12 +1,15 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from itertools import chain, repeat
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
 
+from apps.catalog.models import ProductVariant
 from apps.catalog.tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
     MAX_STOCK_QUANTITY,
     ProductCogs,
@@ -32,7 +35,9 @@ class StockClosingReportTest(TestCase):
         warehouse_a, warehouse_b, quiet_warehouse, later_warehouse = WarehouseFactory.create_batch(
             4, company=company
         )
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 4, 30, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 4, 30, tzinfo=COMPANY_TZ)
+        ):
             for warehouse, physical_qty in (
                 (warehouse_a, 18),
                 (warehouse_b, 22),
@@ -47,7 +52,9 @@ class StockClosingReportTest(TestCase):
                 )
 
         movement_type = StockMovement.MovementType
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 5, 1, tzinfo=COMPANY_TZ)
+        ):
             for warehouse, kind, quantity, field_change in (
                 (warehouse_a, movement_type.INBOUND, 5, "physical_qty"),
                 (warehouse_a, movement_type.INBOUND, -1, "physical_qty"),
@@ -63,10 +70,12 @@ class StockClosingReportTest(TestCase):
                     movement_type=kind,
                     quantity=quantity,
                     field_change=field_change,
+                    occurred_at=datetime(2026, 5, 1, tzinfo=COMPANY_TZ),
                 )
 
         with patch(
-            "django.utils.timezone.now", return_value=datetime(2026, 5, 31, 23, 59, tzinfo=UTC)
+            "django.utils.timezone.now",
+            return_value=datetime(2026, 5, 31, 23, 59, tzinfo=COMPANY_TZ),
         ):
             StockMovementFactory(
                 company=company,
@@ -74,10 +83,13 @@ class StockClosingReportTest(TestCase):
                 warehouse=warehouse_b,
                 movement_type=movement_type.RETURN,
                 quantity=1,
+                occurred_at=datetime(2026, 5, 31, 23, 59, tzinfo=COMPANY_TZ),
             )
             StockMovementFactory()
 
-        with patch("django.utils.timezone.now", return_value=datetime(2026, 6, 1, tzinfo=UTC)):
+        with patch(
+            "django.utils.timezone.now", return_value=datetime(2026, 6, 1, tzinfo=COMPANY_TZ)
+        ):
             StockMovementFactory(
                 company=company,
                 product_variant=variant,
@@ -85,6 +97,7 @@ class StockClosingReportTest(TestCase):
                 movement_type=movement_type.ADJUSTMENT,
                 quantity=-3,
                 field_change="physical_qty",
+                occurred_at=datetime(2026, 6, 1, tzinfo=COMPANY_TZ),
             )
             ProductVariantWarehouseFactory(
                 company=company, product_variant=variant, warehouse=later_warehouse, physical_qty=11
@@ -115,6 +128,91 @@ class StockClosingReportTest(TestCase):
         )
         self.assertEqual(
             service.stock_closing_report(str(company.pk), month, str(quiet_warehouse.pk)), []
+        )
+
+    def test_movement_is_reported_in_its_event_month_not_its_entry_month(self) -> None:
+        stock = self._stock(datetime(2026, 4, 1, tzinfo=UTC), physical_qty=10)
+        movement = self._movement(stock, datetime(2026, 5, 10, 12, tzinfo=UTC))
+        StockMovement.objects.filter(pk=movement.pk).update(
+            cdate=datetime(2026, 6, 10, 12, tzinfo=UTC)
+        )
+        service = InventoryService()
+        company_id = str(stock.company.pk)
+        [row] = service.stock_closing_report(company_id, date(2026, 5, 1))
+        self.assertEqual((row["beginning_qty"], row["in_qty"], row["after_qty"]), (0, 10, 10))
+        self.assertEqual(service.stock_closing_report(company_id, date(2026, 6, 1)), [])
+        self._movement(stock, datetime(2026, 6, 15, 12, tzinfo=UTC), field_change="incoming_qty")
+        [row] = service.stock_closing_report(company_id, date(2026, 6, 1))
+        self.assertEqual((row["beginning_qty"], row["after_qty"]), (10, 10))
+
+    def test_sale_dated_before_the_stock_row_was_created_keeps_the_balance(self) -> None:
+        stock = self._stock(datetime(2026, 6, 10, 12, tzinfo=UTC), physical_qty=7)
+        self._movement(
+            stock,
+            datetime(2026, 5, 20, 12, tzinfo=UTC),
+            movement_type=StockMovement.MovementType.OUTBOUND,
+            quantity=3,
+        )
+        self._movement(stock, datetime(2026, 6, 15, 12, tzinfo=UTC), field_change="incoming_qty")
+        service = InventoryService()
+        company_id = str(stock.company.pk)
+        [may] = service.stock_closing_report(company_id, date(2026, 5, 1))
+        self.assertEqual((may["beginning_qty"], may["out_qty"], may["after_qty"]), (10, 3, 7))
+        [june] = service.stock_closing_report(company_id, date(2026, 6, 1))
+        self.assertEqual((june["beginning_qty"], june["after_qty"]), (7, 7))
+
+    def test_unrecorded_opening_stock_is_not_carried_before_the_row_was_created(self) -> None:
+        stock = self._stock(datetime(2026, 6, 10, 12, tzinfo=UTC), physical_qty=15)
+        self._movement(stock, datetime(2026, 6, 15, 12, tzinfo=UTC), quantity=5)
+        [june] = InventoryService().stock_closing_report(str(stock.company.pk), date(2026, 6, 1))
+        self.assertEqual((june["beginning_qty"], june["in_qty"], june["after_qty"]), (0, 5, 15))
+
+    def test_incoming_movement_does_not_prove_stock_existed_before_the_row(self) -> None:
+        stock = self._stock(datetime(2026, 6, 10, 12, tzinfo=UTC), physical_qty=7)
+        self._movement(stock, datetime(2026, 5, 20, 12, tzinfo=UTC), field_change="incoming_qty")
+        [may] = InventoryService().stock_closing_report(str(stock.company.pk), date(2026, 5, 1))
+        self.assertEqual((may["beginning_qty"], may["after_qty"]), (0, 0))
+
+    def test_backdated_movement_after_the_report_month_does_not_count_the_row(self) -> None:
+        listed = self._stock(datetime(2026, 3, 1, 12, tzinfo=UTC), physical_qty=9)
+        self._movement(listed, datetime(2026, 4, 15, 12, tzinfo=UTC), quantity=5)
+        later = ProductVariantWarehouseFactory(
+            company=listed.company,
+            product_variant=listed.product_variant,
+            warehouse=WarehouseFactory(company=listed.company),
+            physical_qty=7,
+        )
+        ProductVariantWarehouse.objects.filter(pk=later.pk).update(
+            cdate=datetime(2026, 6, 10, 12, tzinfo=UTC)
+        )
+        self._movement(
+            later,
+            datetime(2026, 5, 20, 12, tzinfo=UTC),
+            movement_type=StockMovement.MovementType.OUTBOUND,
+            quantity=3,
+        )
+        [april] = InventoryService().stock_closing_report(str(listed.company.pk), date(2026, 4, 1))
+        self.assertEqual((april["beginning_qty"], april["in_qty"], april["after_qty"]), (4, 5, 9))
+
+    def _stock(self, created: datetime, physical_qty: int) -> ProductVariantWarehouse:
+        company = CompanyFactory()
+        stock = ProductVariantWarehouseFactory(
+            warehouse=WarehouseFactory(company=company),
+            product_variant=ProductVariantFactory(product__company=company),
+            physical_qty=physical_qty,
+        )
+        ProductVariantWarehouse.objects.filter(pk=stock.pk).update(cdate=created)
+        return stock
+
+    def _movement(
+        self, stock: ProductVariantWarehouse, occurred_at: datetime, **kwargs: object
+    ) -> StockMovement:
+        return StockMovementFactory(
+            company=stock.company,
+            product_variant=stock.product_variant,
+            warehouse=stock.warehouse,
+            occurred_at=occurred_at,
+            **kwargs,
         )
 
 
@@ -2052,6 +2150,24 @@ class AdjustStockBatchServiceTest(TestCase):
         self.assertEqual(movement.movement_type, StockMovement.MovementType.ADJUSTMENT)
         self.assertEqual(movement.quantity, 5)
 
+    def test_adjustment_movement_happens_when_the_stock_is_adjusted(self):
+        moment = datetime(2026, 5, 10, 12, tzinfo=UTC)
+        # Later clock reads differ, so only the adjustment's own time matches.
+        clock = chain([moment], repeat(moment + timedelta(hours=1)))
+        with patch("django.utils.timezone.now", side_effect=clock):
+            self.service.adjust_stock_batch(
+                [
+                    {
+                        "variant_id": str(self.product_variant.id),
+                        "warehouse_id": str(self.warehouse.id),
+                        "type": "add",
+                        "qty": 5,
+                    }
+                ],
+                company_id=str(self.company.id),
+            )
+        self.assertEqual(StockMovement.objects.get().occurred_at, moment)
+
     def test_stock_movement_created_on_min(self):
         self.service.adjust_stock_batch(
             [
@@ -2068,3 +2184,46 @@ class AdjustStockBatchServiceTest(TestCase):
         self.assertIsNotNone(movement)
         self.assertEqual(movement.movement_type, StockMovement.MovementType.ADJUSTMENT)
         self.assertEqual(movement.quantity, -3)
+
+
+class StockCostTest(TestCase):
+    """Tests for InventoryService.with_stock_cost and stock_cost"""
+
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.variant = ProductVariantFactory(
+            product__company=self.company, current_cogs=Decimal("1500.50")
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=self.variant, warehouse=self.warehouse, physical_qty=4
+        )
+
+    def _layer(self, **kwargs: object) -> None:
+        ProductCogsFactory(
+            **{
+                "company": self.company,
+                "product_variant": self.variant,
+                "warehouse": self.warehouse,
+                **kwargs,
+            }
+        )
+
+    def _stock_cost(self) -> tuple[Decimal, Decimal]:
+        variants = ProductVariant.objects.filter(pk=self.variant.pk)
+        return InventoryService.stock_cost(InventoryService.with_stock_cost(variants).get())
+
+    def test_stock_cost_adds_remaining_cost_and_unit_cost_times_quantity_layers(self) -> None:
+        self._layer(cogs_amount=Decimal("99"), remaining_qty=4, remaining_cost=Decimal("100.01"))
+        self._layer(cogs_amount=Decimal("10"), remaining_qty=6)
+
+        self.assertEqual(self._stock_cost(), (Decimal("16.00"), Decimal("160.01")))
+
+    def test_stock_cost_without_layers_falls_back_to_current_cogs(self) -> None:
+        self.assertEqual(self._stock_cost(), (Decimal("1500.50"), Decimal("6002.00")))
+
+    def test_stock_cost_ignores_layers_of_another_company(self) -> None:
+        self._layer(cogs_amount=Decimal("10"), remaining_qty=4)
+        self._layer(company=CompanyFactory(), cogs_amount=Decimal("999"), remaining_qty=5)
+
+        self.assertEqual(self._stock_cost(), (Decimal("10.00"), Decimal("40.00")))

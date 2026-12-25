@@ -19,7 +19,12 @@ from apps.finance.services.openings_service import (
     OpeningsConflict,
     require_openings,
 )
-from apps.finance.services.period_service import PeriodClosed, period_bounds, period_for
+from apps.finance.services.period_service import (
+    PeriodClosed,
+    lock_company_entities,
+    period_bounds,
+    period_for,
+)
 from apps.inventory.models import Warehouse
 from apps.marketplace.models import BusinessEntity, MarketplaceConnection
 from apps.marketplace.services.skipped_sync_order_service import clear_skipped_sync_orders
@@ -120,11 +125,10 @@ def _apply_orders(
         ).values_list("business_entity_id", flat=True)
     )
     candidate_ids.update(channel.business_entity.pk for channel, _ in channels.values())
+    lock_company_entities(company)  # stock owners too, before any order lock
     entities = {
         item.pk: item
-        for item in BusinessEntity.objects.select_for_update()
-        .filter(company=company, pk__in=candidate_ids)
-        .order_by("pk")
+        for item in BusinessEntity.objects.filter(company=company, pk__in=candidate_ids)
     }
     periods = list(
         PeriodClose.objects.filter(business_entity_id__in=entities).values_list(

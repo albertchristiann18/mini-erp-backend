@@ -1,4 +1,6 @@
+from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -84,6 +86,26 @@ class SalesOrderServiceTest(TestCase):
 
         movements = StockMovement.objects.filter(reference_number=so.order_number)
         self.assertTrue(movements.exists())
+
+    def test_backdated_confirm_and_cancel_date_their_stock_movements(self) -> None:
+        so = self._create_so_with_items(5)
+        confirmed_at = datetime(2026, 3, 10, 12, tzinfo=UTC)
+        cancelled_at = datetime(2026, 4, 10, 12, tzinfo=UTC)
+
+        self.service.confirm_order(so, confirmed_at)
+        self.service.cancel_order(so, cancelled_at)
+
+        self.assertEqual(
+            list(
+                StockMovement.objects.filter(reference_number=so.order_number)
+                .order_by("occurred_at")
+                .values_list("movement_type", "occurred_at")
+            ),
+            [
+                (StockMovement.MovementType.OUTBOUND, confirmed_at),
+                (StockMovement.MovementType.RETURN, cancelled_at),
+            ],
+        )
 
     def test_confirm_order_fails_insufficient_stock(self):
         so = self._create_so_with_items(200)
@@ -379,6 +401,24 @@ class SalesReturnServiceTest(TestCase):
 
         self.pvw.refresh_from_db()
         self.assertEqual(self.pvw.physical_qty, stock_after_confirm + 3)
+
+    def test_received_return_dates_its_stock_movement_at_receipt(self) -> None:
+        so = self._create_confirmed_so(10)
+        data = {
+            "reason": "Defective",
+            "items": [{"sales_order_item_id": str(so.items.get().id), "quantity": 3}],
+        }
+        ret = self.return_service.create_return(so, data)
+        ret.status = SalesReturn.ReturnStatus.APPROVED
+        ret.save()
+        received_at = datetime(2026, 3, 10, 12, tzinfo=UTC)
+        SalesOrder.objects.filter(pk=so.pk).update(confirmed_date=datetime(2026, 3, 1, tzinfo=UTC))
+
+        with patch("django.utils.timezone.now", return_value=received_at):
+            self.return_service.receive_return(ret)
+
+        movement = StockMovement.objects.get(movement_type=StockMovement.MovementType.RETURN)
+        self.assertEqual(movement.occurred_at, received_at)
 
     def test_receive_return_reverses_cogs(self):
         so = self._create_confirmed_so(10)

@@ -40,9 +40,11 @@ from apps.catalog.serializers import (
 )
 from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
+from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.selectors import get_company_entity
 from core.permissions import IsStaffOrReadOnly
 from core.private_media import local_file_response
+from core.utils import active_unless_asked
 
 
 def _prepare_uploaded_photo(upload: UploadedFile) -> None:
@@ -68,9 +70,8 @@ class CategoryViewSet(viewsets.ModelViewSet):
         serializer.save(company=self.request.user.profile.company)
 
     def get_queryset(self) -> QuerySet["Category"]:
-        qs = Category.objects.filter(
-            company=self.request.user.profile.company,
-            is_active=True,
+        qs = active_unless_asked(
+            Category.objects.filter(company=self.request.user.profile.company), self
         )
         search = self.request.query_params.get("search")
         if search:
@@ -118,8 +119,10 @@ class ProductViewSet(viewsets.ModelViewSet):
             "photos",
             Prefetch(
                 "variants",
-                queryset=ProductVariant.objects.select_related("mirror_of").prefetch_related(
-                    "marketplace_listings__marketplace"
+                queryset=InventoryService.with_stock_cost(
+                    ProductVariant.objects.select_related("mirror_of").prefetch_related(
+                        "marketplace_listings__marketplace"
+                    )
                 ),
             ),
             Prefetch(

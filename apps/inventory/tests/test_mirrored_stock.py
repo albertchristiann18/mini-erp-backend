@@ -11,6 +11,7 @@ from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory, 
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse, StockMovement
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.services.opening_fifo_service import import_opening_fifo
+from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory, WarehouseFactory
 
@@ -60,6 +61,27 @@ class MirroredStockGuardTest(APITestCase):
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn("mirrored", response.data["error"])
         self._assert_no_stock()
+
+    def test_mirror_product_detail_shows_the_sources_stock_cost(self) -> None:
+        source = self.copy.stock_variant
+        ProductVariantWarehouseFactory(
+            product_variant=source, warehouse=self.warehouse, physical_qty=4
+        )
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=source,
+            warehouse=self.warehouse,
+            cogs_amount=1234,
+            original_qty=4,
+            remaining_qty=4,
+        )
+
+        response = self.client.get(f"/product/{self.copy.product_id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        variant = response.data["variants"][0]
+        self.assertEqual(variant["unit_stock_cost"], "1234.00")
+        self.assertEqual(variant["stock_cost_total"], "4936.00")
 
     def test_reconciliation_on_the_mirrors_channel_changes_nothing_and_says_why(self) -> None:
         result = InventoryService().reconcile_marketplace_stock(

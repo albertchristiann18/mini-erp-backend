@@ -837,7 +837,7 @@ class CogsRegistersTest(APITestCase):
             ],
         )
         StockMovement.objects.filter(pk=movement.pk).update(
-            cdate=datetime(2026, 9, 10, 12, tzinfo=WIB)
+            occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB)
         )
         response = self.get_register("endorse")
         self.assertEqual(response.status_code, 200)
@@ -852,6 +852,23 @@ class CogsRegistersTest(APITestCase):
         )
         self.assertEqual(self.get_register("endorse").data["results"][0]["status"], "CLOSED")
 
+    def test_endorsement_is_listed_in_its_event_month_not_its_entry_month(self):
+        movement = StockMovementFactory(
+            company=self.company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB),
+            valuation_by_entity=[
+                {"entity_id": str(self.entity.id), "quantity": -1, "amount": "-10"}
+            ],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(
+            cdate=datetime(2026, 8, 10, 12, tzinfo=WIB)
+        )
+        response = self.get_register("endorse", date_from="2026-09-01", date_to="2026-09-30")
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["date"], datetime(2026, 9, 10, 12, tzinfo=WIB))
+        self.assertEqual(self.get_register("endorse", period="2026-08").data["count"], 0)
+
     def test_endorse_entity_filter_checks_scope(self):
         other = BusinessEntityFactory(company=self.company)
         foreign = BusinessEntityFactory()
@@ -863,7 +880,9 @@ class CogsRegistersTest(APITestCase):
                 {"entity_id": str(other.id), "quantity": -1, "amount": "-20"},
             ],
         )
-        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 9, 10, tzinfo=WIB))
+        StockMovement.objects.filter(pk=movement.pk).update(
+            occurred_at=datetime(2026, 9, 10, tzinfo=WIB)
+        )
         response = self.get_register("endorse", scope="company", entity=str(other.id))
         self.assertEqual([row["entity"] for row in response.data["results"]], [str(other.id)])
         self.assertEqual(response.data["scope"], "company")
@@ -882,7 +901,9 @@ class CogsRegistersTest(APITestCase):
                 {"entity_id": str(other.id), "quantity": -1, "amount": "-20"},
             ],
         )
-        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 9, 10, tzinfo=WIB))
+        StockMovement.objects.filter(pk=movement.pk).update(
+            occurred_at=datetime(2026, 9, 10, tzinfo=WIB)
+        )
         PeriodCloseFactory(
             company=self.company,
             business_entity=self.entity,

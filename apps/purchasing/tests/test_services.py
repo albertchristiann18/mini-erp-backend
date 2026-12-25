@@ -2397,6 +2397,54 @@ class FreightCalculationTest(TestCase):
         self.assertEqual(result, 0)
 
 
+class LineTotalWithoutExchangeRateTest(TestCase):
+    def setUp(self):
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.variant = ProductVariantFactory(company=self.company, product__company=self.company)
+        self.service = PurchaseOrderService()
+
+    def _create(self, details: list[dict]) -> PurchaseOrder:
+        return self.service.create_purchase_order(
+            {
+                "warehouse_id": str(self.warehouse.id),
+                "company_id": str(self.company.id),
+                "order_details": details,
+            }
+        )
+
+    def _line(self) -> dict:
+        return {
+            "product_variant_id": str(self.variant.id),
+            "ordered_qty": 4,
+            "unit_price_foreign": Decimal("250"),
+        }
+
+    def test_new_order_line_has_a_foreign_total(self) -> None:
+        detail = self._create([self._line()]).order_details.get()
+
+        self.assertEqual(detail.total_price_foreign, Decimal("1000"))
+        self.assertEqual(detail.discounted_total_price_foreign, Decimal("1000"))
+        self.assertIsNone(detail.total_price_base)
+
+    def test_line_added_on_edit_has_a_foreign_total(self) -> None:
+        po = self._create([])
+
+        self.service.update_purchase_order(po, {"order_details": [self._line()]})
+
+        detail = po.order_details.get()
+        self.assertEqual(detail.total_price_foreign, Decimal("1000"))
+        self.assertIsNone(detail.total_price_base)
+        self.assertIsNone(detail.discounted_unit_price_foreign)
+
+        self.service.update_purchase_order(
+            po, {"order_details": [{**self._line(), "id": str(detail.id), "ordered_qty": 6}]}
+        )
+
+        detail.refresh_from_db()
+        self.assertEqual(detail.total_price_foreign, Decimal("1500"))
+
+
 class ExchangeRateRecalculationTest(TestCase):
     """Tests for recalculating item base prices when exchange_rate changes."""
 
@@ -2875,6 +2923,28 @@ class TestPhase1SourcingAutoFinalize(TestCase):
         return buf.read()
 
     # ===== parse_excel_preview tests =====
+
+    def test_preview_of_a_refused_file_has_the_same_keys_as_an_accepted_one(self) -> None:
+        refused = [
+            b"not a workbook",
+            self._build_workbook([], [], sheet_name="Sheet"),
+            self._build_workbook([], []),
+            self._build_workbook(["product_name", "unit_price"], [["x", 1]] * 5_001),
+            self._build_workbook(["product_name"], [["x"]]),
+        ]
+        for file_bytes in refused:
+            result = self.service.parse_excel_preview(file_bytes, self.company)
+
+            self.assertEqual(len(result["errors"]), 1)
+            self.assertEqual(
+                {key: value for key, value in result.items() if key != "errors"},
+                {
+                    "valid": [],
+                    "missing_colors": [],
+                    "missing_product_names": [],
+                    "dim_mismatches": [],
+                },
+            )
 
     def test_preview_rejects_missing_and_empty_items_sheets(self) -> None:
         cases = [("Sheet", "Sheet named 'Items' not found."), ("Items", "Items sheet is empty.")]

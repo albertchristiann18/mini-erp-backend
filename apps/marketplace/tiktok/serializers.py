@@ -16,7 +16,6 @@ class TikTokShopSerializer(serializers.ModelSerializer):
             "app_secret",
             "is_active",
             "warehouse",
-            "access_token",
             "token_expires_at",
             "is_token_expired",
             "cdate",
@@ -24,7 +23,6 @@ class TikTokShopSerializer(serializers.ModelSerializer):
         ]
         extra_kwargs = {
             "app_secret": {"write_only": True},
-            "access_token": {"read_only": True},
         }
 
     def get_is_token_expired(self, obj: TikTokShop) -> bool:

@@ -9,6 +9,7 @@ from rest_framework.exceptions import NotFound
 from apps.catalog.models import Product, ProductVariant
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
 from apps.catalog.services.product_service import PhotoSource
+from apps.finance.serializers import OffsetDateTimeField
 from apps.inventory.models import Warehouse
 from apps.purchasing.models import (
     ProductSupplier,
@@ -554,6 +555,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
 
     order_details = PurchaseOrderDetailSerializer(many=True, required=False)
     short_receipts = ShortReceiptChoiceSerializer(many=True, required=False, write_only=True)
+    occurred_at = OffsetDateTimeField(required=False, write_only=True)
     warehouse_id = serializers.CharField(write_only=True, required=False)
     buying_entity_id = serializers.CharField(required=False, allow_null=True)
     supplier_id = serializers.CharField(required=False, allow_null=True, write_only=True)
@@ -596,6 +598,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "delivery_order_number",
             "order_details",
             "short_receipts",
+            "occurred_at",
             "purchase_order_invoice_file",
             "delivery_order_file",
             "delivery_order_invoice_file",
@@ -695,6 +698,7 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
                 "actual_shipping_fee",
                 "buying_entity_id",
                 "short_receipts",
+                "occurred_at",
             ):
                 continue
             if value is not None and field not in editable_header_set:

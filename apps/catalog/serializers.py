@@ -22,6 +22,7 @@ from apps.catalog.services.product_service import (
     ProductService,
     SkuClashError,
 )
+from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
 from core.serializers import require_own
@@ -82,6 +83,8 @@ class VariantSerializer(serializers.ModelSerializer):
     total_incoming_qty = serializers.IntegerField(
         source="stock_variant.total_incoming_qty", read_only=True
     )
+    unit_stock_cost = serializers.SerializerMethodField()
+    stock_cost_total = serializers.SerializerMethodField()
 
     class Meta:
         model = ProductVariant
@@ -92,12 +95,20 @@ class VariantSerializer(serializers.ModelSerializer):
             "variant_values",
             "base_price",
             "current_cogs",
+            "unit_stock_cost",
+            "stock_cost_total",
             "total_available_qty",
             "total_incoming_qty",
             "marketplace_listings",
             "is_active",
             "photo_url",
         ]
+
+    def get_unit_stock_cost(self, obj: ProductVariant) -> str:
+        return format(InventoryService.stock_cost(obj)[0], ".2f")
+
+    def get_stock_cost_total(self, obj: ProductVariant) -> str:
+        return format(InventoryService.stock_cost(obj)[1], ".2f")
 
     def get_photo_url(self, obj: ProductVariant) -> str | None:
         return catalog_photo_url(
@@ -123,7 +134,7 @@ class ProductSerializer(serializers.ModelSerializer):
         source="category.master_category_key", read_only=True
     )
 
-    variants = VariantSerializer(many=True, read_only=True)
+    variants = serializers.SerializerMethodField()
     photos = ProductPhotoSerializer(many=True, read_only=True)
 
     dim1_key = serializers.CharField(required=False, allow_blank=True, default="")
@@ -164,6 +175,13 @@ class ProductSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"business_entity": str(err)}) from err
         except MirrorRefusedError as err:
             raise serializers.ValidationError({err.field: str(err)}) from err
+
+    def get_variants(self, obj: Product) -> Any:
+        variants = obj.variants.all()
+        # Re-querying would drop the view's prefetch and cost queries per product.
+        if not all(hasattr(v, "layer_qty") for v in variants):
+            variants = InventoryService.with_stock_cost(variants)
+        return VariantSerializer(variants, many=True, context=self.context).data
 
     def get_dimension_images(self, obj: Product) -> list[dict]:
         request = self.context.get("request")

@@ -368,15 +368,15 @@ def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, 
         StockMovement.objects.filter(
             company=company,
             reason=StockMovement.AdjustmentReason.ENDORSE,
-            cdate__gt=start,
-            cdate__lte=end,
+            occurred_at__gt=start,
+            occurred_at__lte=end,
         )
         .select_related("product_variant__product")
-        .order_by("-cdate", "-id")
+        .order_by("-occurred_at", "-id")
     )
     if params.get("sku"):
         movements = movements.filter(product_variant__sku_variant_code__icontains=params["sku"])
-    movements = _dates(movements, "cdate", params)
+    movements = _dates(movements, "occurred_at", params)
     rows = [
         row
         for snapshot in frozen.values()
@@ -389,7 +389,7 @@ def cogs_endorse_listing(company: Company, params: dict[str, Any]) -> dict[str, 
                 rows.append(
                     {
                         "id": f"{movement.id}:{entity}",
-                        "date": movement.cdate,
+                        "date": movement.occurred_at,
                         "sku": movement.product_variant.sku_variant_code,
                         "item": movement.product_variant.product.name,
                         "quantity": -valuation["quantity"],

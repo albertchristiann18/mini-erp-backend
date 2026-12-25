@@ -1,8 +1,12 @@
+from datetime import UTC, datetime
 from decimal import Decimal
+from importlib import import_module
 
+from django.apps import apps
 from django.test import TestCase
 
-from apps.inventory.tests.factories import ProductCogsFactory
+from apps.inventory.models import StockMovement
+from apps.inventory.tests.factories import ProductCogsFactory, StockMovementFactory
 
 
 class MoneyFieldsDecimalConversionRegressionTests(TestCase):
@@ -63,3 +67,16 @@ class ExchangeRateDecimalConversionRegressionTests(TestCase):
 
         self.assertIsInstance(cogs.exchange_rate, Decimal)
         self.assertEqual(cogs.exchange_rate, Decimal("2200.000"))
+
+
+class StockMovementEventDateBackfillTests(TestCase):
+    def test_existing_movement_takes_its_entry_time_as_event_date(self):
+        movement = StockMovementFactory()
+        entered = datetime(2025, 1, 10, 12, tzinfo=UTC)
+        StockMovement.objects.filter(pk=movement.pk).update(cdate=entered)
+
+        migration = import_module("apps.inventory.migrations.0040_stockmovement_occurred_at")
+        migration.backfill_occurred_at(apps, None)
+
+        movement.refresh_from_db()
+        self.assertEqual(movement.occurred_at, entered)

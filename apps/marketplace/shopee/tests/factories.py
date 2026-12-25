@@ -2,7 +2,12 @@
 import factory
 
 from apps.catalog.tests.factories import ProductVariantFactory
-from apps.marketplace.shopee.models import ShopeeShop, ShopeeStockSyncLog, ShopeeWebhookLog
+from apps.marketplace.shopee.models import (
+    ShopeeShop,
+    ShopeeStockSyncLog,
+    ShopeeSyncLog,
+    ShopeeWebhookLog,
+)
 from core.factories import CompanyFactory
 
 
@@ -52,3 +57,12 @@ class ShopeeStockSyncLogFactory(factory.django.DjangoModelFactory):
     shopee_item_id = factory.Sequence(lambda n: 100000 + n)
     shopee_model_id = factory.Sequence(lambda n: 200000 + n)
     shopee_response = factory.LazyFunction(dict)
+
+
+class ShopeeSyncLogFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = ShopeeSyncLog
+
+    shop = factory.SubFactory(ShopeeShopFactory)
+    sync_type = "orders"
+    status = "success"

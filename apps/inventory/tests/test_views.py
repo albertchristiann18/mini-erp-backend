@@ -36,6 +36,7 @@ from apps.inventory.tests.factories import (
     ProductVariantWarehouseFactory,
     StockMovementFactory,
 )
+from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import (
     BusinessEntityFactory,
     MarketplaceConnectionFactory,
@@ -102,6 +103,35 @@ class CompanyScopedViewsTest(APITestCase):
 
         listing = self.client.get("/warehouse/")
         self.assertIn(response.data["id"], [w["id"] for w in listing.data["results"]])
+
+    def test_switched_off_warehouse_can_be_found_and_switched_on_again(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        off = WarehouseFactory(company=self.company_a, is_active=False)
+        foreign = WarehouseFactory(company=self.company_b, is_active=False)
+
+        active_only = self.client.get("/warehouse/").data["results"]
+        everything = self.client.get("/warehouse/?include_inactive=true").data["results"]
+        self.assertNotIn(str(off.id), [w["id"] for w in active_only])
+        self.assertIn(str(off.id), [w["id"] for w in everything])
+        self.assertNotIn(str(foreign.id), [w["id"] for w in everything])
+        self.assertEqual(
+            self.client.get(f"/warehouse/{foreign.id}/").status_code, status.HTTP_404_NOT_FOUND
+        )
+
+        response = self.client.patch(f"/warehouse/{off.id}/", {"is_active": True}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        off.refresh_from_db()
+        self.assertTrue(off.is_active)
+
+    def test_switched_off_warehouse_cannot_be_deleted(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        off = WarehouseFactory(company=self.company_a, is_active=False)
+
+        for query in ("", "?include_inactive=true"):
+            response = self.client.delete(f"/warehouse/{off.id}/{query}")
+            self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.assertTrue(Warehouse.objects.filter(pk=off.pk).exists())
 
     def test_new_warehouse_cannot_be_assigned_to_another_company(self) -> None:
         self.client.force_authenticate(user=self.user_a)
@@ -350,6 +380,7 @@ class AvgSalesViewTest(APITestCase):
         user = User.objects.create_user(username="staff", password="password", is_staff=True)
         self.client.force_authenticate(user=user)
         self.company = CompanyFactory()
+        UserProfileFactory(user=user, company=self.company, role="admin")
         self.warehouse = WarehouseFactory(company=self.company)
 
     def test_missing_variant_ids_returns_400(self):
@@ -429,6 +460,59 @@ class AvgSalesViewTest(APITestCase):
         response = self.client.get(f"/avg-sales/?days=7&variant_ids={variant.id}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
+
+    def test_window_starts_at_jakarta_midnight(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        variant = ProductVariantFactory(company=self.company)
+        # the window's first Jakarta midnight is 2 March 17:00 UTC
+        for order_date, quantity in (
+            (datetime(2026, 3, 2, 16, 59, tzinfo=UTC), 100),
+            (datetime(2026, 3, 2, 17, 0, tzinfo=UTC), 7),
+        ):
+            so = SalesOrderFactory(
+                company=self.company,
+                warehouse=self.warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=order_date,
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=variant, quantity=quantity)
+
+        # 01:00 on 10 March in Jakarta, still 9 March in UTC
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 3, 9, 18, tzinfo=UTC)):
+            response = self.client.get(f"/avg-sales/?days=7&variant_ids={variant.id}")
+
+        self.assertEqual(response.data["date_from"], "2026-03-03")
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 7)
+
+    def test_other_company_variants_are_not_returned(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        other_company = CompanyFactory()
+        variant = ProductVariantFactory(company=self.company)
+        other_variant = ProductVariantFactory(company=other_company)
+        for company, warehouse, sold, quantity in (
+            (self.company, self.warehouse, variant, 30),
+            (other_company, WarehouseFactory(company=other_company), other_variant, 60),
+        ):
+            so = SalesOrderFactory(
+                company=company,
+                warehouse=warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=timezone.now(),
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=sold, quantity=quantity)
+
+        response = self.client.get(
+            f"/avg-sales/?days=30&variant_ids={variant.id},{other_variant.id}"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r["variant_id"] for r in response.data["results"]], [str(variant.id)])
+        self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 30)
 
 
 class InventorySummaryAPITest(APITestCase):
@@ -569,6 +653,83 @@ class InventorySummaryAPITest(APITestCase):
         self.assertEqual(summary["total_cogs_stock"], 500000)
         self.assertEqual(summary["total_selling_price"], 1000000)
 
+    def test_received_stock_shows_cost_from_its_layers_not_current_cogs(self) -> None:
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=0,
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=variant, warehouse=self.warehouse, physical_qty=10
+        )
+        # A partly consumed layer is valued at its remaining_cost, not quantity x unit cost.
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("50000"),
+            remaining_qty=4,
+            remaining_cost=Decimal("200000.02"),
+        )
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("50000"),
+            remaining_qty=6,
+        )
+
+        response = self.client.get("/inventory-summary/")
+
+        row = response.data["products"][0]["variants"][0]
+        self.assertEqual(row["stock_cost_total"], "500000.02")
+        self.assertEqual(row["unit_stock_cost"], "50000.00")
+        self.assertEqual(response.data["summary"]["total_cogs_stock"], 500000)
+
+    def test_stock_added_through_adjustment_is_costed_from_its_layers(self) -> None:
+        BusinessEntityFactory(company=self.company)
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=0,
+        )
+        for qty, unit_cost in ((3, Decimal("40000")), (7, Decimal("50000"))):
+            InventoryService().adjust_stock_batch(
+                [
+                    {
+                        "warehouse_id": str(self.warehouse.pk),
+                        "variant_id": str(variant.pk),
+                        "type": "add",
+                        "qty": qty,
+                        "unit_cost": unit_cost,
+                    }
+                ],
+                company_id=str(self.company.pk),
+                costed=True,
+            )
+
+        response = self.client.get("/inventory-summary/")
+
+        row = response.data["products"][0]["variants"][0]
+        self.assertEqual(row["stock_cost_total"], "470000.00")
+        self.assertEqual(row["unit_stock_cost"], "47000.00")
+        self.assertEqual(response.data["summary"]["total_cogs_stock"], 470000)
+
+    def test_stock_without_layers_is_costed_at_current_cogs(self) -> None:
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=self.company),
+            company=self.company,
+            current_cogs=Decimal("1500.50"),
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=variant, warehouse=self.warehouse, physical_qty=4
+        )
+
+        row = self.client.get("/inventory-summary/").data["products"][0]["variants"][0]
+
+        self.assertEqual(row["stock_cost_total"], "6002.00")
+        self.assertEqual(row["unit_stock_cost"], "1500.50")
+
     def test_unauthenticated_returns_403(self):
         """Unauthenticated request returns 403."""
         with patch.object(IsAuthenticatedPermission, "has_permission", _real_auth_has_permission):
@@ -704,7 +865,10 @@ class StockMovementAPITest(APITestCase):
                 physical_qty=10,
             )
             StockMovementFactory(
-                company=self.company, warehouse=self.warehouse_a, product_variant=variant
+                company=self.company,
+                warehouse=self.warehouse_a,
+                product_variant=variant,
+                occurred_at=datetime(2026, 5, 1, tzinfo=UTC),
             )
         response = self.client.get(url, {"month": "2026-05", "warehouse": str(self.warehouse_a.pk)})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -1528,3 +1692,293 @@ class PODetailDimensionPhotoTest(APITestCase):
         self.assertEqual(response.status_code, 200)
         detail_data = response.data["order_details"][0]
         self.assertIsNone(detail_data["product_dim1_key"])
+
+
+class StockAdjustmentDateAPITest(APITestCase):
+    moment = "2026-03-10T12:00:00+07:00"
+
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        user = UserFactory(is_staff=True)
+        UserProfileFactory(user=user, company=self.company, role="admin")
+        self.client.force_authenticate(user=user)
+        self.owner = BusinessEntityFactory(company=self.company)
+        self.variant = ProductVariantFactory(
+            company=self.company, product__company=self.company, product__business_entity=self.owner
+        )
+        self.stock = ProductVariantWarehouseFactory(
+            product_variant=self.variant, warehouse__company=self.company, physical_qty=5
+        )
+
+    def adjustment(self, **fields: object) -> dict[str, object]:
+        return {
+            "variant_id": str(self.variant.id),
+            "warehouse_id": str(self.stock.warehouse_id),
+            "type": "add",
+            "qty": 1,
+            **fields,
+        }
+
+    def post(self, endpoint: str, **fields: object) -> Response:
+        if endpoint == "adjust-costed":
+            fields.setdefault("unit_cost", "10.00")
+        body = self.adjustment(**fields)
+        return self.client.post(
+            f"/inventory/{endpoint}/", body if endpoint == "adjust" else [body], format="json"
+        )
+
+    def close(self, moment: datetime, entity: BusinessEntity | None = None) -> None:
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=entity or self.owner,
+            period=period_for(self.company, moment),
+            is_opening=False,
+        )
+
+    def assert_nothing_written(self) -> None:
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.physical_qty, 5)
+        self.assertFalse(StockMovement.objects.exists())
+        self.assertFalse(ProductCogs.objects.exists())
+
+    def test_malformed_or_negative_quantity_is_rejected_and_nothing_written(self) -> None:
+        for endpoint in ("adjust", "bulk_update"):
+            for qty in ("many", -1):
+                with self.subTest(endpoint=endpoint, qty=qty):
+                    response = self.post(endpoint, qty=qty)
+                    self.assertEqual(response.status_code, 400, response.data)
+        self.assert_nothing_written()
+
+    def test_each_item_in_a_batch_keeps_its_own_date(self) -> None:
+        other = ProductVariantWarehouseFactory(
+            product_variant=ProductVariantFactory(
+                company=self.company,
+                product__company=self.company,
+                product__business_entity=self.owner,
+            ),
+            warehouse=self.stock.warehouse,
+        )
+        later = "2026-04-05T09:00:00+07:00"
+
+        response = self.client.post(
+            "/inventory/bulk_update/",
+            [
+                self.adjustment(occurred_at=self.moment),
+                self.adjustment(variant_id=str(other.product_variant.id), occurred_at=later),
+            ],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            {
+                str(variant_id): occurred_at
+                for variant_id, occurred_at in StockMovement.objects.values_list(
+                    "product_variant_id", "occurred_at"
+                )
+            },
+            {
+                str(self.variant.id): datetime.fromisoformat(self.moment),
+                str(other.product_variant.id): datetime.fromisoformat(later),
+            },
+        )
+
+    def test_owned_and_unowned_layers_answer_to_any_entitys_closed_month(self) -> None:
+        other = BusinessEntityFactory(company=self.company)
+        layers = [
+            ProductCogsFactory(
+                company=self.company,
+                product_variant=self.variant,
+                warehouse=self.stock.warehouse,
+                buying_entity=owner,
+                transaction_date=received,
+                original_qty=quantity,
+                remaining_qty=quantity,
+            )
+            for owner, received, quantity in (
+                (self.owner, date(2026, 1, 1), 1),
+                (None, date(2026, 2, 1), 10),
+            )
+        ]
+        self.close(datetime.fromisoformat(self.moment), other)
+
+        response = self.client.post(
+            "/inventory/adjust-costed/",
+            [self.adjustment(type="min", qty=3, reason="adjustment", occurred_at=self.moment)],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409, response.data)
+        for layer in layers:
+            layer.refresh_from_db()
+        self.stock.refresh_from_db()
+        self.assertEqual([layer.remaining_qty for layer in layers], [1, 10])
+        self.assertEqual(self.stock.physical_qty, 5)
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_past_dated_adjustments_count_in_that_month(self) -> None:
+        for endpoint in ("adjust", "bulk_update", "adjust-costed"):
+            with self.subTest(endpoint=endpoint):
+                response = self.post(endpoint, occurred_at=self.moment)
+                self.assertEqual(response.status_code, 200, response.data)
+
+        self.assertEqual(
+            set(StockMovement.objects.values_list("occurred_at", flat=True)),
+            {datetime.fromisoformat(self.moment)},
+        )
+        report = self.client.get(reverse("stock-movement-closing"), {"month": "2026-03"})
+        self.assertEqual([row["adj_qty"] for row in report.data], [3])
+
+    def test_future_and_naive_dates_are_rejected(self) -> None:
+        for endpoint in ("adjust", "bulk_update", "adjust-costed"):
+            for occurred_at in ("2999-01-01T00:00:00+07:00", "2026-03-10T12:00:00"):
+                with self.subTest(endpoint=endpoint, occurred_at=occurred_at):
+                    response = self.post(endpoint, occurred_at=occurred_at)
+                    self.assertEqual(response.status_code, 400, response.data)
+        self.assert_nothing_written()
+
+    def test_closed_month_refuses_dated_and_undated_adjustments(self) -> None:
+        self.close(datetime.fromisoformat(self.moment))
+        self.close(timezone.now())
+        for endpoint in ("adjust", "bulk_update", "adjust-costed"):
+            for fields in ({"occurred_at": self.moment}, {}):
+                with self.subTest(endpoint=endpoint, fields=fields):
+                    response = self.post(endpoint, **fields)
+                    self.assertEqual(response.status_code, 409, response.data)
+                    self.assertEqual(response.data["code"], "period_closed")
+        self.assert_nothing_written()
+
+    def test_product_without_an_owner_uses_the_only_active_entity(self) -> None:
+        self.variant.product.business_entity = None
+        self.variant.product.save(update_fields=["business_entity"])
+        self.close(datetime.fromisoformat(self.moment))
+
+        response = self.post("adjust", occurred_at=self.moment)
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assert_nothing_written()
+
+    def test_one_item_in_a_closed_month_refuses_the_whole_batch(self) -> None:
+        self.close(datetime.fromisoformat(self.moment))
+        for endpoint, extra in (("bulk_update", {}), ("adjust-costed", {"unit_cost": "10.00"})):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.post(
+                    f"/inventory/{endpoint}/",
+                    [
+                        self.adjustment(occurred_at="2026-04-10T12:00:00+07:00", **extra),
+                        self.adjustment(occurred_at=self.moment, **extra),
+                    ],
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 409, response.data)
+        self.assert_nothing_written()
+
+    def test_backdated_adjustment_and_endorsement_share_a_month_in_costs_and_earnings(
+        self,
+    ) -> None:
+        PeriodCloseFactory(company=self.company, business_entity=self.owner, period="2025-12")
+        increase = self.post("adjust-costed", qty=3, occurred_at=self.moment)
+        endorsement = self.client.post(
+            "/inventory/adjust-costed/",
+            [self.adjustment(type="min", qty=2, reason="endorse", occurred_at=self.moment)],
+            format="json",
+        )
+        self.assertEqual(increase.status_code, 200, increase.data)
+        self.assertEqual(endorsement.status_code, 200, endorsement.data)
+
+        params = {"scope": f"entity:{self.owner.id}", "period": "2026-03"}
+        statement = self.client.get("/finance/reports/income-statement/", params)
+        position = self.client.get("/finance/reports/financial-position/", params)
+
+        cogs = next(line["amount"] for line in statement.data["lines"] if line["key"] == "cogs")
+        earnings = next(
+            line["amount"]
+            for line in position.data["liabilities_equity"]
+            if line["key"] == "retained_earnings"
+        )
+        self.assertEqual(cogs, "20")
+        # 30 gained by the adjustment, less the 20 endorsed.
+        self.assertEqual(earnings, "10")
+
+    def test_occurred_at_leaves_the_received_date_alone(self) -> None:
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=self.variant,
+            warehouse=self.stock.warehouse,
+            buying_entity=self.owner,
+            transaction_date=date(2026, 2, 1),
+        )
+
+        response = self.post("adjust-costed", received_date="2026-01-15", occurred_at=self.moment)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        layer = ProductCogs.objects.get(is_manually_costed=True)
+        self.assertEqual(layer.transaction_date, date(2026, 1, 15))
+
+    def test_default_layer_date_is_the_adjustment_date_in_company_time(self) -> None:
+        response = self.post("adjust-costed", occurred_at="2026-03-10T01:00:00+07:00")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(ProductCogs.objects.get().transaction_date, date(2026, 3, 10))
+
+    def unown_product(self) -> BusinessEntity:
+        """Leave the product ownerless among two active entities; return the second one."""
+        self.variant.product.business_entity = None
+        self.variant.product.save(update_fields=["business_entity"])
+        return BusinessEntityFactory(company=self.company)
+
+    def test_unowned_stock_answers_to_any_entitys_closed_month(self) -> None:
+        other = self.unown_product()
+        self.close(datetime.fromisoformat(self.moment), other)
+        for endpoint in ("adjust", "bulk_update"):
+            with self.subTest(endpoint=endpoint):
+                response = self.post(endpoint, occurred_at=self.moment)
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertEqual(response.data["code"], "period_closed")
+        self.assert_nothing_written()
+
+    def test_reducing_unowned_layers_answers_to_any_entitys_closed_month(self) -> None:
+        other = BusinessEntityFactory(company=self.company)
+        layer = ProductCogsFactory(
+            company=self.company,
+            product_variant=self.variant,
+            warehouse=self.stock.warehouse,
+            buying_entity=None,
+        )
+        self.close(datetime.fromisoformat(self.moment), other)
+
+        response = self.client.post(
+            "/inventory/adjust-costed/",
+            [self.adjustment(type="min", reason="adjustment", occurred_at=self.moment)],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409, response.data)
+        layer.refresh_from_db()
+        self.stock.refresh_from_db()
+        self.assertEqual((layer.remaining_qty, self.stock.physical_qty), (50, 5))
+        self.assertFalse(StockMovement.objects.exists())
+
+    def test_an_owned_item_does_not_hide_an_unowned_one_in_the_same_batch(self) -> None:
+        owned = ProductVariantWarehouseFactory(
+            product_variant=ProductVariantFactory(
+                company=self.company,
+                product__company=self.company,
+                product__business_entity=self.owner,
+            ),
+            warehouse=self.stock.warehouse,
+            physical_qty=5,
+        )
+        other = self.unown_product()
+        self.close(datetime.fromisoformat(self.moment), other)
+        items = [
+            self.adjustment(occurred_at=self.moment),
+            self.adjustment(variant_id=str(owned.product_variant.id), occurred_at=self.moment),
+        ]
+        for batch in (items, items[::-1]):
+            with self.subTest(first=batch[0]["variant_id"]):
+                response = self.client.post("/inventory/bulk_update/", batch, format="json")
+                self.assertEqual(response.status_code, 409, response.data)
+        owned.refresh_from_db()
+        self.assertEqual(owned.physical_qty, 5)
+        self.assert_nothing_written()
