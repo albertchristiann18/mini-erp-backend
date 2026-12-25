@@ -1,4 +1,5 @@
 from apps.marketplace.models import Brand, BusinessEntity, MarketplaceConnection
+from apps.marketplace.tiktok.models import TikTokShop
 from core.models import Company
 from core.selectors import get_or_not_found
 
@@ -20,3 +21,10 @@ def get_company_channel(company: Company, channel_id: object) -> MarketplaceConn
     return get_or_not_found(
         MarketplaceConnection.objects.all(), "Channel not found", id=channel_id, company=company
     )
+
+
+def get_tiktok_channel(shop: TikTokShop) -> MarketplaceConnection | None:
+    """The sales channel of the company's TikTok shop, if connected."""
+    return MarketplaceConnection.objects.filter(
+        tiktok_shop=shop, company=shop.company, platform="TIKTOK"
+    ).first()

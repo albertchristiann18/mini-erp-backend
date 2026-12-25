@@ -44,7 +44,6 @@ class Product(DefaultModel):
     description = models.TextField(blank=True, null=True)
     sku_code = models.CharField(
         max_length=100,
-        unique=True,
         editable=False,
     )
 
@@ -74,6 +73,18 @@ class Product(DefaultModel):
 
     class Meta:
         db_table = "master_product"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["business_entity", "sku_code"],
+                condition=models.Q(business_entity__isnull=False),
+                name="product_sku_unique_per_entity",
+            ),
+            models.UniqueConstraint(
+                fields=["company", "sku_code"],
+                condition=models.Q(business_entity__isnull=True),
+                name="product_sku_unique_without_entity",
+            ),
+        ]
 
     def get_shopee_reguler_shipping(self) -> Any:
         """Combines General Reguler and Shopee-specific Reguler expeditions"""
@@ -127,9 +138,14 @@ class ProductVariant(DefaultModel):
     )
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")
     name = models.CharField(max_length=255)
-    sku_variant_code = models.CharField(
-        max_length=100,
-        unique=True,
+    sku_variant_code = models.CharField(max_length=100)
+    # Copy of product.business_entity for the unique rule (set by DB trigger); read the product's.
+    business_entity = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        null=True,
+        editable=False,
+        related_name="+",
     )
 
     variant_values = models.JSONField(default=dict)
@@ -157,6 +173,18 @@ class ProductVariant(DefaultModel):
 
     class Meta:
         db_table = "master_productvariant"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["business_entity", "sku_variant_code"],
+                condition=models.Q(business_entity__isnull=False),
+                name="variant_sku_unique_per_entity",
+            ),
+            models.UniqueConstraint(
+                fields=["company", "sku_variant_code"],
+                condition=models.Q(business_entity__isnull=True),
+                name="variant_sku_unique_without_entity",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.sku_variant_code}-{self.name}"

@@ -41,6 +41,32 @@ def get_import_channel(company: "Company", channel_id: str) -> MarketplaceConnec
     return channel
 
 
+def build_sales_variant_map(
+    company: "Company", channel_id: str, parsed_orders: list[ParsedSalesOrder]
+) -> dict[str, str]:
+    """SKU code -> variant id, matched within the channel's business entity only.
+
+    Refuses a code the company has only outside that entity: the import deletes the company's
+    orders first, so skipping such a line would lose it. Codes unknown to the company are skipped.
+    """
+    from apps.catalog.selectors import variants_by_sku
+
+    channel = get_import_channel(company, channel_id)
+    skus = {item.sku_code for order in parsed_orders for item in order.items}
+    matches, _ = variants_by_sku(
+        company.pk, skus, business_entity_id=getattr(channel, "business_entity_id")
+    )
+    elsewhere, ambiguous = variants_by_sku(company.pk, skus - matches.keys())
+    refused = sorted(elsewhere.keys() | ambiguous)
+    if refused:
+        more = f" and {len(refused) - 10} more" if len(refused) > 10 else ""
+        raise ValidationError(
+            f"SKU codes not in the channel's business entity: {', '.join(refused[:10])}{more}. "
+            "Assign these products to that entity first."
+        )
+    return {sku: str(variant.pk) for sku, variant in matches.items()}
+
+
 @dataclass
 class SalesImportResult:
     orders_created: int
