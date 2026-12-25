@@ -1,4 +1,6 @@
+from collections.abc import Iterable
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.db.models import Q
@@ -68,8 +70,21 @@ def closed_period_q(period: str) -> Q:
     )
 
 
+def lock_company_entities(company: Company) -> None:
+    # All, in pk order, before any order row: month close and intercompany posting lock entities too.
+    # NO KEY: conflicts with month close and itself, not with inserts that reference an entity.
+    entities = BusinessEntity.objects.select_for_update(no_key=True)
+    list(entities.filter(company=company).order_by("pk"))
+
+
+def assert_periods_open(company: Company, entity_ids: Iterable[Any], moment: datetime) -> None:
+    """Reject a moment inside a closed period, or at/before an openings period, of any entity."""
+    period = period_for(company, moment)
+    closes = PeriodClose.objects.filter(business_entity__in=entity_ids)
+    if closes.filter(closed_period_q(period)).exists():
+        raise PeriodClosed()
+
+
 def assert_period_open(entity: BusinessEntity, moment: datetime) -> None:
     """Reject a moment inside a closed period, or at/before the entity's openings period."""
-    period = period_for(entity.company, moment)
-    if PeriodClose.objects.filter(business_entity=entity).filter(closed_period_q(period)).exists():
-        raise PeriodClosed()
+    assert_periods_open(entity.company, [entity.pk], moment)

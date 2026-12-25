@@ -412,6 +412,7 @@ class SalesReturnServiceTest(TestCase):
         ret.status = SalesReturn.ReturnStatus.APPROVED
         ret.save()
         received_at = datetime(2026, 3, 10, 12, tzinfo=UTC)
+        SalesOrder.objects.filter(pk=so.pk).update(confirmed_date=datetime(2026, 3, 1, tzinfo=UTC))
 
         with patch("django.utils.timezone.now", return_value=received_at):
             self.return_service.receive_return(ret)

@@ -12,16 +12,23 @@ from rest_framework.response import Response
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
-from apps.finance.models import AccountsReceivable, RecapTransaction
+from apps.finance.models import AccountsReceivable, IntercompanyFifoPosting, RecapTransaction
 from apps.finance.services.period_service import period_for
 from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
+from apps.inventory.models import StockMovement
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder, SalesOrderItem, SalesReturn
 from apps.sales.selectors import filter_by_platform
 from apps.sales.serializers import SalesReturnCreateSerializer
 from apps.sales.services.sales_service import SalesOrderService
-from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory, SalesReturnFactory
+from apps.sales.tests.factories import (
+    SalesOrderFactory,
+    SalesOrderItemFactory,
+    SalesReturnFactory,
+    SalesReturnItemFactory,
+)
 from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
 from core.utils import generate_ulid
 
@@ -932,3 +939,252 @@ class SalesOrderSummaryTest(APITestCase):
             "/sales-orders/summary/", {"sales_channel": str(foreign.sales_channel.id)}
         )
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class SalesActionDateAPITest(APITestCase):
+    CONFIRMED_AT = dt.datetime.fromisoformat("2026-03-10T12:00:00+07:00")
+    LATER_AT = dt.datetime.fromisoformat("2026-04-15T12:00:00+07:00")
+
+    def setUp(self) -> None:
+        profile = UserProfileFactory(role="admin", user__is_staff=True)
+        self.company = profile.company
+        self.client.force_authenticate(user=profile.user)
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, platform="MANUAL"
+        )
+        product = ProductFactory(company=self.company, business_entity=self.entity)
+        self.variant = ProductVariantFactory(
+            product=product, company=self.company, total_available_qty=100
+        )
+        self.pvw = ProductVariantWarehouseFactory(
+            product_variant=self.variant,
+            warehouse=self.warehouse,
+            company=self.company,
+            physical_qty=100,
+        )
+        self.cogs = ProductCogsFactory(
+            product_variant=self.variant,
+            warehouse=self.warehouse,
+            company=self.company,
+            original_qty=100,
+            remaining_qty=100,
+            cogs_amount=50000,
+        )
+
+    def _order(self) -> SalesOrder:
+        order = SalesOrderFactory(
+            company=self.company, warehouse=self.warehouse, sales_channel=self.channel
+        )
+        SalesOrderItemFactory(
+            sales_order=order,
+            company=self.company,
+            product_variant=self.variant,
+            business_entity=self.entity,
+            quantity=5,
+        )
+        return order
+
+    def _post(self, url: str, occurred_at: dt.datetime | str | None = None) -> Response:
+        payload = {} if occurred_at is None else {"occurred_at": str(occurred_at)}
+        return self.client.post(url, payload, format="json")
+
+    def _confirmed_order(self) -> SalesOrder:
+        order = self._order()
+        response = self._post(f"/sales-orders/{order.pk}/confirm/", self.CONFIRMED_AT)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        order.refresh_from_db()
+        return order
+
+    def _approved_return(self, order: SalesOrder) -> SalesReturn:
+        sales_return = SalesReturnFactory(sales_order=order, status="APPROVED")
+        SalesReturnItemFactory(
+            sales_return=sales_return, sales_order_item=order.items.get(), quantity=2
+        )
+        return sales_return
+
+    def _close(self, moment: dt.datetime, entity: BusinessEntity | None = None) -> None:
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=entity or self.entity,
+            period=period_for(self.company, moment),
+            is_opening=False,
+        )
+
+    def _register_events(self, moment: dt.datetime) -> list[str]:
+        response = self.client.get(
+            "/finance/cogs-sales/",
+            {"scope": f"entity:{self.entity.pk}", "period": period_for(self.company, moment)},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return sorted(row["event"] for row in response.data["results"])
+
+    def _movement_date(self, movement_type: str) -> dt.datetime:
+        return StockMovement.objects.get(movement_type=movement_type).occurred_at
+
+    def test_backdated_confirm_counts_in_its_own_month(self) -> None:
+        self._close(timezone.now())
+
+        self._confirmed_order()
+
+        self.assertEqual(self._register_events(self.CONFIRMED_AT), ["SALE"])
+        self.assertEqual(
+            self._movement_date(StockMovement.MovementType.OUTBOUND), self.CONFIRMED_AT
+        )
+
+    def test_backdated_cancel_counts_in_its_own_month(self) -> None:
+        order = self._confirmed_order()
+        self._close(timezone.now())
+
+        response = self._post(f"/sales-orders/{order.pk}/cancel/", self.LATER_AT)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(self._register_events(self.LATER_AT), ["CANCELLATION"])
+        self.assertEqual(self._movement_date(StockMovement.MovementType.RETURN), self.LATER_AT)
+
+    def test_backdated_return_counts_in_its_own_month(self) -> None:
+        sales_return = self._approved_return(self._confirmed_order())
+        self._close(timezone.now())
+
+        response = self._post(f"/sales-returns/{sales_return.pk}/receive/", self.LATER_AT)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(self._register_events(self.LATER_AT), ["RETURN"])
+        self.assertEqual(self._movement_date(StockMovement.MovementType.RETURN), self.LATER_AT)
+        sales_return.refresh_from_db()
+        self.assertEqual(sales_return.return_date, self.LATER_AT)
+        self.assertIsNone(sales_return.refund_date)
+
+    def test_future_date_or_date_without_offset_is_rejected(self) -> None:
+        pending = self._order()
+        confirmed = self._confirmed_order()
+        sales_return = self._approved_return(confirmed)
+
+        for url in (
+            f"/sales-orders/{pending.pk}/confirm/",
+            f"/sales-orders/{confirmed.pk}/cancel/",
+            f"/sales-returns/{sales_return.pk}/receive/",
+        ):
+            for occurred_at in ("2999-01-01T00:00:00+07:00", "2026-04-15T12:00:00"):
+                with self.subTest(url=url, occurred_at=occurred_at):
+                    response = self._post(url, occurred_at)
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("95"))
+
+    def test_closed_seller_month_refuses_every_action(self) -> None:
+        pending = self._order()
+        confirmed = self._confirmed_order()
+        sales_return = self._approved_return(confirmed)
+        self._close(self.LATER_AT)
+        self._close(timezone.now())
+
+        for url in (
+            f"/sales-orders/{pending.pk}/confirm/",
+            f"/sales-orders/{confirmed.pk}/cancel/",
+            f"/sales-returns/{sales_return.pk}/receive/",
+        ):
+            for occurred_at in (self.LATER_AT, None):
+                with self.subTest(url=url, occurred_at=occurred_at):
+                    response = self._post(url, occurred_at)
+                    self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+                    self.assertEqual(response.data, {"code": "period_closed"})
+
+        for record, expected in (
+            (pending, "PENDING"),
+            (confirmed, "CONFIRMED"),
+            (sales_return, "APPROVED"),
+        ):
+            record.refresh_from_db()
+            self.assertEqual(record.status, expected)
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("95"))
+
+    def test_cancel_or_return_dated_before_confirmation_is_rejected(self) -> None:
+        order = self._confirmed_order()
+        sales_return = self._approved_return(order)
+        earlier = self.CONFIRMED_AT - dt.timedelta(minutes=1)
+
+        for url in (
+            f"/sales-orders/{order.pk}/cancel/",
+            f"/sales-returns/{sales_return.pk}/receive/",
+        ):
+            with self.subTest(url=url):
+                response = self._post(url, earlier)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("before the order was confirmed", response.data["error"])
+
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("95"))
+
+    def test_status_update_in_closed_month_is_refused(self) -> None:
+        pending = self._order()
+        confirmed = self._confirmed_order()
+        self._close(timezone.now())
+
+        for order, new_status, expected in (
+            (pending, "CONFIRMED", "PENDING"),
+            (pending, "CANCELLED", "PENDING"),
+            (confirmed, "CANCELLED", "CONFIRMED"),
+        ):
+            with self.subTest(order=expected, new_status=new_status):
+                response = self.client.patch(
+                    f"/sales-orders/{order.pk}/", {"status": new_status}, format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+                order.refresh_from_db()
+                self.assertEqual(order.status, expected)
+
+        self.pvw.refresh_from_db()
+        self.assertEqual(self.pvw.physical_qty, Decimal("95"))
+
+    def _stock_of_another_entity(self) -> BusinessEntity:
+        owner = BusinessEntityFactory(company=self.company)
+        self.cogs.buying_entity = owner
+        self.cogs.save(update_fields=["buying_entity"])
+        return owner
+
+    def _assert_reversal_in_first_open_owner_month(self, amount: Decimal) -> None:
+        posting = IntercompanyFifoPosting.objects.get(amount__lt=0)
+        self.assertEqual(
+            posting.owner_period,
+            period_for(self.company, self.LATER_AT + dt.timedelta(days=31)),
+        )
+        self.assertEqual(posting.seller_period, period_for(self.company, self.LATER_AT))
+        self.assertEqual(posting.amount, amount)
+
+    def test_closed_owner_month_does_not_refuse_the_cancellation(self) -> None:
+        owner = self._stock_of_another_entity()
+        order = self._confirmed_order()
+        self._close(self.LATER_AT, owner)
+
+        response = self._post(f"/sales-orders/{order.pk}/cancel/", self.LATER_AT)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self._assert_reversal_in_first_open_owner_month(Decimal("-250000"))
+
+    def test_closed_owner_month_does_not_refuse_the_return(self) -> None:
+        owner = self._stock_of_another_entity()
+        sales_return = self._approved_return(self._confirmed_order())
+        self._close(self.LATER_AT, owner)
+
+        response = self._post(f"/sales-returns/{sales_return.pk}/receive/", self.LATER_AT)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self._assert_reversal_in_first_open_owner_month(Decimal("-100000"))
+
+    def test_closed_owner_month_moves_the_debt_instead_of_refusing_the_sale(self) -> None:
+        owner = self._stock_of_another_entity()
+        self._close(self.CONFIRMED_AT, owner)
+
+        self._confirmed_order()
+
+        posting = IntercompanyFifoPosting.objects.get()
+        self.assertEqual(
+            posting.owner_period,
+            period_for(self.company, self.CONFIRMED_AT + dt.timedelta(days=31)),
+        )
+        self.assertEqual(posting.seller_period, period_for(self.company, self.CONFIRMED_AT))
+        self.assertEqual(posting.amount, Decimal("250000"))
