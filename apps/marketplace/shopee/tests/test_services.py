@@ -25,6 +25,7 @@ from apps.marketplace.shopee.product_match import ShopeeProductMatchService
 from apps.marketplace.shopee.product_push import ShopeeProductPushService
 from apps.marketplace.shopee.stock_sync import ShopeeStockSyncService
 from apps.marketplace.shopee.tests.factories import ShopeeShopFactory, ShopeeWebhookLogFactory
+from apps.marketplace.shopee.tests.test_views import webhook_digest
 from apps.marketplace.shopee.webhook_handler import WebhookProcessor
 from apps.marketplace.tests.factories import MarketplaceConnectionFactory, MarketplaceFactory
 from apps.purchasing.models import PurchaseOrder
@@ -432,10 +433,12 @@ class TestShopeeOrderWebhook(TestCase):
                 "status": "READY_TO_SHIP",
             }
         )
+        signature = webhook_digest(self.shop.partner_key, payload.encode()).hex()
         resp = self.client.post(
             "/shopee/webhook/",
             data=payload,
             content_type="application/json",
+            HTTP_AUTHORIZATION=signature,
         )
 
         self.assertEqual(resp.status_code, 200)

@@ -23,10 +23,13 @@ from core.permissions import IsStaffOrReadOnly
 logger = logging.getLogger(__name__)
 
 
-def _verify_signature(app_secret: str, raw_body: bytes, signature: str) -> bool:
+def _verify_signature(app_key: str, app_secret: str, raw_body: bytes, signature: str) -> bool:
     """Verify HMAC-SHA256 webhook signature."""
-    computed = hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(computed, signature)
+    if not app_key or not app_secret or not signature:
+        return False
+    message = app_key.encode() + raw_body
+    computed = hmac.new(app_secret.encode(), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(computed.encode(), signature.encode(errors="replace"))
 
 
 @csrf_exempt
@@ -39,22 +42,27 @@ def tiktok_webhook(request: HttpRequest) -> JsonResponse:
     raw_body = request.body
 
     try:
-        payload = json.loads(raw_body)
-    except json.JSONDecodeError:
+        payload = json.loads(raw_body.decode())
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
         return JsonResponse({"error": "invalid json"}, status=400)
 
     event_type = payload.get("type", "")
     shop_id = payload.get("shop_id", "")
-    signature = request.headers.get("X-Tiktok-Signature", "")
+    signature = request.headers.get("Authorization", "")
 
+    # NUL and lone surrogates are unprintable and would make the database driver raise.
+    shop_id_text = str(shop_id) if type(shop_id) in (int, str) else ""
     shop = None
-    if shop_id:
-        try:
-            shop = TikTokShop.objects.get(shop_id=shop_id, is_active=True)
-            if signature and not _verify_signature(shop.app_secret, raw_body, signature):
-                logger.warning(f"Webhook signature mismatch for TikTok shop {shop_id}")
-        except TikTokShop.DoesNotExist:
-            logger.warning(f"Webhook received for unknown TikTok shop_id={shop_id}")
+    if shop_id_text and shop_id_text.isprintable():
+        shop = TikTokShop.objects.filter(shop_id=shop_id_text, is_active=True).first()
+
+    if shop is None or not _verify_signature(shop.app_key, shop.app_secret, raw_body, signature):
+        logger.warning(
+            f"TikTok webhook refused (shop_id={shop_id_text[:64]!r}, found={shop is not None})"
+        )
+        return JsonResponse({"error": "invalid signature"}, status=401)
 
     log = TikTokWebhookLog.objects.create(
         shop=shop,

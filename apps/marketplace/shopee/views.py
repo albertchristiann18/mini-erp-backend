@@ -1,7 +1,6 @@
-import hashlib
-import hmac
 import json
 import logging
+import re
 
 from django.db.models import QuerySet
 from django.http import HttpRequest, JsonResponse
@@ -18,6 +17,7 @@ from apps.marketplace.shopee.serializers import (
     ShopeeSyncLogSerializer,
     ShopeeWebhookLogSerializer,
 )
+from apps.marketplace.shopee.utils import verify_webhook_signature
 from apps.marketplace.shopee.webhook_handler import WebhookProcessor
 from core.permissions import IsStaffOrReadOnly
 
@@ -34,32 +34,37 @@ def shopee_webhook(request: HttpRequest) -> JsonResponse:
     raw_body = request.body
 
     try:
-        payload = json.loads(raw_body)
-    except json.JSONDecodeError:
+        payload = json.loads(raw_body.decode())
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
         return JsonResponse({"error": "invalid json"}, status=400)
 
     shop_id = payload.get("shop_id") or payload.get("shopid")
     event_code = payload.get("code", 0)
-
     shopee_signature = request.headers.get("Authorization", "")
 
+    # Only an int or a digit string that fits a BigIntegerField may reach the query.
+    shop_id_text = str(shop_id) if type(shop_id) in (int, str) else ""
+    shop = None
+    if re.fullmatch(r"[0-9]{1,19}", shop_id_text) and int(shop_id_text) < 2**63:
+        shop = ShopeeShop.objects.filter(shop_id=int(shop_id_text), is_active=True).first()
+
+    if shop is None or not verify_webhook_signature(
+        shop.partner_key, request.build_absolute_uri(), raw_body, shopee_signature
+    ):
+        logger.warning(
+            f"Shopee webhook refused (shop_id={shop_id_text[:64]!r}, found={shop is not None})"
+        )
+        return JsonResponse({"error": "invalid signature"}, status=401)
+
     log = ShopeeWebhookLog.objects.create(
-        shop_id=shop_id or 0,
+        shop_id=shop.shop_id,
         event_code=event_code,
         payload=payload,
         signature=shopee_signature,
         processed=False,
     )
-
-    # Verify signature if we have the shop
-    if shop_id:
-        try:
-            shop = ShopeeShop.objects.get(shop_id=shop_id, is_active=True)
-            expected = hmac.new(shop.partner_key.encode(), raw_body, hashlib.sha256).hexdigest()
-            if shopee_signature and not hmac.compare_digest(expected, shopee_signature):
-                logger.warning(f"Webhook signature mismatch for shop {shop_id}")
-        except ShopeeShop.DoesNotExist:
-            logger.warning(f"Webhook received for unknown shop_id={shop_id}")
 
     processor = WebhookProcessor()
     processor.process(log)
