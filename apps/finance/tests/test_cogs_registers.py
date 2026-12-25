@@ -181,6 +181,8 @@ class CogsRegistersTest(APITestCase):
             sale(day, 1, "10", "4")
         cancelled, cancelled_item = sale(5, 2, "100", "0")
         self.cancel(cancelled, cancelled_item, datetime(2026, 9, 22, 12, tzinfo=WIB), "30")
+        cancelled.marketplace_order_number = "TYPED-CANCELLED"
+        cancelled.save(update_fields=["marketplace_order_number"])
         returned_order, returned_item = sale(6, 2, "200", "40")
         received = SalesReturnFactory(
             sales_order=returned_order,
@@ -230,6 +232,7 @@ class CogsRegistersTest(APITestCase):
                 id=f"{cancelled_item.id}-cancellation",
                 order_id=str(cancelled.id),
                 order_number=cancelled.order_number,
+                marketplace_order_number="TYPED-CANCELLED",
                 channel=str(self.channel.id),
                 sku=cancelled_item.product_variant.sku_variant_code,
                 quantity=-2,
@@ -263,6 +266,10 @@ class CogsRegistersTest(APITestCase):
                 gross="0",
                 refund="70",
             )
+            cancelled_sale = next(row for row in rows if row["id"] == str(cancelled_item.id))
+            self.assert_fields(
+                cancelled_sale, event="SALE", marketplace_order_number="TYPED-CANCELLED"
+            )
             release, wallet_row = rows[1], rows[0]
             self.assert_fields(
                 release,
@@ -285,6 +292,7 @@ class CogsRegistersTest(APITestCase):
                 confirmed=None,
                 order_id=None,
                 order_number=None,
+                marketplace_order_number=None,
                 channel=str(self.channel.id),
                 sku=None,
                 quantity=0,
@@ -529,6 +537,7 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(sales.data["results"][0]["event"], "SALE")
         self.assertIsNone(sales.data["results"][0]["occurred_at"])
         self.assertIsNone(sales.data["results"][0]["refund"])
+        self.assertIsNone(sales.data["results"][0]["marketplace_order_number"])
         self.assertEqual(sales.data["results"][0]["source_month"], "2026-09")
         self.assertEqual(self.get_register("sales", date_from="2026-09-01").data["count"], 0)
         endorse = self.get_register("endorse")
