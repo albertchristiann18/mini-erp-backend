@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from django.test import TestCase
@@ -10,7 +10,8 @@ from apps.finance.financial_position_stock import (
 )
 from apps.finance.models import PurchaseOrderUpcomingEntry
 from apps.finance.tests.test_financial_position import UpcomingFactory
-from apps.inventory.tests.factories import ProductCogsFactory
+from apps.inventory.models import StockMovement
+from apps.inventory.tests.factories import ProductCogsFactory, StockMovementFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, PurchaseOrderFactory
 from core.factories import CompanyFactory
@@ -57,6 +58,29 @@ class FinancialPositionStockTest(TestCase):
             [row["amount"] for row in rows["Upcoming Inventory"]], [Decimal("100"), Decimal("-30")]
         )
         self.assertEqual([row["amount"] for row in rows["Inventory"]], [Decimal("30")])
+
+    def test_endorsement_enters_the_ledger_in_its_event_month_not_its_entry_month(self):
+        company = CompanyFactory()
+        entity = BusinessEntityFactory(company=company)
+        movement = StockMovementFactory(
+            company=company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            occurred_at=datetime(2026, 9, 10, tzinfo=UTC),
+            valuation_by_entity=[{"entity_id": str(entity.id), "amount": "-12.50"}],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 8, 10, tzinfo=UTC))
+        august, september, october = (datetime(2026, month, 1, tzinfo=UTC) for month in (8, 9, 10))
+        rows = financial_position_stock_rows(
+            company, entity, september, october, include_receipts=True
+        )
+        self.assertEqual(
+            [(row["label"], row["timestamp"]) for row in rows["Inventory"]],
+            [("Endorse", datetime(2026, 9, 10, tzinfo=UTC))],
+        )
+        rows = financial_position_stock_rows(
+            company, entity, august, september, include_receipts=True
+        )
+        self.assertEqual(rows["Inventory"], [])
 
     def test_owned_stock_uses_exact_and_legacy_costs(self):
         company = CompanyFactory()

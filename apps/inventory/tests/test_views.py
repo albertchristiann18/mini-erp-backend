@@ -704,7 +704,10 @@ class StockMovementAPITest(APITestCase):
                 physical_qty=10,
             )
             StockMovementFactory(
-                company=self.company, warehouse=self.warehouse_a, product_variant=variant
+                company=self.company,
+                warehouse=self.warehouse_a,
+                product_variant=variant,
+                occurred_at=datetime(2026, 5, 1, tzinfo=UTC),
             )
         response = self.client.get(url, {"month": "2026-05", "warehouse": str(self.warehouse_a.pk)})
         self.assertEqual(response.status_code, status.HTTP_200_OK)

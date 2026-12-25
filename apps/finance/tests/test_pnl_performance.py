@@ -13,6 +13,8 @@ from apps.finance.tests.factories import (
     RecapTransactionFactory,
     ShopeeIncomeEntryFactory,
 )
+from apps.inventory.models import StockMovement
+from apps.inventory.tests.factories import StockMovementFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory, SalesReturnFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
@@ -77,6 +79,29 @@ class PnlPerformanceTest(APITestCase):
             line_total=Decimal(amount),
             actual_cogs_total=Decimal(cogs),
         )
+
+    def test_endorsement_counts_in_its_event_month_not_its_entry_month(self):
+        PeriodCloseFactory(company=self.company, business_entity=self.entity, period="2025-12")
+        movement = StockMovementFactory(
+            company=self.company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            occurred_at=datetime(2026, 9, 10, 12, tzinfo=WIB),
+            valuation_by_entity=[
+                {"entity_id": str(self.entity.id), "quantity": -1, "amount": "-25"}
+            ],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(
+            cdate=datetime(2026, 8, 10, 12, tzinfo=WIB)
+        )
+        performance = self.report("2026-08", "2026-09")
+        self.assertEqual([row["cogs"] for row in performance.data["months"]], ["0", "25"])
+        for month, expected in (("2026-08", "0"), ("2026-09", "25")):
+            statement = self.client.get(
+                "/finance/reports/income-statement/",
+                {"scope": f"entity:{self.entity.id}", "period": month},
+            )
+            cogs = next(line["amount"] for line in statement.data["lines"] if line["key"] == "cogs")
+            self.assertEqual(cogs, expected)
 
     def test_live_range_uses_previous_month_and_zero_denominator(self):
         PeriodCloseFactory(company=self.company, business_entity=self.entity, period="2025-12")
