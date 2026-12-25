@@ -14,6 +14,7 @@ from apps.finance.views import (
     FinancialPositionView,
     HeldShopeeOrderFixView,
     HeldShopeeOrderView,
+    IntercompanyBalanceView,
     OpeningsViewSet,
     PeriodCloseHistoryView,
     PnlPerformanceView,
@@ -38,6 +39,7 @@ router.register(r"finance/subcategories", SubcategoryViewSet, basename="subcateg
 
 urlpatterns = [
     path("finance/dashboard-kpis/", DashboardKPIView.as_view()),
+    path("finance/intercompany/balance/", IntercompanyBalanceView.as_view()),
     path("finance/periods/close-check/", CloseCheckView.as_view()),
     path("finance/periods/close/", ClosePeriodView.as_view()),
     path("finance/periods/reopen/", ReopenPeriodView.as_view()),

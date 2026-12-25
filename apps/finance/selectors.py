@@ -78,6 +78,20 @@ def get_company_cash_account(
     )
 
 
+def get_company_recap(company: Company, recap_id: object) -> RecapTransaction:
+    """The company's RecapTransaction with its accounts and pair, else 404."""
+    return get_or_not_found(
+        RecapTransaction.objects.select_related(
+            "cash_account__business_entity",
+            "subcategory",
+            "transfer_pair__cash_account__business_entity",
+        ),
+        "Recap transaction not found",
+        id=recap_id,
+        company=company,
+    )
+
+
 def list_subcategories(
     company: Company, category: str | None = None, is_active: bool | None = None
 ) -> QuerySet[Subcategory]:
@@ -259,7 +273,7 @@ def recap_listing(
         cash_account__business_entity__in=entities,
         occurred_at__gt=start,
         occurred_at__lte=end,
-    ).select_related("subcategory", "cash_account")
+    ).select_related("subcategory", "cash_account", "transfer_pair__cash_account")
     # Movements before the range start: up to the period start, or up to the first day shown.
     before = Q(occurred_at__lte=start)
     if "date_from" in params:
