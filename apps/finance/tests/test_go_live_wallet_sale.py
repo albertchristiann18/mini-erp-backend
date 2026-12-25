@@ -205,7 +205,16 @@ class GoLiveWalletSaleTest(APITestCase):
         summary = register.data["summary"]
         self.assertEqual((summary["gross"], summary["cogs"]), ("121", "0"))
         self.assertEqual(summary["pre_go_live_release_gross"], "0")
-        self.assertEqual(register.data["count"], 0)
+        self.assertEqual(register.data["count"], 1)
+        row = register.data["results"][0]
+        self.assertEqual(
+            (row["event"], row["gross"], row["cogs"], row["refund"]),
+            ("PRE_GO_LIVE_RELEASE", "121", "0", None),
+        )
+        self.assertEqual(
+            (row["confirmed"], row["order_id"], row["order_number"], row["sku"]),
+            (None, None, None, None),
+        )
 
         position = self.client.get("/finance/reports/financial-position/", params)
         self.assertEqual(position.status_code, 200)

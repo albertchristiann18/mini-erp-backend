@@ -3,13 +3,18 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from django.db.models import Q, Sum
+from django.db.models import prefetch_related_objects
 
-from apps.finance.models import PeriodClose
+from apps.finance.models import PeriodClose, RecapTransaction
 from apps.finance.report_selectors import (
+    CogsEvent,
+    SalesEvent,
+    _income_entries,
     _money,
+    _sales_inputs,
     confirmed_sale_cogs,
-    sales_opening_ends,
+    counted_sale_items,
+    sales_events,
     sales_postings,
 )
 from apps.finance.selectors import (
@@ -19,11 +24,12 @@ from apps.finance.selectors import (
     period_header,
     resolve_scope,
 )
+from apps.finance.services.go_live_wallet_service import go_live_wallet_sales
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.inventory.models import StockMovement
 from apps.marketplace.models import MarketplaceConnection
 from apps.marketplace.selectors import get_company_channel
-from apps.sales.models import SalesOrderItem
+from apps.sales.models import SalesOrderItem, SalesReturnItem
 from core.models import Company
 
 
@@ -37,22 +43,25 @@ def _dates(rows: Any, field: str, params: dict[str, Any]) -> Any:
     return rows
 
 
+def _matches(sku: str | None, moment: datetime | None, params: dict[str, Any]) -> bool:
+    if params.get("sku") and params["sku"].lower() not in (sku or "").lower():
+        return False
+    if moment is None:
+        return not (params.get("date_from") or params.get("date_to"))
+    date = moment.astimezone(COMPANY_TZ).date()
+    return not (params.get("date_from") and date < params["date_from"]) and not (
+        params.get("date_to") and date > params["date_to"]
+    )
+
+
 def _frozen_rows(
     rows: list[dict[str, Any]], date_key: str, params: dict[str, Any]
 ) -> list[dict[str, Any]]:
     result = []
     for row in rows:
         value = row.get(date_key)
-        date = datetime.fromisoformat(value).astimezone(COMPANY_TZ).date() if value else None
-        if params.get("sku") and params["sku"].lower() not in (row.get("sku") or "").lower():
-            continue
-        if date is None and (params.get("date_from") or params.get("date_to")):
-            continue
-        if date is not None and params.get("date_from") and date < params["date_from"]:
-            continue
-        if date is not None and params.get("date_to") and date > params["date_to"]:
-            continue
-        result.append({**row, "status": PeriodClose.Status.CLOSED})
+        if _matches(row.get("sku"), datetime.fromisoformat(value) if value else None, params):
+            result.append({**row, "status": PeriodClose.Status.CLOSED})
     return result
 
 
@@ -61,6 +70,55 @@ def _row_sort_key(row: dict[str, Any], date_key: str) -> tuple[bool, str, str]:
     if isinstance(value, str):
         value = datetime.fromisoformat(value)
     return (value is not None, value.astimezone(COMPANY_TZ).isoformat() if value else "", row["id"])
+
+
+def _sales_row_key(row: SalesOrderItem | dict[str, Any]) -> tuple[bool, str, str]:
+    if isinstance(row, SalesOrderItem):
+        row = {"id": str(row.id), "occurred_at": row.sales_order.confirmed_date}
+    return _row_sort_key(row, "occurred_at")
+
+
+def _event_money(amount: Decimal) -> str:
+    text = _money(amount)
+    return "0" if text == "-0" else text
+
+
+def _event_row(record: SalesEvent) -> dict[str, Any]:
+    source = record.source
+    row_id = str(source.pk)
+    sku = None
+    quantity = 0
+    order = None
+    if isinstance(source, SalesOrderItem):
+        # The sale row of the same item already uses the bare id.
+        row_id = f"{source.pk}-cancellation"
+        order = source.sales_order
+        sku = source.product_variant.sku_variant_code
+        quantity = -source.quantity
+    elif isinstance(source, SalesReturnItem):
+        order = source.sales_order_item.sales_order
+        sku = source.sales_order_item.product_variant.sku_variant_code
+        quantity = -source.quantity
+    elif not isinstance(source, RecapTransaction):
+        order = source.sales_order
+    return {
+        "id": row_id,
+        "event": record.event,
+        "occurred_at": record.occurred_at,
+        "confirmed": order.confirmed_date if order else None,
+        "order_id": str(order.pk) if order else None,
+        "order_number": order.order_number if order else None,
+        "channel": record.channel,
+        "sku": sku,
+        "quantity": quantity,
+        "cogs_per_unit": _event_money(record.cogs / quantity) if quantity else "0",
+        "cogs": _event_money(record.cogs),
+        "gross": _event_money(record.gross),
+        "refund": _event_money(record.refund) if record.event == CogsEvent.REFUND else None,
+        "fifo_layers": [],
+        "fifo_layers_complete": True,
+        "entity": record.entity,
+    }
 
 
 def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, Any]:
@@ -103,13 +161,27 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         if "cogs_sales" in item.snapshot
     }
     live_entities = [entity for entity in entities if str(entity.id) not in frozen]
+    live_ids = {str(entity.id) for entity in live_entities}
+    inputs = _sales_inputs(company, live_entities, start, end)
+    income = list(_income_entries(company, live_entities, start, end))
+    wallet = list(go_live_wallet_sales(company, live_entities, start, end))
+    inputs["wallet"] = [
+        {
+            "cash_account__business_entity_id": getattr(line.cash_account, "business_entity_id"),
+            "go_live_sales_channel_id": getattr(line, "go_live_sales_channel_id"),
+            "total": line.amount,
+        }
+        for line in wallet
+    ]
     postings = [
         (channel_id, posting)
         for snapshot in frozen.values()
         for channel_id, posting in snapshot["summaries"].items()
     ] + [
         (channel_id, posting)
-        for (_, channel_id), posting in sales_postings(company, live_entities, start, end).items()
+        for (_, channel_id), posting in sales_postings(
+            company, live_entities, start, end, income_entries=income, _inputs=inputs
+        ).items()
     ]
     wallet_gross = Decimal(0)
     for channel_id, posting in postings:
@@ -138,64 +210,66 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         ),
         Decimal(0),
     )
-    frozen_rows = [
-        row
-        for snapshot in frozen.values()
-        for row in _frozen_rows(snapshot["rows"], "confirmed", params)
-    ]
-    if channel:
-        frozen_rows = [row for row in frozen_rows if row["channel"] == str(channel)]
-    if not live_entities:
-        frozen_rows.sort(key=lambda row: _row_sort_key(row, "confirmed"), reverse=True)
-        return {
-            **header,
-            "summary": {key: _money(value) for key, value in totals.items()},
-            "rows": frozen_rows,
-        }
-    rows = (
-        SalesOrderItem.objects.filter(
-            company=company,
-            business_entity__in=live_entities,
-            sales_order__confirmed_date__gt=start,
-            sales_order__confirmed_date__lte=end,
-        )
-        .select_related("sales_order__sales_channel", "product_variant__product")
-        .prefetch_related("cogs_details")
-        .annotate(returned_cogs=Sum("salesreturnitem__reversed_cogs_total"))
+    # Snapshots frozen before events existed hold sale rows only.
+    frozen_rows = _frozen_rows(
+        [
+            {"event": CogsEvent.SALE, "occurred_at": row.get("confirmed"), "refund": None, **row}
+            for snapshot in frozen.values()
+            for row in snapshot["rows"]
+        ],
+        "occurred_at",
+        params,
     )
-    for entity_id, opening_end in sales_opening_ends(company, live_entities).items():
-        rows = rows.exclude(
-            Q(business_entity_id=entity_id) & Q(sales_order__confirmed_date__lte=opening_end)
+    rows: list[SalesOrderItem | dict[str, Any]] = [
+        row for row in frozen_rows if not channel or row["channel"] == str(channel)
+    ]
+
+    for _, item in counted_sale_items(inputs["items"], live_ids, inputs["opening_ends"]):
+        order = item.sales_order
+        if channel and str(order.sales_channel.pk) != channel:
+            continue
+        if _matches(item.product_variant.sku_variant_code, order.confirmed_date, params):
+            rows.append(item)
+
+    events = list(sales_events(company, live_ids, inputs, income))
+    events.extend(
+        SalesEvent(
+            CogsEvent.PRE_GO_LIVE_RELEASE,
+            str(getattr(line.cash_account, "business_entity_id")),
+            str(getattr(line, "go_live_sales_channel_id")),
+            line.occurred_at,
+            line,
+            gross=line.amount,
         )
-    if channel in platforms:
-        rows = rows.none()
-    elif channel:
-        rows = rows.filter(sales_order__sales_channel_id=channel)
-    if params.get("sku"):
-        rows = rows.filter(product_variant__sku_variant_code__icontains=params["sku"])
-    rows = _dates(rows, "sales_order__confirmed_date", params)
-    if not frozen_rows:
-        return {
-            **header,
-            "summary": {key: _money(value) for key, value in totals.items()},
-            "rows": rows.order_by("-sales_order__confirmed_date", "-id"),
-        }
-    statuses = {item["entity"]: item["status"] for item in header["statuses"]}
-    combined = frozen_rows + cogs_sales_rows(rows, statuses)
-    combined.sort(key=lambda row: _row_sort_key(row, "confirmed"), reverse=True)
+        for line in wallet
+    )
+    for record in events:
+        if channel and record.channel != channel:
+            continue
+        row = _event_row(record)
+        if _matches(row["sku"], record.occurred_at, params):
+            rows.append(row)
+
+    rows.sort(key=_sales_row_key, reverse=True)
     return {
         **header,
         "summary": {key: _money(value) for key, value in totals.items()},
-        "rows": combined,
+        "rows": rows,
     }
 
 
 def cogs_sales_rows(
     page: Iterable[SalesOrderItem | dict[str, Any]], status_by_entity: dict[str, str]
 ) -> list[dict[str, Any]]:
+    page = list(page)
+    prefetch_related_objects(
+        [item for item in page if isinstance(item, SalesOrderItem)], "cogs_details"
+    )
     rows = []
     for item in page:
         if isinstance(item, dict):
+            if "status" not in item:
+                item = {**item, "status": status_by_entity[item["entity"]]}
             rows.append(item)
             continue
         order = item.sales_order
@@ -235,6 +309,9 @@ def cogs_sales_rows(
         rows.append(
             {
                 "id": str(item.id),
+                "event": CogsEvent.SALE,
+                "occurred_at": order.confirmed_date,
+                "refund": None,
                 "confirmed": order.confirmed_date,
                 "order_id": str(order.id),
                 "order_number": order.order_number,

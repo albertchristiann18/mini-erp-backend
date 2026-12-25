@@ -1,10 +1,21 @@
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from django.db.models import Case, CharField, DecimalField, F, Q, Sum, Value, When
+from django.db.models import (
+    Case,
+    CharField,
+    DecimalField,
+    F,
+    Q,
+    Sum,
+    TextChoices,
+    Value,
+    When,
+)
 from django.db.models.functions import TruncMonth
 from django.db.models.query import QuerySet
 
@@ -30,6 +41,38 @@ EXPENSES = (
     (RecapCategory.OTHERS, "Other"),
     (RecapCategory.LOAN_INTEREST, "Loan Interest"),
 )
+
+
+class CogsEvent(TextChoices):
+    SALE = "SALE", "Sale"
+    CANCELLATION = "CANCELLATION", "Cancellation"
+    RETURN = "RETURN", "Return"
+    REFUND = "REFUND", "Refund"
+    PRE_GO_LIVE_RELEASE = "PRE_GO_LIVE_RELEASE", "Pre go-live release"
+
+
+# Posting key per event amount; sales_postings posts wallet lines to go_live_wallet_gross.
+EVENT_POSTING_KEYS: dict[CogsEvent, tuple[tuple[str, str], ...]] = {
+    CogsEvent.CANCELLATION: (("gross", "cancellation_gross"), ("cogs", "cancellation_cogs")),
+    CogsEvent.REFUND: (("refund", "refunds"),),
+    CogsEvent.RETURN: (("cogs", "returned_cogs"),),
+    CogsEvent.PRE_GO_LIVE_RELEASE: (
+        ("gross", "pre_go_live_release_gross"),
+        ("cogs", "pre_go_live_release_cogs"),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class SalesEvent:
+    event: CogsEvent
+    entity: str
+    channel: str
+    occurred_at: datetime
+    source: SalesOrderItem | SalesReturn | SalesReturnItem | ShopeeIncomeEntry | RecapTransaction
+    gross: Decimal = ZERO
+    cogs: Decimal = ZERO
+    refund: Decimal = ZERO
 
 
 def _money(amount: Decimal) -> str:
@@ -293,17 +336,21 @@ def consolidated_pnl(
     return result
 
 
+def _cancellation_cost(item: SalesOrderItem) -> Decimal:
+    return sum(
+        (
+            Decimal(entry["total_cost"])
+            for entry in item.sales_order.cancellation_cogs
+            if entry["item_id"] == str(item.id)
+        ),
+        ZERO,
+    )
+
+
 def confirmed_sale_cogs(item: SalesOrderItem, returned_cogs: Decimal | None) -> Decimal:
-    if item.sales_order.cancelled_date:
-        return sum(
-            (
-                Decimal(entry["total_cost"])
-                for entry in item.sales_order.cancellation_cogs
-                if entry["item_id"] == str(item.id)
-            ),
-            ZERO,
-        )
-    return item.actual_cogs_total + (returned_cogs or ZERO)
+    # The snapshot is net of received returns, the same as the live cost.
+    cost = _cancellation_cost(item) if item.sales_order.cancelled_date else item.actual_cogs_total
+    return cost + (returned_cogs or ZERO)
 
 
 def _income_entries(
@@ -339,7 +386,7 @@ def _sales_inputs(
                 sales_order__confirmed_date__gt=start,
                 sales_order__confirmed_date__lte=end,
             )
-            .select_related("sales_order__sales_channel", "business_entity")
+            .select_related("sales_order__sales_channel", "business_entity", "product_variant")
             .annotate(returned_cogs=Sum("salesreturnitem__reversed_cogs_total"))
         ),
         "cancelled": list(
@@ -349,7 +396,7 @@ def _sales_inputs(
                 sales_order__cancelled_date__gt=start,
                 sales_order__cancelled_date__lte=end,
                 sales_order__confirmed_date__isnull=False,
-            ).select_related("sales_order__sales_channel", "business_entity")
+            ).select_related("sales_order__sales_channel", "business_entity", "product_variant")
         ),
         "returns": list(
             SalesReturn.objects.filter(
@@ -380,67 +427,46 @@ def _sales_inputs(
             ).select_related(
                 "sales_order_item__business_entity",
                 "sales_order_item__sales_order__sales_channel",
+                "sales_order_item__product_variant",
                 "sales_return",
             )
         ),
     }
 
 
-def sales_postings(
-    company: Company,
-    entities: list[BusinessEntity],
-    start: datetime,
-    end: datetime,
-    *,
-    income_entries: Iterable[ShopeeIncomeEntry] | None = None,
-    _inputs: dict[str, Any] | None = None,
-) -> dict[tuple[str, str], dict[str, Decimal]]:
-    entity_ids = {str(entity.id) for entity in entities}
-    inputs = _inputs if _inputs is not None else _sales_inputs(company, entities, start, end)
-    opening_ends = inputs["opening_ends"]
-    postings: dict[tuple[str, str], dict[str, Decimal]] = {}
-
-    def channel(entity: str, channel_id: str) -> dict[str, Decimal]:
-        return postings.setdefault((entity, channel_id), defaultdict(Decimal))
-
-    for item in inputs["items"]:
+def counted_sale_items(
+    items: Iterable[SalesOrderItem], entity_ids: set[str], opening_ends: dict[str, datetime]
+) -> Iterator[tuple[str, Any]]:
+    """Items of the given entities whose order was not confirmed before go-live."""
+    for item in items:
         if item.business_entity is None or str(item.business_entity.pk) not in entity_ids:
             continue
         entity = str(item.business_entity.pk)
-        order = item.sales_order
-        if (
-            order.confirmed_date
-            and entity in opening_ends
-            and order.confirmed_date <= opening_ends[entity]
-        ):
+        confirmed = item.sales_order.confirmed_date
+        if confirmed and entity in opening_ends and confirmed <= opening_ends[entity]:
             continue
-        card = channel(entity, str(order.sales_channel.pk))
-        card["confirmed_gross"] += item.line_total
-        card["confirmed_cogs"] += confirmed_sale_cogs(item, item.returned_cogs)
+        yield entity, item
 
-    for cancelled_item in inputs["cancelled"]:
-        if (
-            cancelled_item.business_entity is None
-            or str(cancelled_item.business_entity.pk) not in entity_ids
-        ):
-            continue
-        entity = str(cancelled_item.business_entity.pk)
+
+def sales_events(
+    company: Company,
+    entity_ids: set[str],
+    inputs: dict[str, Any],
+    income_entries: Iterable[ShopeeIncomeEntry],
+) -> Iterator[SalesEvent]:
+    """Cancellations, refunds, returns and pre-go-live releases, with unrounded amounts."""
+    opening_ends = inputs["opening_ends"]
+
+    for entity, cancelled_item in counted_sale_items(inputs["cancelled"], entity_ids, opening_ends):
         order = cancelled_item.sales_order
-        if (
-            order.confirmed_date
-            and entity in opening_ends
-            and order.confirmed_date <= opening_ends[entity]
-        ):
-            continue
-        card = channel(entity, str(order.sales_channel.pk))
-        card["cancellation_gross"] -= cancelled_item.line_total
-        card["cancellation_cogs"] -= sum(
-            (
-                Decimal(entry["total_cost"])
-                for entry in order.cancellation_cogs
-                if entry["item_id"] == str(cancelled_item.id)
-            ),
-            ZERO,
+        yield SalesEvent(
+            CogsEvent.CANCELLATION,
+            entity,
+            str(order.sales_channel.pk),
+            order.cancelled_date,
+            cancelled_item,
+            gross=-cancelled_item.line_total,
+            cogs=-_cancellation_cost(cancelled_item),
         )
 
     for returned in inputs["returns"]:
@@ -467,10 +493,14 @@ def sales_postings(
         else:
             continue
         if entity in entity_ids:
-            channel(
+            yield SalesEvent(
+                CogsEvent.REFUND,
                 entity,
                 str(order.sales_channel.pk),
-            )["refunds"] += returned.refund_amount
+                returned.refund_date,
+                returned,
+                refund=returned.refund_amount,
+            )
 
     for return_item in inputs["return_items"]:
         if (
@@ -479,13 +509,15 @@ def sales_postings(
         ):
             continue
         order = return_item.sales_order_item.sales_order
-        channel(
+        yield SalesEvent(
+            CogsEvent.RETURN,
             str(return_item.sales_order_item.business_entity.pk),
             str(order.sales_channel.pk),
-        )["returned_cogs"] -= return_item.reversed_cogs_total
+            return_item.sales_return.return_date,
+            return_item,
+            cogs=-return_item.reversed_cogs_total,
+        )
 
-    if income_entries is None:
-        income_entries = _income_entries(company, entities, start, end)
     for entry in income_entries:
         entity = str(entry.business_entity.pk)
         if (
@@ -495,9 +527,44 @@ def sales_postings(
             and entity in opening_ends
             and entry.sales_order.confirmed_date <= opening_ends[entity]
         ):
-            card = channel(entity, str(entry.channel.pk))
-            card["pre_go_live_release_gross"] += Decimal(entry.payload["gross"])
-            card["pre_go_live_release_cogs"] += entry.historical_cogs or ZERO
+            yield SalesEvent(
+                CogsEvent.PRE_GO_LIVE_RELEASE,
+                entity,
+                str(entry.channel.pk),
+                entry.occurred_at,
+                entry,
+                gross=Decimal(entry.payload["gross"]),
+                cogs=entry.historical_cogs or ZERO,
+            )
+
+
+def sales_postings(
+    company: Company,
+    entities: list[BusinessEntity],
+    start: datetime,
+    end: datetime,
+    *,
+    income_entries: Iterable[ShopeeIncomeEntry] | None = None,
+    _inputs: dict[str, Any] | None = None,
+) -> dict[tuple[str, str], dict[str, Decimal]]:
+    entity_ids = {str(entity.id) for entity in entities}
+    inputs = _inputs if _inputs is not None else _sales_inputs(company, entities, start, end)
+    postings: dict[tuple[str, str], dict[str, Decimal]] = {}
+
+    def channel(entity: str, channel_id: str) -> dict[str, Decimal]:
+        return postings.setdefault((entity, channel_id), defaultdict(Decimal))
+
+    for entity, item in counted_sale_items(inputs["items"], entity_ids, inputs["opening_ends"]):
+        card = channel(entity, str(item.sales_order.sales_channel.pk))
+        card["confirmed_gross"] += item.line_total
+        card["confirmed_cogs"] += confirmed_sale_cogs(item, item.returned_cogs)
+
+    if income_entries is None:
+        income_entries = _income_entries(company, entities, start, end)
+    for event in sales_events(company, entity_ids, inputs, income_entries):
+        card = channel(event.entity, event.channel)
+        for amount, key in EVENT_POSTING_KEYS[event.event]:
+            card[key] += getattr(event, amount)
     wallet_rows = inputs.get("wallet")
     if wallet_rows is None:
         wallet_rows = (
