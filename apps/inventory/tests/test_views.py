@@ -351,6 +351,7 @@ class AvgSalesViewTest(APITestCase):
         user = User.objects.create_user(username="staff", password="password", is_staff=True)
         self.client.force_authenticate(user=user)
         self.company = CompanyFactory()
+        UserProfileFactory(user=user, company=self.company, role="admin")
         self.warehouse = WarehouseFactory(company=self.company)
 
     def test_missing_variant_ids_returns_400(self):
@@ -430,6 +431,59 @@ class AvgSalesViewTest(APITestCase):
         response = self.client.get(f"/avg-sales/?days=7&variant_ids={variant.id}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
+
+    def test_window_starts_at_jakarta_midnight(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        variant = ProductVariantFactory(company=self.company)
+        # the window's first Jakarta midnight is 2 March 17:00 UTC
+        for order_date, quantity in (
+            (datetime(2026, 3, 2, 16, 59, tzinfo=UTC), 100),
+            (datetime(2026, 3, 2, 17, 0, tzinfo=UTC), 7),
+        ):
+            so = SalesOrderFactory(
+                company=self.company,
+                warehouse=self.warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=order_date,
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=variant, quantity=quantity)
+
+        # 01:00 on 10 March in Jakarta, still 9 March in UTC
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 3, 9, 18, tzinfo=UTC)):
+            response = self.client.get(f"/avg-sales/?days=7&variant_ids={variant.id}")
+
+        self.assertEqual(response.data["date_from"], "2026-03-03")
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 7)
+
+    def test_other_company_variants_are_not_returned(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        other_company = CompanyFactory()
+        variant = ProductVariantFactory(company=self.company)
+        other_variant = ProductVariantFactory(company=other_company)
+        for company, warehouse, sold, quantity in (
+            (self.company, self.warehouse, variant, 30),
+            (other_company, WarehouseFactory(company=other_company), other_variant, 60),
+        ):
+            so = SalesOrderFactory(
+                company=company,
+                warehouse=warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=timezone.now(),
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=sold, quantity=quantity)
+
+        response = self.client.get(
+            f"/avg-sales/?days=30&variant_ids={variant.id},{other_variant.id}"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r["variant_id"] for r in response.data["results"]], [str(variant.id)])
+        self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 30)
 
 
 class InventorySummaryAPITest(APITestCase):
@@ -859,7 +913,10 @@ class MarketplaceReconcileTest(APITestCase):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
         self.category = CategoryFactory(company=self.company)
-        self.product = ProductFactory(category=self.category, company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.product = ProductFactory(
+            category=self.category, company=self.company, business_entity=self.entity
+        )
         self.variant = ProductVariantFactory(
             product=self.product,
             company=self.company,
@@ -1231,7 +1288,9 @@ class MarketplaceReconcileTest(APITestCase):
 
     def test_channel_preview_matches_apply_and_writes_nothing(self):
         stock = self._stocked_variant()
-        channel = str(MarketplaceConnectionFactory(company=self.company).id)
+        channel = str(
+            MarketplaceConnectionFactory(company=self.company, business_entity=self.entity).id
+        )
 
         preview = self._post_reconcile(channel=channel, dry_run="true")
 
@@ -1250,7 +1309,10 @@ class MarketplaceReconcileTest(APITestCase):
         for display_name, label, qty in cases:
             with self.subTest(display_name=display_name):
                 channel = MarketplaceConnectionFactory(
-                    company=self.company, platform="TIKTOK", display_name=display_name
+                    company=self.company,
+                    platform="TIKTOK",
+                    display_name=display_name,
+                    business_entity=self.entity,
                 )
                 response = self._post_reconcile(qty, channel=str(channel.id))
 

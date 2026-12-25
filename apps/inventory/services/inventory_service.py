@@ -1,7 +1,7 @@
 import logging
 from calendar import monthrange
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -258,6 +258,7 @@ class InventoryService:
         self,
         variant_ids: list[str],
         days: int,
+        company_id: str,
     ) -> list[dict]:
         from datetime import timedelta
 
@@ -267,7 +268,8 @@ class InventoryService:
         from apps.catalog.models import ProductVariant
         from apps.sales.models import SalesOrder, SalesOrderItem
 
-        date_from = timezone.now().date() - timedelta(days=days)
+        date_from = timezone.localdate(timezone=COMPANY_TZ) - timedelta(days=days)
+        start = datetime.combine(date_from, time.min, tzinfo=COMPANY_TZ)
 
         valid_statuses = [
             SalesOrder.OrderStatus.CONFIRMED,
@@ -279,8 +281,9 @@ class InventoryService:
         items = (
             SalesOrderItem.objects.filter(
                 product_variant_id__in=variant_ids,
+                sales_order__company_id=company_id,
                 sales_order__status__in=valid_statuses,
-                sales_order__order_date__date__gte=date_from,
+                sales_order__order_date__gte=start,
             )
             .values("product_variant_id")
             .annotate(total_qty=Sum("quantity"))
@@ -289,7 +292,7 @@ class InventoryService:
             str(item["product_variant_id"]): item["total_qty"] for item in items
         }
 
-        variants = ProductVariant.objects.filter(id__in=variant_ids).values(
+        variants = ProductVariant.objects.filter(id__in=variant_ids, company_id=company_id).values(
             "id", "sku_variant_code", "name"
         )
 
@@ -1740,12 +1743,14 @@ class InventoryService:
         company_id: str,
         marketplace_name: str,
         dry_run: bool = False,
+        business_entity_id: object = None,
     ) -> dict:
         """
         Reconcile stock from a marketplace file.
         rows: list of {"sku": str, "qty": int}
         For each row:
-          - Find ProductVariant by sku_variant_code (company-scoped)
+          - Find ProductVariant by sku_variant_code (company, and entity when given)
+          - A code on more than one variant is listed in not_found with a reason
           - If not found: add to not_found list
           - If found: get or create ProductVariantWarehouse for the warehouse
           - If current physical_qty == target qty: add to skipped
@@ -1753,6 +1758,7 @@ class InventoryService:
         dry_run=True: compute all results but do NOT save anything.
         """
         from apps.catalog.models import ProductVariant
+        from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, variants_by_sku
         from apps.inventory.models import ProductVariantWarehouse, StockMovement
 
         reconciled = []
@@ -1770,14 +1776,11 @@ class InventoryService:
             }
 
         skus = [r["sku"] for r in rows]
-        variants_qs = ProductVariant.objects.filter(
-            sku_variant_code__in=skus,
-            company_id=company_id,
-            is_active=True,
-        ).select_related("company", "product")
-        variant_map: dict[str, ProductVariant] = {v.sku_variant_code: v for v in variants_qs}
+        variant_map, ambiguous = variants_by_sku(
+            company_id, skus, business_entity_id=business_entity_id, active_only=True
+        )
 
-        variant_ids = [v.id for v in variants_qs]
+        variant_ids = [v.id for v in variant_map.values()]
         pvws_qs = ProductVariantWarehouse.objects.select_for_update().filter(
             product_variant_id__in=variant_ids,
             warehouse_id=warehouse_id,
@@ -1799,13 +1802,16 @@ class InventoryService:
             variant = variant_map.get(sku)
 
             if not variant:
-                not_found.append(
-                    {
-                        "sku": sku,
-                        "file_product_name": row.get("file_product_name", ""),
-                        "file_variant_name": row.get("file_variant_name", ""),
-                    }
-                )
+                entry = {
+                    "sku": sku,
+                    "file_product_name": row.get("file_product_name", ""),
+                    "file_variant_name": row.get("file_variant_name", ""),
+                }
+                if sku in ambiguous:
+                    entry["reason"] = (
+                        f"SKU code is in {MORE_THAN_ONE_ENTITY}; choose a sales channel"
+                    )
+                not_found.append(entry)
                 continue
 
             variant_id_str = str(variant.id)

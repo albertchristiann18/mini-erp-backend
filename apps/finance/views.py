@@ -33,6 +33,7 @@ from apps.finance.models import (
 from apps.finance.performance_report import pnl_performance_report
 from apps.finance.report_selectors import pnl_report
 from apps.finance.selectors import (
+    get_company_recap,
     later_closed_periods,
     list_cash_accounts,
     list_finance_scopes,
@@ -52,6 +53,7 @@ from apps.finance.serializers import (
     CompanyCutoffSerializer,
     DashboardKPIQuerySerializer,
     HeldShopeeOrderFixSerializer,
+    IntercompanyBalanceQuerySerializer,
     OpeningsPeriodSerializer,
     OpeningsUploadSerializer,
     OpeningsWriteSerializer,
@@ -71,6 +73,7 @@ from apps.finance.serializers import (
 )
 from apps.finance.services.accounts_payable_service import AccountsPayableService
 from apps.finance.services.dashboard_service import dashboard_kpis
+from apps.finance.services.intercompany_service import intercompany_balance
 from apps.finance.services.openings_service import get_openings, save_openings
 from apps.finance.services.openings_upload_service import MAX_UPLOAD_BYTES, upload_openings
 from apps.finance.services.period_close_checks import check_period_close
@@ -149,6 +152,15 @@ class FinancialPositionView(APIView):
         return Response(
             financial_position_report(request.user.profile.company, query.validated_data)
         )
+
+
+class IntercompanyBalanceView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        query = IntercompanyBalanceQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return Response(intercompany_balance(request.user.profile.company, **query.validated_data))
 
 
 class PnlReportView(APIView):
@@ -529,12 +541,7 @@ class RecapViewSet(viewsets.ViewSet):
     permission_classes = [IsFinanceRoleOrReadOnly]
 
     def _row(self, request: Request, pk: str) -> RecapTransaction:
-        return get_or_not_found(
-            RecapTransaction.objects.select_related("cash_account__business_entity", "subcategory"),
-            "Recap transaction not found",
-            id=pk,
-            company=request.user.profile.company,
-        )
+        return get_company_recap(request.user.profile.company, pk)
 
     def list(self, request: Request) -> Response:
         """GET /finance/recap/?scope=&period=[&date_from&date_to&account&category&subcategory&direction]"""

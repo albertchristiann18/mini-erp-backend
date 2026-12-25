@@ -12,6 +12,7 @@ from typing import Any
 import openpyxl
 from django.core.management.base import BaseCommand, CommandError
 
+from apps.catalog.selectors import MORE_THAN_ONE_ENTITY
 from apps.catalog.services.catalog_import_service import CatalogImportService
 from core.models import Company
 from core.parsers.import_master_data_parser import (
@@ -85,3 +86,13 @@ class Command(BaseCommand):
         self.stdout.write(f"  Warehouse stock rows:     {result.warehouse_stock_created}")
         self.stdout.write(f"  ProductSupplier links:    {result.product_suppliers_created}")
         self.stdout.write(f"  Warehouse:                {result.warehouse_name}")
+        for label, codes in (
+            ("product", result.ambiguous_product_codes),
+            ("variant", result.ambiguous_variant_codes),
+        ):
+            if codes:
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"  Skipped {label} SKU codes in {MORE_THAN_ONE_ENTITY}: {', '.join(codes)}"
+                    )
+                )

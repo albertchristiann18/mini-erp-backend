@@ -293,6 +293,8 @@ def _parse(book: Any, company: Company, entity: BusinessEntity, period: str) -> 
                 "cash_account": None,
                 "is_system": True,
                 "transfer_pair": None,
+                "purpose": None,
+                "counterparty_entity": None,
                 "source_final_group": _text(source[3]),
                 "source_group_1": _text(source[4]),
                 "remarks": _text(source[6]),
