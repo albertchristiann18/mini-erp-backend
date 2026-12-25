@@ -108,6 +108,7 @@ def _event_row(record: SalesEvent) -> dict[str, Any]:
         "confirmed": order.confirmed_date if order else None,
         "order_id": str(order.pk) if order else None,
         "order_number": order.order_number if order else None,
+        "marketplace_order_number": order.marketplace_order_number if order else None,
         "channel": record.channel,
         "sku": sku,
         "quantity": quantity,
@@ -210,10 +211,16 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         ),
         Decimal(0),
     )
-    # Snapshots frozen before events existed hold sale rows only.
+    # Snapshots frozen before events existed hold sale rows only, and older ones no typed number.
     frozen_rows = _frozen_rows(
         [
-            {"event": CogsEvent.SALE, "occurred_at": row.get("confirmed"), "refund": None, **row}
+            {
+                "event": CogsEvent.SALE,
+                "occurred_at": row.get("confirmed"),
+                "refund": None,
+                "marketplace_order_number": None,
+                **row,
+            }
             for snapshot in frozen.values()
             for row in snapshot["rows"]
         ],
@@ -315,6 +322,7 @@ def cogs_sales_rows(
                 "confirmed": order.confirmed_date,
                 "order_id": str(order.id),
                 "order_number": order.order_number,
+                "marketplace_order_number": order.marketplace_order_number,
                 "channel": str(getattr(order, "sales_channel_id")),
                 "sku": item.product_variant.sku_variant_code,
                 "quantity": item.quantity,
