@@ -27,7 +27,11 @@ from apps.marketplace.shopee.stock_sync import ShopeeStockSyncService
 from apps.marketplace.shopee.tests.factories import ShopeeShopFactory, ShopeeWebhookLogFactory
 from apps.marketplace.shopee.tests.test_views import webhook_digest
 from apps.marketplace.shopee.webhook_handler import WebhookProcessor
-from apps.marketplace.tests.factories import MarketplaceConnectionFactory, MarketplaceFactory
+from apps.marketplace.tests.factories import (
+    BusinessEntityFactory,
+    MarketplaceConnectionFactory,
+    MarketplaceFactory,
+)
 from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, PurchaseOrderFactory
@@ -42,7 +46,8 @@ class ShopeeOrderSyncTest(TestCase):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
         self.marketplace = MarketplaceFactory()
-        self.product = ProductFactory(company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.product = ProductFactory(company=self.company, business_entity=self.entity)
         self.variant = ProductVariantFactory(
             product=self.product,
             company=self.company,
@@ -68,7 +73,9 @@ class ShopeeOrderSyncTest(TestCase):
             marketplace=self.marketplace,
             default_warehouse=self.warehouse,
         )
-        self.channel = MarketplaceConnectionFactory(company=self.company, shopee_shop=self.shop)
+        self.channel = MarketplaceConnectionFactory(
+            company=self.company, shopee_shop=self.shop, business_entity=self.entity
+        )
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
     def test_order_upsert_creates_sales_order(self, MockClient):
@@ -377,7 +384,8 @@ class TestShopeeOrderWebhook(TestCase):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
         self.marketplace = MarketplaceFactory()
-        self.product = ProductFactory(company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.product = ProductFactory(company=self.company, business_entity=self.entity)
         self.variant = ProductVariantFactory(
             product=self.product,
             company=self.company,
@@ -388,7 +396,9 @@ class TestShopeeOrderWebhook(TestCase):
             marketplace=self.marketplace,
             default_warehouse=self.warehouse,
         )
-        self.channel = MarketplaceConnectionFactory(company=self.company, shopee_shop=self.shop)
+        self.channel = MarketplaceConnectionFactory(
+            company=self.company, shopee_shop=self.shop, business_entity=self.entity
+        )
 
     def _order_detail_payload(self, sku: str, order_sn: str = "SH_WH_001") -> dict:
         return {
@@ -492,7 +502,7 @@ class TestShopeeOrderWebhook(TestCase):
         self.assertEqual(so.sales_channel, self.channel)
 
     def test_find_variant_restricted_to_company(self):
-        """_find_variant returns None for a variant that belongs to a different company."""
+        """_find_variants returns None for a variant that belongs to a different company."""
         other_company = CompanyFactory()
         other_variant = ProductVariantFactory(company=other_company)
         other_variant.refresh_from_db()
@@ -501,9 +511,9 @@ class TestShopeeOrderWebhook(TestCase):
         from apps.marketplace.shopee.order_sync import ShopeeOrderSyncer
 
         syncer = ShopeeOrderSyncer(self.shop)  # self.shop belongs to self.company
-        result = syncer._find_variant({"model_sku": sku})
+        result = syncer._find_variants([{"model_sku": sku}])
 
-        self.assertIsNone(result)
+        self.assertEqual(result, [None])
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
     def test_order_upsert_skips_no_default_warehouse(self, MockClient):
@@ -1274,9 +1284,15 @@ class TestShopeeSyncBatchFix(TestCase):
 class TestShopeeProductMatch(TestCase):
     def test_match_keeps_rejected_item_unmapped_and_matches_next_sku(self) -> None:
         shop = ShopeeShopFactory(marketplace=MarketplaceFactory())
-        MarketplaceConnectionFactory(company=shop.company, shopee_shop=shop)
-        rejected_variant = ProductVariantFactory(product__company=shop.company)
-        accepted_variant = ProductVariantFactory(product__company=shop.company)
+        entity = MarketplaceConnectionFactory(
+            company=shop.company, shopee_shop=shop
+        ).business_entity
+        rejected_variant = ProductVariantFactory(
+            product__company=shop.company, product__business_entity=entity
+        )
+        accepted_variant = ProductVariantFactory(
+            product__company=shop.company, product__business_entity=entity
+        )
         rejected_variant.refresh_from_db()
         accepted_variant.refresh_from_db()
         rejected_listing = ProductVariantMarketplaceFactory(
@@ -1324,14 +1340,14 @@ class TestShopeeProductMatch(TestCase):
     def test_match_writes_shopee_ids_for_multivariant_item(self):
         company = CompanyFactory()
         marketplace = MarketplaceFactory()
-        shop = ShopeeShopFactory(is_active=True, marketplace=marketplace)
-        MarketplaceConnectionFactory(
+        shop = ShopeeShopFactory(company=company, is_active=True, marketplace=marketplace)
+        entity = MarketplaceConnectionFactory(
             company=company, shopee_shop=shop, is_active=True, platform="SHOPEE"
-        )
+        ).business_entity
 
         # DB trigger auto-generates sku_variant_code from Product.sku_code + variant_values.
         # We set variant_values={'1': 'RED'} so the generated sku_variant_code is parent_sku + '-RED'.
-        product = ProductFactory(company=company)
+        product = ProductFactory(company=company, business_entity=entity)
         variant = ProductVariantFactory(
             product=product, company=company, variant_values={"1": "RED"}
         )
@@ -1372,7 +1388,7 @@ class TestShopeeProductMatch(TestCase):
     def test_match_skips_when_no_variant_found(self):
         company = CompanyFactory()
         marketplace = MarketplaceFactory()
-        shop = ShopeeShopFactory(is_active=True, marketplace=marketplace)
+        shop = ShopeeShopFactory(company=company, is_active=True, marketplace=marketplace)
         MarketplaceConnectionFactory(
             company=company, shopee_shop=shop, is_active=True, platform="SHOPEE"
         )
@@ -1414,12 +1430,12 @@ class TestShopeeProductMatch(TestCase):
         company_a = CompanyFactory()
         company_b = CompanyFactory()
         marketplace = MarketplaceFactory()
-        shop = ShopeeShopFactory(is_active=True, marketplace=marketplace)
-        MarketplaceConnectionFactory(
+        shop = ShopeeShopFactory(company=company_a, is_active=True, marketplace=marketplace)
+        entity = MarketplaceConnectionFactory(
             company=company_a, shopee_shop=shop, is_active=True, platform="SHOPEE"
-        )
+        ).business_entity
 
-        product_a = ProductFactory(company=company_a)
+        product_a = ProductFactory(company=company_a, business_entity=entity)
         variant_a = ProductVariantFactory(
             product=product_a, company=company_a, variant_values={"1": "RED"}
         )

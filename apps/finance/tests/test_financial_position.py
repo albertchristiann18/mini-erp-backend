@@ -204,7 +204,7 @@ class FinancialPositionEndpointTest(APITestCase):
             reason=StockMovement.AdjustmentReason.ADJUSTMENT,
             valuation_by_entity=[{"entity_id": str(self.entity.id), "amount": "0.50"}],
         )
-        StockMovement.objects.filter(pk=movement.pk).update(cdate=end)
+        StockMovement.objects.filter(pk=movement.pk).update(occurred_at=end)
         response = self.client.get(
             "/finance/reports/financial-position/",
             {"scope": f"entity:{self.entity.id}", "period": "2020-09"},
@@ -316,6 +316,29 @@ class FinancialPositionAdjustmentsTest(TestCase):
         )
         self.assertIsNone(frozen_financial_position(company, entity, "2026-09"))
 
+    def test_adjustment_counts_in_its_event_month_not_its_entry_month(self):
+        company = CompanyFactory()
+        entity = BusinessEntityFactory(company=company)
+        august, september, october = (
+            datetime(2026, month, 1, tzinfo=timezone.utc) for month in (8, 9, 10)
+        )
+        movement = StockMovementFactory(
+            company=company,
+            movement_type=StockMovement.MovementType.ADJUSTMENT,
+            reason=StockMovement.AdjustmentReason.ADJUSTMENT,
+            occurred_at=datetime(2026, 9, 10, tzinfo=timezone.utc),
+            valuation_by_entity=[{"entity_id": str(entity.id), "amount": "5"}],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(
+            cdate=datetime(2026, 8, 10, tzinfo=timezone.utc)
+        )
+        rows = financial_position_adjustments(company, [entity], september, october)
+        self.assertEqual(
+            [(row["amount"], row["timestamp"]) for row in rows],
+            [(Decimal("5"), datetime(2026, 9, 10, tzinfo=timezone.utc))],
+        )
+        self.assertEqual(financial_position_adjustments(company, [entity], august, september), [])
+
     def test_adjustments_are_signed_scoped_and_dated(self):
         company = CompanyFactory()
         entity = BusinessEntityFactory(company=company)
@@ -332,13 +355,13 @@ class FinancialPositionAdjustmentsTest(TestCase):
                 {"entity_id": str(other.id), "amount": "99"},
             ],
         )
-        StockMovement.objects.filter(pk=movement.pk).update(cdate=end)
+        StockMovement.objects.filter(pk=movement.pk).update(occurred_at=end)
         endorsed = StockMovementFactory(
             company=company,
             reason=StockMovement.AdjustmentReason.ENDORSE,
             valuation_by_entity=movement.valuation_by_entity,
         )
-        StockMovement.objects.filter(pk=endorsed.pk).update(cdate=end)
+        StockMovement.objects.filter(pk=endorsed.pk).update(occurred_at=end)
         FreightFactory(company=company, purchase_order=po, occurred_at=end, amount=Decimal("7"))
         for kind, amount in [
             ("SHORT_RECEIPT_LOSS", "-10"),

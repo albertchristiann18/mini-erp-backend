@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db import models
+from django.utils import timezone
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
@@ -188,6 +189,8 @@ class StockMovement(DefaultModel):
     valuation_by_entity = models.JSONField(default=list, blank=True)
     balance_before = models.IntegerField()
     balance_after = models.IntegerField()
+    # When the movement happened; cdate is when it was entered.
+    occurred_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         ordering = ["-cdate"]

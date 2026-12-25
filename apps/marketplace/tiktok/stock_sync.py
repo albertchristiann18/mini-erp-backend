@@ -3,6 +3,7 @@ import logging
 from django.utils import timezone
 
 from apps.inventory.models import ProductVariantWarehouse
+from apps.marketplace.selectors import get_tiktok_channel
 from apps.marketplace.tiktok.client import TikTokAPIError, TikTokClient
 from apps.marketplace.tiktok.models import TikTokShop, TikTokSyncLog
 
@@ -15,13 +16,19 @@ class TikTokStockSyncer:
         self.client = TikTokClient(shop)
 
     def push_stock(self, variant_ids: list | None = None) -> int:
-        """Push current stock levels to TikTok."""
+        """Push current stock of the shop channel's business entity to TikTok."""
         if not self.shop.warehouse:
             logger.warning(f"Shop {self.shop.shop_id} has no warehouse configured")
             return 0
 
+        channel = get_tiktok_channel(self.shop)
+        if not channel:
+            logger.warning(f"Shop {self.shop.shop_id} has no sales channel, stock not pushed")
+            return 0
+
         qs = ProductVariantWarehouse.objects.filter(
             warehouse=self.shop.warehouse,
+            product_variant__product__business_entity_id=getattr(channel, "business_entity_id"),
         ).select_related("product_variant")
 
         if variant_ids:

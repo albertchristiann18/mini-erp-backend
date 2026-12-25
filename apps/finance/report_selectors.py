@@ -685,10 +685,10 @@ def load_performance_inputs(
         StockMovement.objects.filter(
             company=company,
             reason=StockMovement.AdjustmentReason.ENDORSE,
-            cdate__gt=start,
-            cdate__lte=end,
+            occurred_at__gt=start,
+            occurred_at__lte=end,
         ),
-        lambda row: row.cdate,
+        lambda row: row.occurred_at,
     )
     add("corrections", _correction_rows(company, entities, start, end), lambda row: row.occurred_at)
     month_expression = (
@@ -863,8 +863,8 @@ def pnl_report(
         StockMovement.objects.filter(
             company=company,
             reason=StockMovement.AdjustmentReason.ENDORSE,
-            cdate__gt=start,
-            cdate__lte=end,
+            occurred_at__gt=start,
+            occurred_at__lte=end,
         )
         if _inputs is None
         else _inputs["movements"]

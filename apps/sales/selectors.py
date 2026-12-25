@@ -4,6 +4,7 @@ from typing import Any
 from django.db.models import Count, Q, QuerySet, Sum
 from django.db.models.functions import TruncDate
 
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.sales.models import SalesOrder
 
 
@@ -19,7 +20,11 @@ def sales_order_summary(orders: QuerySet[SalesOrder]) -> dict[str, Any]:
         cancelled_orders=Count("id", filter=cancelled),
     )
     # order_by on the day keeps any earlier ordering out of GROUP BY
-    days = orders.values(date=TruncDate("order_date")).annotate(count=Count("id")).order_by("date")
+    days = (
+        orders.values(date=TruncDate("order_date", tzinfo=COMPANY_TZ))
+        .annotate(count=Count("id"))
+        .order_by("date")
+    )
     return {
         "total_orders": totals["total_orders"],
         "net_revenue": f"{totals['net_revenue'] or Decimal('0'):.2f}",

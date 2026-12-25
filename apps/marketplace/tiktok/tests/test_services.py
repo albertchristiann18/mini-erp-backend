@@ -4,21 +4,25 @@ from unittest.mock import MagicMock, call, patch
 from django.test import TestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
+from apps.inventory.models import Warehouse
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
-from apps.marketplace.tests.factories import MarketplaceConnectionFactory
+from apps.marketplace.models import BusinessEntity
+from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.marketplace.tiktok.client import TikTokAPIError
 from apps.marketplace.tiktok.models import TikTokSyncLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory
 from apps.sales.models import SalesOrder
 from apps.sales.tests.factories import SalesOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
+from core.models import Company
 
 
 class TikTokOrderSyncTest(TestCase):
     def setUp(self):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
-        self.product = ProductFactory(company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.product = ProductFactory(company=self.company, business_entity=self.entity)
         self.variant = ProductVariantFactory(
             product=self.product,
             company=self.company,
@@ -44,7 +48,10 @@ class TikTokOrderSyncTest(TestCase):
             warehouse=self.warehouse,
         )
         self.channel = MarketplaceConnectionFactory(
-            company=self.company, platform="TIKTOK", tiktok_shop=self.shop
+            company=self.company,
+            platform="TIKTOK",
+            tiktok_shop=self.shop,
+            business_entity=self.entity,
         )
 
     @patch("apps.marketplace.tiktok.order_sync.TikTokClient")
@@ -236,7 +243,11 @@ class TestTikTokSyncService(TestCase):
         company = CompanyFactory()
         warehouse = WarehouseFactory(company=company)
         shop = TikTokShopFactory(company=company, warehouse=warehouse)
-        product = ProductFactory(company=company)
+        entity = BusinessEntityFactory(company=company)
+        MarketplaceConnectionFactory(
+            company=company, platform="TIKTOK", tiktok_shop=shop, business_entity=entity
+        )
+        product = ProductFactory(company=company, business_entity=entity)
         variant_a = ProductVariantFactory(product=product)
         variant_b = ProductVariantFactory(product=product)
         stock_a = ProductVariantWarehouseFactory(
@@ -272,6 +283,48 @@ class TestTikTokSyncService(TestCase):
         stock_b.refresh_from_db()
         self.assertEqual(stock_a.physical_qty, Decimal("12"))
         self.assertEqual(stock_b.physical_qty, Decimal("7"))
+
+    def _shared_sku_stock(
+        self, company: Company, warehouse: Warehouse, entity: BusinessEntity, qty: int
+    ) -> None:
+        variant = ProductVariantFactory(
+            product=ProductFactory(company=company, business_entity=entity),
+            sku_variant_code="SHARED",
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=variant, company=company, warehouse=warehouse, physical_qty=qty
+        )
+
+    @patch("apps.marketplace.tiktok.stock_sync.TikTokClient")
+    def test_stock_push_sends_only_the_shop_entitys_quantity(self, client_class: MagicMock) -> None:
+        from apps.marketplace.tiktok.stock_sync import TikTokStockSyncer
+
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        shop = TikTokShopFactory(company=company, warehouse=warehouse)
+        channel = MarketplaceConnectionFactory(company=company, platform="TIKTOK", tiktok_shop=shop)
+        self._shared_sku_stock(company, warehouse, channel.business_entity, 12)
+        self._shared_sku_stock(company, warehouse, BusinessEntityFactory(company=company), 7)
+
+        self.assertEqual(TikTokStockSyncer(shop).push_stock(), 1)
+
+        client_class.return_value.post.assert_called_once_with(
+            "/api/products/stocks/update", data={"sku": "SHARED", "available_stock": 12}
+        )
+
+    @patch("apps.marketplace.tiktok.stock_sync.TikTokClient")
+    def test_stock_push_without_a_channel_sends_nothing(self, client_class: MagicMock) -> None:
+        from apps.marketplace.tiktok.stock_sync import TikTokStockSyncer
+
+        company = CompanyFactory()
+        warehouse = WarehouseFactory(company=company)
+        shop = TikTokShopFactory(company=company, warehouse=warehouse)
+        self._shared_sku_stock(company, warehouse, BusinessEntityFactory(company=company), 7)
+
+        with self.assertLogs("apps.marketplace.tiktok.stock_sync", "WARNING"):
+            self.assertEqual(TikTokStockSyncer(shop).push_stock(), 0)
+
+        client_class.return_value.post.assert_not_called()
 
     def test_sync_orders_creates_sync_log(self):
         company = CompanyFactory()

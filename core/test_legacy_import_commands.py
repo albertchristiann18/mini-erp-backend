@@ -7,12 +7,13 @@ from django.core.management.base import CommandError
 from openpyxl import Workbook
 
 from apps.catalog.models import Product, ProductVariant
+from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse, Warehouse
-from apps.marketplace.tests.factories import MarketplaceConnectionFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.tests.factories import SupplierFactory
 from apps.sales.models import SalesOrder, SalesOrderItem
-from apps.sales.tests.factories import SalesOrderFactory
+from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
 from core.factories import CompanyFactory, WarehouseFactory
 
 pytestmark = pytest.mark.django_db
@@ -158,6 +159,52 @@ def test_import_stops_when_all_sheets_are_unusable(
     assert not model.objects.filter(company=company).exists()
 
 
+@pytest.mark.parametrize("has_other_entity", [False, True])
+def test_sales_import_refuses_another_entitys_sku_and_deletes_nothing(
+    has_other_entity: bool, tmp_path: Path
+) -> None:
+    # The command finds the company by name; sub-factories make more with the default one.
+    company = CompanyFactory(name="Sales Refusal Co")
+    WarehouseFactory(company=company)
+    channel = MarketplaceConnectionFactory(company=company)
+    entity = BusinessEntityFactory(company=company) if has_other_entity else None
+    ProductVariantFactory(
+        product=ProductFactory(company=company, business_entity=entity),
+        sku_variant_code="SEG-001-12-BLK",
+    )
+    item = SalesOrderItemFactory(sales_order=SalesOrderFactory(company=company), company=company)
+    path = tmp_path / "sales.xlsx"
+    _write_workbook(
+        path,
+        {
+            "Sales May 2025": [
+                [
+                    "Nomor Paket",
+                    "Status Pesanan",
+                    "Tanggal Pesanan Dibuat",
+                    "SKU Master",
+                    "Jumlah",
+                    "Harga Dibayar",
+                    "Subtotal Pesanan",
+                    "Nama Pembeli",
+                ],
+                ["P-1", "Completed", "2025-05-01", "SEG-001-12-BLK", 2, 100, 200, "Test"],
+            ]
+        },
+    )
+
+    with pytest.raises(CommandError, match="SEG-001-12-BLK.*Assign"):
+        call_command(
+            "import_sales",
+            file=str(path),
+            company=company.name,
+            channel=str(channel.id),
+            stdout=StringIO(),
+        )
+
+    assert SalesOrderItem.objects.filter(pk=item.pk).exists()
+
+
 @pytest.mark.django_db(transaction=True)
 def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_path: Path) -> None:
     company = CompanyFactory()
@@ -225,6 +272,8 @@ def test_migration_resumes_after_master_import_when_po_workbook_is_repaired(tmp_
     assert not SalesOrder.objects.filter(company=company).exists()
     assert "Migration complete." not in first_output.getvalue()
 
+    # The sales step refuses a company SKU outside the channel's entity, so assign it first.
+    Product.objects.filter(company=company).update(business_entity=channel.business_entity)
     _write_workbook(
         po_detail,
         {
@@ -296,3 +345,22 @@ def test_migration_reports_missing_input_before_running_steps(tmp_path: Path) ->
         )
 
     assert output.getvalue() == ""
+
+
+def test_master_data_import_prints_ambiguous_sku_codes(tmp_path: Path) -> None:
+    company = CompanyFactory(name="Ambiguous Codes Co")
+    for _ in range(2):
+        product = ProductFactory(
+            company=company,
+            business_entity=BusinessEntityFactory(company=company),
+            sku_code="SEG-001",
+        )
+        ProductVariantFactory(product=product, sku_variant_code="SEG-001-12-BLK")
+    path = tmp_path / "master.xlsx"
+    _write_master_data(path)
+    output = StringIO()
+
+    call_command("import_master_data", file=str(path), company=company.name, stdout=output)
+
+    assert "product SKU codes in more than one business entity: SEG-001" in output.getvalue()
+    assert "variant SKU codes in more than one business entity: SEG-001-12-BLK" in output.getvalue()

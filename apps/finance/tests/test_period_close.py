@@ -8,12 +8,15 @@ from rest_framework.response import Response
 from rest_framework.test import APITestCase
 
 from apps.finance.models import PeriodClose
+from apps.finance.services.period_close_checks import check_period_close
 from apps.finance.tests.factories import (
     CashAccountFactory,
     PeriodCloseBalanceFactory,
     PeriodCloseFactory,
     ShopeeIncomeEntryFactory,
 )
+from apps.inventory.models import StockMovement
+from apps.inventory.tests.factories import StockMovementFactory
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
@@ -136,6 +139,18 @@ class CloseAPITest(APITestCase):
         self.assertFalse(
             PeriodClose.objects.filter(business_entity=self.entity, period="2020-02").exists()
         )
+
+    def test_stock_makes_its_event_month_non_empty_not_its_entry_month(self) -> None:
+        movement = StockMovementFactory(
+            company=self.company,
+            occurred_at=datetime(2020, 2, 10, tzinfo=timezone.utc),
+            valuation_by_entity=[{"entity_id": str(self.entity.id), "amount": "5"}],
+        )
+        StockMovement.objects.filter(pk=movement.pk).update(
+            cdate=datetime(2020, 3, 10, tzinfo=timezone.utc)
+        )
+        self.assertFalse(check_period_close(self.company, self.entity, "2020-02")["empty"])
+        self.assertTrue(check_period_close(self.company, self.entity, "2020-03")["empty"])
 
     def test_close_rejects_missing_or_duplicate_account(self) -> None:
         for balances in ([], [{"account": str(self.account.id), "amount": "0.00"}] * 2):

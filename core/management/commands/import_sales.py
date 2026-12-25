@@ -77,18 +77,7 @@ class Command(BaseCommand):
             )
         self.stdout.write(f"  Warehouse: {warehouse.name}")
 
-        # 4. Build variant_map: {sku_variant_code: str(variant_id)}
-        from apps.catalog.models import ProductVariant
-
-        variant_map: dict[str, str] = {
-            row["sku_variant_code"]: str(row["id"])
-            for row in ProductVariant.objects.filter(company=company).values(
-                "sku_variant_code", "id"
-            )
-        }
-        self.stdout.write(f"  Variants in DB: {len(variant_map)}")
-
-        # 5. Parse each sheet from SHEETS_TO_IMPORT
+        # 4. Parse each sheet from SHEETS_TO_IMPORT
         all_parsed_orders = []
         sheets_imported = 0
         sheets_skipped = 0
@@ -117,11 +106,16 @@ class Command(BaseCommand):
         if not all_parsed_orders:
             raise CommandError("No orders could be parsed — nothing to import.")
 
-        # 6. Call service
-        from apps.sales.services.sales_import_service import SalesImportService
+        # 5. Match SKUs and call service
+        from apps.sales.services.sales_import_service import (
+            SalesImportService,
+            build_sales_variant_map,
+        )
 
         service = SalesImportService()
         try:
+            variant_map = build_sales_variant_map(company, options["channel"], all_parsed_orders)
+            self.stdout.write(f"  Variants matched: {len(variant_map)}")
             result = service.import_sales(
                 company=company,
                 warehouse=warehouse,
@@ -132,7 +126,7 @@ class Command(BaseCommand):
         except ValidationError as exc:
             raise CommandError(" ".join(exc.messages)) from exc
 
-        # 7. Print summary
+        # 6. Print summary
         self.stdout.write(self.style.SUCCESS("\nImport complete:"))
         self.stdout.write(f"  Sheets imported:          {sheets_imported}")
         self.stdout.write(f"  Sheets skipped:           {sheets_skipped}")

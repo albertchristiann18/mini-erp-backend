@@ -387,7 +387,7 @@ def _persist_split_deliveries(
 ) -> None:
     from django.db.models import Sum
 
-    from apps.catalog.models import ProductVariant
+    from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, variants_by_sku
     from apps.inventory.models import ProductCogs
     from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
     from core.utils import generate_ulid
@@ -446,11 +446,14 @@ def _persist_split_deliveries(
             continue
 
         # Resolve variant objects from DB (one queryset, no loop)
-        variants = list(
-            ProductVariant.objects.filter(sku_variant_code__in=split_variant_skus, company=company)
-        )
-        found_skus = {v.sku_variant_code for v in variants}
-        missing = split_variant_skus - found_skus
+        matches, ambiguous = variants_by_sku(company.pk, split_variant_skus)
+        variants = list(matches.values())
+        if ambiguous:
+            stdout.write(
+                f"    WARNING: {len(ambiguous)} SKUs in {MORE_THAN_ONE_ENTITY}, "
+                f"not moved: {sorted(ambiguous)[:5]}\n"
+            )
+        missing = split_variant_skus - matches.keys() - ambiguous
         if missing:
             stdout.write(f"    WARNING: {len(missing)} SKUs not in DB: {list(missing)[:5]}\n")
         if not variants:
