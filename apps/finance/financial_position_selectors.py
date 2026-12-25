@@ -38,8 +38,8 @@ def financial_position_adjustments(
         company=company,
         movement_type=StockMovement.MovementType.ADJUSTMENT,
         reason=StockMovement.AdjustmentReason.ADJUSTMENT,
-        cdate__gt=start,
-        cdate__lte=end,
+        occurred_at__gt=start,
+        occurred_at__lte=end,
     ):
         for valuation in movement.valuation_by_entity:
             if valuation["entity_id"] in entity_ids and Decimal(valuation["amount"]):
@@ -47,7 +47,7 @@ def financial_position_adjustments(
                     {
                         "entity_id": valuation["entity_id"],
                         "block": "Inventory",
-                        "timestamp": movement.cdate,
+                        "timestamp": movement.occurred_at,
                         "label": "Adjustment",
                         "amount": Decimal(valuation["amount"]),
                         "source_id": str(movement.pk),

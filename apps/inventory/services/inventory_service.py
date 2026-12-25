@@ -7,7 +7,19 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Case, Count, F, OuterRef, Prefetch, Q, QuerySet, Subquery, Sum, When
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    F,
+    OuterRef,
+    Prefetch,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+    When,
+)
 from django.db.models.functions import Abs, Coalesce
 from django.utils import timezone
 from django_ulid.models import ULIDField
@@ -103,11 +115,23 @@ class InventoryService:
                 .annotate(total=Sum(physical_delta))
                 .values("total")
             )
-            # Rewind each warehouse from its own physical stock, including warehouses with
-            # no movements in the report month. Stock created later had no balance at cutoff.
+            # Rewind each warehouse from its own physical stock, including warehouses with no
+            # movements in the report month. A stock row counts at a cutoff if it existed then,
+            # or a physical movement dated before its creation proves the stock did.
+            backdated = Exists(
+                movements.filter(
+                    physical,
+                    product_variant_id=OuterRef("product_variant_id"),
+                    warehouse_id=OuterRef("warehouse_id"),
+                    occurred_at__date__lt=OuterRef("cdate__date"),
+                    occurred_at__date__lte=last_day,
+                )
+            )
             cutoff_total = (
                 ProductVariantWarehouse.objects.filter(
-                    stock_scope, existing_stock, product_variant_id=OuterRef("product_variant_id")
+                    stock_scope,
+                    existing_stock | Q(backdated),
+                    product_variant_id=OuterRef("product_variant_id"),
                 )
                 .order_by()
                 .values("product_variant_id")
@@ -117,7 +141,7 @@ class InventoryService:
             return Coalesce(Subquery(cutoff_total), 0)
 
         rows = (
-            movements.filter(cdate__date__range=(first_day, last_day))
+            movements.filter(occurred_at__date__range=(first_day, last_day))
             .values(
                 variant_id=F("product_variant_id"),
                 sku_variant_code=F("product_variant__sku_variant_code"),
@@ -125,13 +149,13 @@ class InventoryService:
             )
             .annotate(
                 beginning_qty=stock_at_cutoff(
-                    Q(cdate__date__lt=first_day), Q(cdate__date__gte=first_day)
+                    Q(cdate__date__lt=first_day), Q(occurred_at__date__gte=first_day)
                 ),
                 in_qty=Sum("quantity", filter=physical & inbound, default=0),
                 out_qty=Sum(Abs("quantity"), filter=physical & outbound, default=0),
                 adj_qty=Sum("quantity", filter=physical & ~(inbound | outbound), default=0),
                 after_qty=stock_at_cutoff(
-                    Q(cdate__date__lte=last_day), Q(cdate__date__gt=last_day)
+                    Q(cdate__date__lte=last_day), Q(occurred_at__date__gt=last_day)
                 ),
             )
             .order_by("variant_name", "variant_id")
@@ -319,6 +343,7 @@ class InventoryService:
         map_product_variant: dict,
         reference_number: str | None = None,
         movement_type: str | None = None,
+        occurred_at: datetime | None = None,
     ) -> None:
         """Create stock movement records.
 
@@ -328,7 +353,9 @@ class InventoryService:
             map_product_variant: Dict mapping id -> ProductVariant.
             reference_number: Optional reference (e.g., PO number)
             movement_type: Type of movement (PURCHASE, INBOUND, etc.).
+            occurred_at: When the movement happened; defaults to now.
         """
+        occurred_at = occurred_at or timezone.now()
         stock_movements: list[StockMovement] = []
         for item in data:
             product_variant_id = item.get("product_variant_id")
@@ -363,6 +390,7 @@ class InventoryService:
                     reason=item.get("reason", ""),
                     inventory_value=item.get("inventory_value"),
                     valuation_by_entity=item.get("valuation_by_entity", []),
+                    occurred_at=occurred_at,
                 )
             )
 
@@ -956,6 +984,7 @@ class InventoryService:
                     map_product_variant=map_product_variant,
                     reference_number="BULK_ADJ",
                     movement_type=StockMovement.MovementType.ADJUSTMENT,
+                    occurred_at=occurred_at,
                 )
 
         return {

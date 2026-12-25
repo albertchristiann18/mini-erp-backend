@@ -63,7 +63,9 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
             | Q(completed_date__gt=start, completed_date__lte=cutoff)
         )
     )
-    movements = StockMovement.objects.filter(company=company, cdate__gt=start, cdate__lte=cutoff)
+    movements = StockMovement.objects.filter(
+        company=company, occurred_at__gt=start, occurred_at__lte=cutoff
+    )
     has_stock = any(
         str(valuation.get("entity_id")) == str(entity.id)
         for movement in movements

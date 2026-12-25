@@ -348,6 +348,7 @@ class SalesOrderService:
                 balance_after=variant.total_available_qty,
                 reference_number=so.order_number,
                 note=f"Sales order {so.order_number} confirmed",
+                occurred_at=occurred_at,
             )
 
         so.status = SalesOrder.OrderStatus.CONFIRMED
@@ -417,6 +418,7 @@ class SalesOrderService:
                     balance_after=variant.total_available_qty,
                     reference_number=so.order_number,
                     note=f"Sales order {so.order_number} cancelled - stock restored",
+                    occurred_at=occurred_at,
                 )
 
         so.status = SalesOrder.OrderStatus.CANCELLED
@@ -665,6 +667,7 @@ class SalesReturnService:
                 balance_after=variant.total_available_qty,
                 reference_number=so.order_number,
                 note=f"Sales return {sales_return.return_number} received",
+                occurred_at=sales_return.return_date,
             )
 
         sales_return.save(update_fields=["status", "return_date", "udate"])
