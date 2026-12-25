@@ -5,15 +5,25 @@ from decimal import Decimal
 import ulid
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.http import Http404
 
 from apps.catalog.models import Category, Product, ProductVariant
-from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, products_by_sku, variants_by_sku
+from apps.catalog.selectors import (
+    MORE_THAN_ONE_ENTITY,
+    check_purchase_variants,
+    mirror_sku_codes,
+    products_by_sku,
+    variants_by_sku,
+)
+from apps.catalog.services.product_service import SkuClashError, sync_mirror_variants
 from apps.purchasing.models import ColorAbbreviation, PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.services.sourcing_service import generate_variant_suffix
 
 logger = logging.getLogger(__name__)
+
+_MIRRORED_PRODUCT = "Product is a mirrored copy; use the source product"
 
 
 @dataclass
@@ -120,7 +130,13 @@ def _validate_referenced_ids(
         raise ValidationError(f"Invalid {label}(s): {', '.join(invalid_ids)}")
 
 
-def _record_added(added: list[dict], sr: SourcingRow, po_detail: PurchaseOrderDetail) -> None:
+def _record_added(
+    added: list[dict],
+    line_variant_ids: list[object],
+    sr: SourcingRow,
+    po_detail: PurchaseOrderDetail,
+) -> None:
+    line_variant_ids.append(getattr(po_detail, "product_variant_id"))
     added.append(
         {
             "item_id": sr.row_key,
@@ -200,6 +216,18 @@ def _lock_for_new_lines(po: PurchaseOrder) -> dict[str, int]:
     if po.status not in [PurchaseOrder.POStatus.DRAFT, PurchaseOrder.POStatus.ORDERED]:
         raise ValidationError(f"Cannot add items to a PO with status {po.status}.")
     return PurchaseOrderService.ordered_qty_by_variant(po)
+
+
+def _check_new_lines(po: PurchaseOrder, variant_ids: list[object]) -> None:
+    check_purchase_variants(getattr(po, "company_id"), variant_ids, getattr(po, "buying_entity_id"))
+
+
+def _sync_grown_sources(sources: dict[str, Product]) -> None:
+    """Copy new sizes to the mirrors; a clash there refuses the whole request."""
+    try:
+        sync_mirror_variants(sources.values())
+    except SkuClashError as err:
+        raise ValidationError(str(err)) from err
 
 
 def _sync_after_new_lines(po: PurchaseOrder, posted_qty: dict[str, int]) -> None:
@@ -319,6 +347,7 @@ class SourcingProductService:
         }
 
         added: list[dict] = []
+        line_variant_ids: list[object] = []
         skipped: list[dict] = []
         sku_conflicts: list[dict] = []
 
@@ -327,7 +356,7 @@ class SourcingProductService:
             try:
                 ordered_qty = sr.qty_suggested or 1
                 po_detail = _create_po_detail(po, str(sr.variant_id), sr, ordered_qty)
-                _record_added(added, sr, po_detail)
+                _record_added(added, line_variant_ids, sr, po_detail)
             except IntegrityError:
                 logger.warning("Duplicate PO line for variant %s — skipped", sr.variant_id)
                 _record_skipped(skipped, sr, "Duplicate PO line")
@@ -371,6 +400,8 @@ class SourcingProductService:
         )
 
         all_variant_codes = [code for code in effective_variant_codes_map.values() if code]
+        mirrored_codes = mirror_sku_codes(company_id, all_variant_codes)
+        grown_sources: dict[str, Product] = {}
 
         variants, ambiguous_variants = variants_by_sku(
             company_id, all_variant_codes, preferred_entity_id=buying_entity_id
@@ -411,12 +442,14 @@ class SourcingProductService:
                     continue
 
                 existing_product = products.get(sku_code)
-                if existing_variant is not None and (
+                if existing_variant is None and variant_code_val in mirrored_codes:
+                    _record_skipped(skipped, sr, _MIRRORED_PRODUCT)
+                elif existing_variant is not None and (
                     existing_product is None or existing_variant.product == existing_product
                 ):
                     ordered_qty = sr.qty_suggested or 1
                     po_detail = _create_po_detail(po, existing_variant.id, sr, ordered_qty)
-                    _record_added(added, sr, po_detail)
+                    _record_added(added, line_variant_ids, sr, po_detail)
                 elif existing_product:
                     sku_conflicts.append(
                         {
@@ -488,7 +521,7 @@ class SourcingProductService:
                         )
                         ordered_qty = sr.qty_suggested or 1
                         po_detail = _create_po_detail(po, variant.id, sr, ordered_qty)
-                        _record_added(added, sr, po_detail)
+                        _record_added(added, line_variant_ids, sr, po_detail)
                     except IntegrityError:
                         logger.warning(
                             "sku_variant_code collision for %s — skipped", variant_code_val
@@ -511,8 +544,14 @@ class SourcingProductService:
                 existing = (
                     Product.objects.select_for_update()
                     .filter(company=po.company, name=product_name_resolved)
+                    # A mirror shares its source's name: take it only when nothing else matches.
+                    .order_by(F("mirror_of").asc(nulls_first=True), "pk")
                     .first()
                 )
+                if existing and getattr(existing, "mirror_of_id") is not None:
+                    for sr in track_b_items:
+                        _record_skipped(skipped, sr, _MIRRORED_PRODUCT)
+                    continue
                 if existing:
                     product_b = existing
                     product_b.refresh_from_db(fields=["sku_code"])
@@ -572,6 +611,7 @@ class SourcingProductService:
                                 variant_values=variant_values_b,
                                 base_price=0,
                             )
+                            grown_sources[str(product_b.pk)] = product_b
                         except IntegrityError:
                             logger.warning(
                                 "sku_variant_code collision for %s — skipped", sku_variant_code
@@ -580,8 +620,10 @@ class SourcingProductService:
                             continue
                     ordered_qty = sr.qty_suggested or 1
                     po_detail = _create_po_detail(po, variant_b.id, sr, ordered_qty)
-                    _record_added(added, sr, po_detail)
+                    _record_added(added, line_variant_ids, sr, po_detail)
 
+        _check_new_lines(po, line_variant_ids)
+        _sync_grown_sources(grown_sources)
         _sync_after_new_lines(po, posted_qty)
 
         return {
@@ -604,7 +646,9 @@ class SourcingProductService:
         }
 
         added: list[dict] = []
+        line_variant_ids: list[object] = []
         skipped: list[dict] = []
+        grown_sources: dict[str, Product] = {}
 
         # Bulk pre-fetch products for add_to_existing resolutions
         product_ids = [
@@ -645,6 +689,9 @@ class SourcingProductService:
                 if product is None:
                     _record_skipped(skipped, sr, "Product not found")
                     continue
+                if getattr(product, "mirror_of_id") is not None:
+                    _record_skipped(skipped, sr, _MIRRORED_PRODUCT)
+                    continue
 
                 _check_unit_price(sr.unit_price, i)
                 if sr.qty_suggested is not None:
@@ -679,9 +726,10 @@ class SourcingProductService:
                         variant_values=variant_values_r,
                         base_price=0,
                     )
+                    grown_sources[str(product.pk)] = product
                     ordered_qty = sr.qty_suggested or 1
                     po_detail = _create_po_detail(po, variant_r.id, sr, ordered_qty)
-                    _record_added(added, sr, po_detail)
+                    _record_added(added, line_variant_ids, sr, po_detail)
                 except IntegrityError:
                     logger.warning(
                         "sku_variant_code collision during resolve: %s — skipped", sku_variant_code
@@ -690,6 +738,8 @@ class SourcingProductService:
             else:
                 raise ValidationError(f"Unknown action '{action}' for row_key={sr.row_key}")
 
+        _check_new_lines(po, line_variant_ids)
+        _sync_grown_sources(grown_sources)
         _sync_after_new_lines(po, posted_qty)
 
         return {"added": added, "skipped": skipped}

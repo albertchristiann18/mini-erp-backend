@@ -6,7 +6,7 @@ from typing import Any, Type
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 from django.db import models, transaction
-from django.db.models import QuerySet
+from django.db.models import Prefetch, QuerySet
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
@@ -29,6 +29,7 @@ from apps.catalog.models import (
 from apps.catalog.photos import catalog_photo_url
 from apps.catalog.serializers import (
     CategorySerializer,
+    CreateMirrorSerializer,
     ProductCreateSerializer,
     ProductPhotoSerializer,
     ProductSerializer,
@@ -39,6 +40,7 @@ from apps.catalog.serializers import (
 )
 from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
+from apps.marketplace.selectors import get_company_entity
 from core.permissions import IsStaffOrReadOnly
 from core.private_media import local_file_response
 
@@ -51,10 +53,10 @@ def _prepare_uploaded_photo(upload: UploadedFile) -> None:
 
 
 @contextmanager
-def _sku_clash_as_400() -> Iterator[None]:
+def _refusal_as_400() -> Iterator[None]:
     try:
         yield
-    except product_service.SkuClashError as err:
+    except (product_service.SkuClashError, product_service.MirrorRefusedError) as err:
         raise ValidationError({"error": str(err)}) from err
 
 
@@ -109,7 +111,47 @@ class ProductViewSet(viewsets.ModelViewSet):
         ALLOWED_ORDERINGS = {"name", "-name", "sku_code", "-sku_code"}
         if ordering and ordering in ALLOWED_ORDERINGS:
             qs = qs.order_by(ordering)
-        return qs.prefetch_related("dimension_images", "photos")
+        return qs.select_related(
+            "company", "category", "mirror_of__business_entity"
+        ).prefetch_related(
+            "dimension_images",
+            "photos",
+            Prefetch(
+                "variants",
+                queryset=ProductVariant.objects.select_related("mirror_of").prefetch_related(
+                    "marketplace_listings__marketplace"
+                ),
+            ),
+            Prefetch(
+                "mirrors",
+                queryset=Product.objects.select_related("business_entity").order_by("pk"),
+            ),
+        )
+
+    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        if self.get_object().mirrors.exists():
+            return Response(
+                {"error": "Cannot delete product — it has mirrored products"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="mirrors")
+    def mirrors(self, request: Request, pk: str | None = None) -> Response:
+        product = self.get_object()
+        serializer = CreateMirrorSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        entity = get_company_entity(
+            request.user.profile.company, serializer.validated_data["business_entity"]
+        )
+        with _refusal_as_400():
+            mirror = product_service.ProductService().create_mirror(
+                source_id=str(product.id),
+                business_entity_id=entity.id,
+                company_id=str(product.company_id),
+            )
+        data = self.get_serializer(self.get_queryset().get(pk=mirror.pk)).data
+        return Response(data, status=status.HTTP_201_CREATED)
 
     def get_serializer_class(self) -> Type[Serializer]:
         if self.action == "create":
@@ -230,7 +272,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        with _sku_clash_as_400():
+        with _refusal_as_400():
             result = ProductService().save_variants(
                 product_id=str(product.id),
                 company_id=str(product.company_id),
@@ -246,7 +288,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         validated_data = serializer.validated_data
 
         services = product_service.ProductService()
-        with _sku_clash_as_400():
+        with _refusal_as_400():
             created = services.create_product_with_variants(validated_data)
 
         if is_many:
@@ -308,7 +350,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         )
         serializer.is_valid(raise_exception=True)
         services = product_service.ProductService()
-        with _sku_clash_as_400():
+        with _refusal_as_400():
             services.create_product_with_variants(serializer.validated_data)
         return Response({"created": len(request.data), "errors": []}, status=201)
 
@@ -477,7 +519,7 @@ class ProductVariantStockViewSet(viewsets.ReadOnlyModelViewSet):
             return ProductVariant.objects.none()
         qs = (
             ProductVariant.objects.filter(is_active=True, company=self.request.user.profile.company)
-            .select_related("product", "product__category")
+            .select_related("product", "product__category", "mirror_of")
             .prefetch_related("product__product_suppliers", "product__photos")
         )
         search = self.request.query_params.get("search")

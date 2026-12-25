@@ -49,13 +49,19 @@ def build_sales_variant_map(
     Refuses a code the company has only outside that entity: the import deletes the company's
     orders first, so skipping such a line would lose it. Codes unknown to the company are skipped.
     """
-    from apps.catalog.selectors import variants_by_sku
+    from apps.catalog.selectors import mirror_sku_codes, variants_by_sku
 
     channel = get_import_channel(company, channel_id)
     skus = {item.sku_code for order in parsed_orders for item in order.items}
     matches, _ = variants_by_sku(
         company.pk, skus, business_entity_id=getattr(channel, "business_entity_id")
     )
+    mirrored = {code for code, v in matches.items() if getattr(v, "mirror_of_id")}
+    mirrored |= mirror_sku_codes(company.pk, skus - matches.keys())
+    if mirrored:
+        raise ValidationError(
+            f"SKU codes of mirrored products cannot be sold: {', '.join(sorted(mirrored)[:10])}."
+        )
     elsewhere, ambiguous = variants_by_sku(company.pk, skus - matches.keys())
     refused = sorted(elsewhere.keys() | ambiguous)
     if refused:

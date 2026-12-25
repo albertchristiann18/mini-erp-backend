@@ -17,6 +17,7 @@ from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
 from apps.catalog.services.product_service import (
     MAX_PRODUCT_PHOTOS,
     EntityClearRefusedError,
+    MirrorRefusedError,
     PhotoSource,
     ProductService,
     SkuClashError,
@@ -72,6 +73,15 @@ class VariantSerializer(serializers.ModelSerializer):
     # Nest the marketplace pricing inside the variant
     marketplace_listings = VariantMarketplaceSerializer(many=True)
     photo_url = serializers.SerializerMethodField()
+    current_cogs = serializers.DecimalField(
+        source="stock_variant.current_cogs", max_digits=18, decimal_places=2, read_only=True
+    )
+    total_available_qty = serializers.IntegerField(
+        source="stock_variant.total_available_qty", read_only=True
+    )
+    total_incoming_qty = serializers.IntegerField(
+        source="stock_variant.total_incoming_qty", read_only=True
+    )
 
     class Meta:
         model = ProductVariant
@@ -95,6 +105,16 @@ class VariantSerializer(serializers.ModelSerializer):
         )
 
 
+def _mirror_link(product: Product) -> dict[str, Any]:
+    entity = product.business_entity
+    assert entity is not None  # both ends of a mirror link keep their entity
+    return {
+        "id": str(product.id),
+        "business_entity": str(entity.id),
+        "business_entity_name": entity.name,
+    }
+
+
 class ProductSerializer(serializers.ModelSerializer):
     company_id = serializers.UUIDField(source="company.id", read_only=True)
     category_id = serializers.UUIDField(source="category.id", read_only=True)
@@ -114,6 +134,18 @@ class ProductSerializer(serializers.ModelSerializer):
     business_entity = serializers.CharField(
         source="business_entity_id", required=False, allow_null=True
     )
+    total_qty = serializers.IntegerField(source="stock_product.total_qty", read_only=True)
+    total_cogs = serializers.IntegerField(source="stock_product.total_cogs", read_only=True)
+    mirror_of = serializers.SerializerMethodField()
+    mirrors = serializers.SerializerMethodField()
+
+    def get_mirror_of(self, obj: Product) -> dict[str, Any] | None:
+        return _mirror_link(obj.mirror_of) if obj.mirror_of else None
+
+    def get_mirrors(self, obj: Product) -> list[dict[str, Any]]:
+        return [
+            {**_mirror_link(mirror), "is_active": mirror.is_active} for mirror in obj.mirrors.all()
+        ]
 
     def validate_business_entity(self, value: str | None) -> str | None:
         if value is None:
@@ -130,6 +162,8 @@ class ProductSerializer(serializers.ModelSerializer):
             )
         except (EntityClearRefusedError, SkuClashError) as err:
             raise serializers.ValidationError({"business_entity": str(err)}) from err
+        except MirrorRefusedError as err:
+            raise serializers.ValidationError({err.field: str(err)}) from err
 
     def get_dimension_images(self, obj: Product) -> list[dict]:
         request = self.context.get("request")
@@ -165,6 +199,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "category_id",
             "category_name",
             "business_entity",
+            "mirror_of",
+            "mirrors",
             "name",
             "description",
             "sku_code",
@@ -186,7 +222,6 @@ class ProductSerializer(serializers.ModelSerializer):
             "variants",
             "photos",
         ]
-        read_only_fields = ["total_qty", "total_cogs"]
 
 
 class UpdateVariantPriceSerializer(serializers.Serializer):
@@ -218,6 +253,10 @@ class SaveVariantsSerializer(serializers.Serializer):
         child=serializers.ListField(child=serializers.CharField()), default=dict
     )
     variants = SaveVariantItemSerializer(many=True)
+
+
+class CreateMirrorSerializer(serializers.Serializer):
+    business_entity = serializers.CharField()
 
 
 class OwnCompanyId:
@@ -290,6 +329,9 @@ class ProductVariantStockSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.name", read_only=True)
     product_sku = serializers.CharField(source="product.sku_code", read_only=True)
     category_name = serializers.CharField(source="product.category.name", read_only=True)
+    total_available_qty = serializers.IntegerField(
+        source="stock_variant.total_available_qty", read_only=True
+    )
     physical_qty = serializers.SerializerMethodField()
     product_supplier_link = serializers.SerializerMethodField()
     product_photo_url = serializers.SerializerMethodField()
@@ -335,9 +377,9 @@ class ProductVariantStockSerializer(serializers.ModelSerializer):
         params = getattr(req, "query_params", None) or getattr(req, "GET", {})
         warehouse_id = params.get("warehouse")
         if warehouse_id:
-            stock = obj.warehouse_stocks.filter(warehouse_id=warehouse_id).first()
+            stock = obj.stock_variant.warehouse_stocks.filter(warehouse_id=warehouse_id).first()
             return stock.physical_qty if stock else 0
         from django.db.models import Sum
 
-        result = obj.warehouse_stocks.aggregate(total=Sum("physical_qty"))
+        result = obj.stock_variant.warehouse_stocks.aggregate(total=Sum("physical_qty"))
         return result["total"] or 0

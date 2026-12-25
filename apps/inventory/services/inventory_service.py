@@ -15,6 +15,7 @@ from django_ulid.models import ULIDField
 logger = logging.getLogger(__name__)
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import refuse_mirror_variants
 from apps.finance.models import PeriodClose
 from apps.finance.services.period_service import (
     COMPANY_TZ,
@@ -651,6 +652,7 @@ class InventoryService:
         ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
+        refuse_mirror_variants(company_id, [v for v in variant_ids if v])
 
         if costed:
             self._create_missing_stock_records(
@@ -1708,6 +1710,9 @@ class InventoryService:
         variant_map, ambiguous = variants_by_sku(
             company_id, skus, business_entity_id=business_entity_id, active_only=True
         )
+        # A mirror holds no stock: its codes are reported, and no stock row is made.
+        mirrored = {sku for sku, v in variant_map.items() if getattr(v, "mirror_of_id")}
+        variant_map = {sku: v for sku, v in variant_map.items() if sku not in mirrored}
 
         variant_ids = [v.id for v in variant_map.values()]
         pvws_qs = ProductVariantWarehouse.objects.select_for_update().filter(
@@ -1740,6 +1745,8 @@ class InventoryService:
                     entry["reason"] = (
                         f"SKU code is in {MORE_THAN_ONE_ENTITY}; choose a sales channel"
                     )
+                elif sku in mirrored:
+                    entry["reason"] = "SKU code belongs to a mirrored product, which holds no stock"
                 not_found.append(entry)
                 continue
 

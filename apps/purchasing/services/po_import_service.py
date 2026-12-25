@@ -41,11 +41,15 @@ class PoImportResult:
 def build_po_variant_map(company: "Company", parsed_sheets: list[ParsedPoSheet]) -> dict[str, str]:
     """SKU code -> variant id. Refuses ambiguous codes: skipping one would drop its
     history, because a re-import first deletes the purchase orders' rows."""
-    from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, variants_by_sku
+    from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, mirror_sku_codes, variants_by_sku
 
-    matches, ambiguous = variants_by_sku(
-        company.pk, {row.sku_variant_code for sheet in parsed_sheets for row in sheet.rows}
-    )
+    codes = {row.sku_variant_code for sheet in parsed_sheets for row in sheet.rows}
+    matches, ambiguous = variants_by_sku(company.pk, codes)
+    mirrored = mirror_sku_codes(company.pk, codes - matches.keys() - ambiguous)
+    if mirrored:
+        raise ValidationError(
+            f"SKU codes of mirrored products cannot be purchased: {', '.join(sorted(mirrored))}"
+        )
     if ambiguous:
         raise ValidationError(
             f"SKU codes found in {MORE_THAN_ONE_ENTITY}: {', '.join(sorted(ambiguous))}"
@@ -88,6 +92,7 @@ class PurchaseOrderImportService:
             cur.execute("SET LOCAL session_replication_role = 'replica'")
 
         # Inline imports to avoid circular dependency at module load time
+        from apps.catalog.selectors import check_purchase_variants
         from apps.inventory.models import (
             ProductCogs,
             ProductVariantWarehouse,
@@ -98,6 +103,9 @@ class PurchaseOrderImportService:
             PurchaseOrderDetail,
             PurchaseOrderFreightAdjustment,
         )
+
+        # Imported orders carry no buying entity, so a mirrored source is refused too.
+        check_purchase_variants(company.pk, variant_map.values(), None)
 
         # ------------------------------------------------------------------ #
         # Step 1: Generate all PO numbers up-front                           #

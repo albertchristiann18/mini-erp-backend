@@ -5,6 +5,7 @@ from decimal import Decimal
 from django.db import transaction
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import refuse_mirror_variants
 from apps.finance.models import PeriodClose
 from apps.finance.services.historical_cogs_service import (
     HistoricalCogsWorkbookError,
@@ -90,6 +91,7 @@ def import_opening_fifo(
         )
         if len(variants) != len(quantities):
             raise ValueError("Opening SKU does not match an entity-owned variant")
+        refuse_mirror_variants(company.pk, [variant.pk for variant in variants])
         expected = {
             variant.pk: (quantities[variant.sku_variant_code], costs[variant.sku_variant_code])
             for variant in variants
