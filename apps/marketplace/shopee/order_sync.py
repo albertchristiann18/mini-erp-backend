@@ -115,6 +115,9 @@ class ShopeeOrderSyncer:
             mark_skipped_sync_order(self.shop.company, "SHOPEE", self.shop.shop_id, order_sn)
             return None
 
+        # Uploads and other syncs of this channel wait here, so the lookup sees their orders.
+        MarketplaceConnection.objects.select_for_update(of=("self",)).get(pk=self.channel.pk)
+
         # Check if order already exists
         # A Data Pesanan upload stores only the order number.
         existing = SalesOrder.objects.filter(

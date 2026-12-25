@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 from django.conf import settings
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from apps.catalog.models import (
     Category,
@@ -14,12 +15,14 @@ from apps.catalog.models import (
 )
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
 from apps.catalog.services.product_service import (
+    MAX_PRODUCT_PHOTOS,
     EntityClearRefusedError,
     PhotoSource,
     ProductService,
 )
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
+from core.serializers import require_own
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -42,6 +45,18 @@ class ProductPhotoSerializer(serializers.ModelSerializer):
         return catalog_photo_url(
             obj.image, str(getattr(obj, "product_id")), PhotoSource.GALLERY, str(obj.id)
         )
+
+
+class ReorderPhotosSerializer(serializers.Serializer):
+    photo_ids = serializers.ListField(child=serializers.CharField(), max_length=MAX_PRODUCT_PHOTOS)
+
+    def validate_photo_ids(self, value: list[str]) -> list[ProductPhoto]:
+        photos = {
+            str(p.id): p for p in ProductPhoto.objects.filter(product=self.context["product"])
+        }
+        if len(set(value)) != len(value) or not set(value) <= photos.keys():
+            raise serializers.ValidationError("Photo not found")
+        return [photos[photo_id] for photo_id in value]
 
 
 class VariantMarketplaceSerializer(serializers.ModelSerializer):
@@ -204,8 +219,25 @@ class SaveVariantsSerializer(serializers.Serializer):
     variants = SaveVariantItemSerializer(many=True)
 
 
+class OwnCompanyId:
+    """Field default: the signed-in user's company id, never one sent by the client."""
+
+    requires_context = True
+
+    def __call__(self, field: serializers.Field) -> str:
+        return str(_own_company(field).id)
+
+
+def _own_company(field: serializers.Field) -> Company:
+    profile = getattr(field.context["request"].user, "profile", None)
+    if profile is None:
+        raise PermissionDenied("User has no company profile")
+    company: Company = profile.company
+    return company
+
+
 class ProductCreateSerializer(serializers.ModelSerializer):
-    company_id = serializers.CharField(write_only=True)
+    company_id = serializers.HiddenField(default=OwnCompanyId())
     category_id = serializers.CharField(write_only=True)
     master_category_key = serializers.CharField(
         source="category.master_category_key", read_only=True
@@ -246,20 +278,10 @@ class ProductCreateSerializer(serializers.ModelSerializer):
             return None
         from apps.purchasing.models import Supplier
 
-        if not Supplier.objects.filter(id=value).exists():
-            raise serializers.ValidationError("Supplier not found")
-        return value
+        return require_own(_own_company(self), Supplier.objects.all(), value, "Supplier not found")
 
-    def validate_company_id(self, value: Any) -> Any:
-        # Return the value (the ID string) exactly as it was passed.
-        if not Company.objects.filter(id=value).exists():
-            raise serializers.ValidationError("Company not found")
-        return value
-
-    def validate_category_id(self, value: Any) -> Any:
-        if not Category.objects.filter(id=value).exists():
-            raise serializers.ValidationError("Category not found")
-        return value
+    def validate_category_id(self, value: str) -> str:
+        return require_own(_own_company(self), Category.objects.all(), value, "Category not found")
 
 
 class ProductVariantStockSerializer(serializers.ModelSerializer):

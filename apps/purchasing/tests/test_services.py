@@ -1472,6 +1472,28 @@ class PurchaseOrderServiceTest(TestCase):
         self.assertEqual(po.status, PurchaseOrder.POStatus.DRAFT)
         self.assertEqual(po.order_details.count(), 1)
 
+    def test_create_purchase_order_prices_items_from_quantity_price_and_rate(self):
+        po = self.service.create_purchase_order(
+            {
+                "warehouse_id": str(self.warehouse.id),
+                "company_id": str(self.company.id),
+                "exchange_rate": Decimal("2200"),
+                "order_details": [
+                    {
+                        "product_variant_id": str(self.product_variant.id),
+                        "ordered_qty": 4,
+                        "unit_price_foreign": Decimal("15"),
+                    }
+                ],
+            }
+        )
+
+        detail = po.order_details.get()
+        self.assertEqual(detail.unit_price_base, Decimal("33000"))
+        self.assertEqual(detail.total_price_base, Decimal("132000"))
+        po.refresh_from_db()
+        self.assertEqual(po.total_amount, Decimal("132000"))
+
     def test_update_po_updates_details_when_provided(self):
         """Test that order details are updated when provided"""
         po = PurchaseOrderFactory(

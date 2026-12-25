@@ -31,6 +31,7 @@ from apps.catalog.serializers import (
     ProductPhotoSerializer,
     ProductSerializer,
     ProductVariantStockSerializer,
+    ReorderPhotosSerializer,
     UpdatePriceItemSerializer,
     UpdateVariantPriceSerializer,
 )
@@ -249,7 +250,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     )
     def upload_photo(self, request: Request, pk: str | None = None) -> Response:
         product = self.get_object()
-        if product.photos.count() >= 9:
+        if product.photos.count() >= product_service.MAX_PRODUCT_PHOTOS:
             return Response({"error": "Maximum 9 photos allowed"}, status=400)
         image = request.FILES.get("image")
         if not image:
@@ -270,29 +271,29 @@ class ProductViewSet(viewsets.ModelViewSet):
     def delete_photo(
         self, request: Request, pk: str | None = None, photo_id: str | None = None
     ) -> Response:
-        photo = get_object_or_404(ProductPhoto, id=photo_id, product_id=pk)
-        photo.delete()
-        for i, p in enumerate(ProductPhoto.objects.filter(product_id=pk).order_by("order")):
-            p.order = i
-            p.is_primary = i == 0
-            p.save()
+        product = self.get_object()
+        photo = get_object_or_404(ProductPhoto, id=photo_id, product=product)
+        product_service.ProductService().delete_photo(product, photo)
         return Response(status=204)
 
     @action(detail=True, methods=["patch"], url_path=r"photos/(?P<photo_id>[^/.]+)/reorder")
     def reorder_photos(
         self, request: Request, pk: str | None = None, photo_id: str | None = None
     ) -> Response:
-        photo_ids = request.data.get("photo_ids", [])
-        for i, pid in enumerate(photo_ids):
-            ProductPhoto.objects.filter(id=pid, product_id=pk).update(order=i, is_primary=(i == 0))
-        photos = ProductPhoto.objects.filter(product_id=pk).order_by("order")
+        product = self.get_object()
+        serializer = ReorderPhotosSerializer(data=request.data, context={"product": product})
+        serializer.is_valid(raise_exception=True)
+        product_service.ProductService().reorder_photos(serializer.validated_data["photo_ids"])
+        photos = ProductPhoto.objects.filter(product=product).order_by("order")
         return Response(ProductPhotoSerializer(photos, many=True).data)
 
     @action(detail=False, methods=["post"], url_path="bulk_create")
     def bulk_create_products(self, request: Request) -> Response:
         if not isinstance(request.data, list):
             return Response({"error": "Expected JSON array"}, status=400)
-        serializer = ProductCreateSerializer(data=request.data, many=True)
+        serializer = ProductCreateSerializer(
+            data=request.data, many=True, context=self.get_serializer_context()
+        )
         serializer.is_valid(raise_exception=True)
         services = product_service.ProductService()
         services.create_product_with_variants(serializer.validated_data)

@@ -6,7 +6,7 @@ from django.urls import reverse
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
-from apps.catalog.models import ProductVariant
+from apps.catalog.models import Product, ProductVariant
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
 from apps.catalog.services.product_service import PhotoSource
 from apps.inventory.models import Warehouse
@@ -21,6 +21,7 @@ from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.services.short_receipt_service import ReceiptResolution
 from core.models import Company
 from core.selectors import get_or_not_found
+from core.serializers import require_own
 from core.utils import compress_pdf_iterative, user_display_name
 
 PURCHASE_ORDER_ATTACHMENT_FIELDS = (
@@ -69,6 +70,14 @@ class ProductSupplierSerializer(serializers.ModelSerializer):
             "udate",
         ]
         read_only_fields = ["id", "cdate", "udate"]
+
+    def validate_supplier_id(self, value: str) -> str:
+        company = self.context["request"].user.profile.company
+        return require_own(company, Supplier.objects.all(), value, "Supplier not found.")
+
+    def validate_product_id(self, value: str) -> str:
+        company = self.context["request"].user.profile.company
+        return require_own(company, Product.objects.all(), value, "Product not found.")
 
     def create(self, validated_data: dict[str, Any]) -> "ProductSupplier":
         company = self.context["request"].user.profile.company
@@ -152,6 +161,13 @@ class PurchaseOrderDetailSerializer(serializers.ModelSerializer):
             "product_dim1_key",
         ]
         read_only_fields = [
+            # Computed by _calculate_prices or the service, never taken from the client.
+            "unit_price_base",
+            "discounted_unit_price_base",
+            "total_price_foreign",
+            "total_price_base",
+            "discounted_total_price_foreign",
+            "discounted_total_price_base",
             "updated_qty",
             "avg_sales",
             "avg_sales_7d",
@@ -369,6 +385,13 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
             "total_order_amount",
             "total_amount",
             "procure_amount",
+            "invoice_number",
+            "invoice_date",
+            "delivery_order_number",
+            "delivery_date",
+            "forecast_delivery_date",
+            "forecast_cbm",
+            "forecast_shipping_fee_per_cbm",
             "order_details",
             "purchase_order_invoice_file",
             "delivery_order_file",
@@ -384,6 +407,8 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
             "delivery_order_invoice_file": {"required": False},
             "packing_list_file": {"required": False},
             "note": {"required": False},
+            "forecast_cbm": {"min_value": Decimal(0)},
+            "forecast_shipping_fee_per_cbm": {"min_value": Decimal(0)},
         }
         read_only_fields = [
             "purchase_order_number",
@@ -406,7 +431,7 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
         supplier_id = attrs.pop("supplier_id", None)
         if supplier_id:
             try:
-                supplier = Supplier.objects.get(id=supplier_id)
+                supplier = Supplier.objects.get(id=supplier_id, company_id=attrs["company_id"])
                 attrs["supplier"] = supplier
                 attrs["supplier_name"] = supplier.name
             except Supplier.DoesNotExist:
@@ -585,6 +610,8 @@ class PurchaseOrderUpdateSerializer(serializers.ModelSerializer):
             "delivery_order_invoice_file": {"required": False},
             "packing_list_file": {"required": False},
             "note": {"required": False},
+            "forecast_cbm": {"min_value": Decimal(0)},
+            "forecast_shipping_fee_per_cbm": {"min_value": Decimal(0)},
         }
         read_only_fields = [
             "total_ordered_qty",

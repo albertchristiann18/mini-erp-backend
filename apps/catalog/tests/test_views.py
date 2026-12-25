@@ -3,6 +3,7 @@ from io import BytesIO
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -11,11 +12,18 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from PIL import Image
 from rest_framework import status
+from rest_framework.response import Response
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.tokens import AccessToken
 
-from apps.catalog.models import Category, Product, ProductDimensionImage, ProductVariant
+from apps.catalog.models import (
+    Category,
+    Product,
+    ProductDimensionImage,
+    ProductPhoto,
+    ProductVariant,
+)
 from apps.catalog.tests.factories import (
     CategoryFactory,
     ProductDimensionImageFactory,
@@ -43,6 +51,8 @@ def _png_bytes(color: str = "white") -> bytes:
 class InventoryAPITest(APITestCase):
     def setUp(self):
         self.company = CompanyFactory()
+        profile = UserProfileFactory(company=self.company, user__is_staff=True)
+        self.client.force_authenticate(user=profile.user)
         self.category = CategoryFactory(company=self.company)
         self.base_payload = [
             {
@@ -1556,6 +1566,147 @@ class CompanyScopedViewsTest(APITestCase):
         ids = [v["id"] for v in response.data["results"]]
         self.assertIn(str(self.variant_a.id), ids)
         self.assertNotIn(str(self.variant_b.id), ids)
+
+    def _new_product(self, name: str = "New Product", **overrides: str | None) -> dict[str, Any]:
+        return {
+            "category_id": str(self.category_a.id),
+            "name": name,
+            "description": "A" * 25,
+            **overrides,
+        }
+
+    def _post_both_create_routes(self, *items: dict[str, Any]) -> list[Response]:
+        return [
+            self.client.post("/product/", list(items), format="json"),
+            self.client.post("/product/bulk_create/", list(items), format="json"),
+        ]
+
+    def test_create_saves_under_own_company_whatever_the_client_sends(self):
+        self.client.force_authenticate(user=self.user_a)
+        company_b_id = str(self.company_b.id)
+        single = self.client.post(
+            "/product/", self._new_product("Single", company_id=company_b_id), format="json"
+        )
+        bulk = self.client.post(
+            "/product/bulk_create/",
+            [self._new_product("Bulk", company_id=company_b_id)],
+            format="json",
+        )
+        self.assertEqual([single.status_code, bulk.status_code], [201, 201])
+        companies = Product.objects.filter(name__in=["Single", "Bulk"]).values_list(
+            "company_id", flat=True
+        )
+        self.assertEqual([str(c) for c in companies], [str(self.company_a.id)] * 2)
+
+    def test_create_refuses_another_companys_supplier_or_category(self):
+        self.client.force_authenticate(user=self.user_a)
+        supplier_b = SupplierFactory(company=self.company_b)
+        count = Product.objects.count()
+        for field, value, message in [
+            ("supplier_id", str(supplier_b.id), "Supplier not found"),
+            ("category_id", str(self.category_b.id), "Category not found"),
+        ]:
+            # company_id names the foreign company too, as an attacker would send it
+            foreign = self._new_product(company_id=str(self.company_b.id), **{field: value})
+            for response in self._post_both_create_routes(self._new_product(), foreign):
+                with self.subTest(field=field, path=response.request["PATH_INFO"]):
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.data[1][field], [message])
+                    self.assertEqual(Product.objects.count(), count)
+
+    def test_create_links_own_supplier_and_accepts_blank_or_null(self):
+        self.client.force_authenticate(user=self.user_a)
+        supplier = SupplierFactory(company=self.company_a)
+        for case, (supplier_id, links) in enumerate([(str(supplier.id), 1), ("", 0), (None, 0)]):
+            single = self._new_product(f"Single {case}", supplier_id=supplier_id)
+            bulk = self._new_product(f"Bulk {case}", supplier_id=supplier_id)
+            responses = [
+                self.client.post("/product/", single, format="json"),
+                self.client.post("/product/bulk_create/", [bulk], format="json"),
+            ]
+            with self.subTest(supplier_id=supplier_id):
+                self.assertEqual([r.status_code for r in responses], [201, 201])
+                for item in (single, bulk):
+                    self.assertEqual(
+                        ProductSupplier.objects.filter(product__name=item["name"]).count(), links
+                    )
+
+    def test_single_create_refuses_another_companys_supplier_or_category(self):
+        self.client.force_authenticate(user=self.user_a)
+        supplier_b = SupplierFactory(company=self.company_b)
+        count = Product.objects.count()
+        for field, value, message in [
+            ("supplier_id", str(supplier_b.id), "Supplier not found"),
+            ("category_id", str(self.category_b.id), "Category not found"),
+        ]:
+            with self.subTest(field=field):
+                response = self.client.post(
+                    "/product/", self._new_product(**{field: value}), format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data[field], [message])
+                self.assertEqual(Product.objects.count(), count)
+
+    def test_create_refuses_staff_without_profile(self):
+        self.client.force_authenticate(user=UserFactory(is_staff=True))
+        count = Product.objects.count()
+        payload = self._new_product(company_id=str(self.company_a.id))
+        for response in self._post_both_create_routes(payload):
+            self.assertEqual(response.status_code, 403)
+        self.assertEqual(Product.objects.count(), count)
+
+    def _two_photos(self) -> tuple[str, str]:
+        first = ProductPhotoFactory(product=self.product_a, order=0, is_primary=True)
+        second = ProductPhotoFactory(product=self.product_a, order=1)
+        return str(first.id), str(second.id)
+
+    def _photo_state(self) -> list[tuple[str, int, bool]]:
+        photos = ProductPhoto.objects.filter(product=self.product_a).order_by("order")
+        return [(str(p.id), p.order, p.is_primary) for p in photos]
+
+    def test_another_company_cannot_delete_or_reorder_photos(self):
+        first, second = self._two_photos()
+        before = self._photo_state()
+        self.client.force_authenticate(user=self.user_b)
+        url = f"/product/{self.product_a.id}/photos/{first}/"
+        deleted = self.client.delete(url)
+        reordered = self.client.patch(
+            f"{url}reorder/", {"photo_ids": [second, first]}, format="json"
+        )
+        self.assertEqual([deleted.status_code, reordered.status_code], [404, 404])
+        self.assertEqual(self._photo_state(), before)
+
+    def test_own_company_can_reorder_and_delete_photos(self):
+        first, second = self._two_photos()
+        self.client.force_authenticate(user=self.user_a)
+        url = f"/product/{self.product_a.id}/photos/{first}/"
+        reordered = self.client.patch(
+            f"{url}reorder/", {"photo_ids": [second, first]}, format="json"
+        )
+        self.assertEqual(reordered.status_code, 200)
+        self.assertEqual(self._photo_state(), [(second, 0, True), (first, 1, False)])
+
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self._photo_state(), [(second, 0, True)])
+
+    def test_reorder_refuses_invalid_photo_ids_and_changes_nothing(self):
+        first, second = self._two_photos()
+        rest = [str(ProductPhotoFactory(product=self.product_a, order=i).id) for i in range(2, 10)]
+        foreign = str(ProductPhotoFactory(product=self.product_b).id)
+        before = self._photo_state()
+        self.client.force_authenticate(user=self.user_a)
+        url = f"/product/{self.product_a.id}/photos/{first}/reorder/"
+        for case, photo_ids in {
+            "not a list": second,
+            "foreign": [second, foreign],
+            "malformed": [second, "not-an-id"],
+            "duplicate": [second, second],
+            "too many": [second, first, *rest],
+        }.items():
+            with self.subTest(case=case):
+                response = self.client.patch(url, {"photo_ids": photo_ids}, format="json")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self._photo_state(), before)
 
 
 class ProductSupplierTest(APITestCase):

@@ -31,6 +31,7 @@ from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, PurchaseOrderFactory
 from apps.sales.models import SalesOrder
+from apps.sales.tests.factories import SalesOrderFactory
 from core.factories import CompanyFactory, WarehouseFactory
 from core.models import UserProfile
 
@@ -157,6 +158,25 @@ class ShopeeOrderSyncTest(TestCase):
         self.assertIsNotNone(so1)
         self.assertIsNotNone(so2)
         self.assertEqual(SalesOrder.objects.filter(marketplace_order_id="SH_ORDER_DUP").count(), 1)
+
+    @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
+    def test_order_known_only_by_its_number_is_reused(self, client_class: MagicMock) -> None:
+        existing = SalesOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            marketplace_order_number="SH_NUMBER_ONLY",
+        )
+        client_class.return_value.get_order_detail.return_value = {
+            "order_list": [{"order_sn": "SH_NUMBER_ONLY", "order_status": "READY_TO_SHIP"}]
+        }
+
+        from apps.marketplace.shopee.order_sync import ShopeeOrderSyncer
+
+        synced = ShopeeOrderSyncer(self.shop).sync_order_by_sn("SH_NUMBER_ONLY")
+
+        self.assertIsNotNone(synced)
+        self.assertEqual(SalesOrder.objects.get().pk, existing.pk)
 
     @patch("apps.marketplace.shopee.order_sync.ShopeeClient")
     def test_sync_recent_orders_paginates_and_upserts_orders(self, MockClient):

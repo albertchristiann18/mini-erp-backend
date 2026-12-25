@@ -21,6 +21,7 @@ from apps.catalog.models import (
 
 logger = logging.getLogger(__name__)
 
+MAX_PRODUCT_PHOTOS = 9
 MAX_CATALOG_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_CATALOG_PHOTO_PIXELS = 25_000_000
 CATALOG_PHOTO_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp"}
@@ -118,6 +119,21 @@ class EntityClearRefusedError(ValueError):
 
 
 class ProductService:
+    @transaction.atomic
+    def delete_photo(self, product: Product, photo: ProductPhoto) -> None:
+        photo.delete()
+        self.reorder_photos(list(ProductPhoto.objects.filter(product=product).order_by("order")))
+
+    @transaction.atomic
+    def reorder_photos(self, photos: list[ProductPhoto]) -> None:
+        """Number the photos as listed; the first becomes the primary one."""
+        now = timezone.now()
+        for i, photo in enumerate(photos):
+            photo.order = i
+            photo.is_primary = i == 0
+            photo.udate = now  # bulk_update skips auto_now
+        ProductPhoto.objects.bulk_update(photos, ["order", "is_primary", "udate"])
+
     @transaction.atomic
     def create_product_with_variants(self, validated_data: list | dict) -> list[dict]:
         if isinstance(validated_data, dict):
