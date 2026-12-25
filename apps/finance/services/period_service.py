@@ -84,13 +84,35 @@ def closed_period_q(period: str) -> Q:
     )
 
 
-def lock_company_entities(company: Company, entity_id: Any = None) -> list[Any]:
-    """Lock one entity, or all of the company's when none is named; return the locked ids."""
+def entity_closes(company: Company, entity_ids: Iterable[Any]) -> dict[str, tuple[set[str], str]]:
+    """Per entity: its closed periods and its openings period ("" when none)."""
+    closes: dict[str, tuple[set[str], str]] = {str(key): (set(), "") for key in entity_ids}
+    for entity_id, period, is_opening in PeriodClose.objects.filter(
+        company=company, business_entity__in=list(closes), status=PeriodClose.Status.CLOSED
+    ).values_list("business_entity_id", "period", "is_opening"):
+        closed, opening = closes[str(entity_id)]
+        closed.add(period)
+        closes[str(entity_id)] = (closed, period if is_opening else opening)
+    return closes
+
+
+def first_open_period(period: str, close: tuple[set[str], str]) -> str:
+    """`period`, or the first later one the entity of `close` can still post to."""
+    closed, opening = close
+    while period in closed or period <= opening:
+        year, month = _shift(int(period[:4]), int(period[5:]), 1)
+        period = f"{year:04d}-{month:02d}"
+    return period
+
+
+def lock_company_entities(company: Company, *entity_ids: Any) -> list[Any]:
+    """Lock the named entities, or all of the company's when none is named; return their ids."""
     # pk order. Sales paths lock these before the order row; purchase-order update locks it first.
     # NO KEY: conflicts with month close and itself, not with inserts that reference an entity.
     entities = BusinessEntity.objects.select_for_update(no_key=True).filter(company=company)
-    if entity_id is not None:
-        entities = entities.filter(pk=entity_id)
+    named = [entity_id for entity_id in entity_ids if entity_id is not None]
+    if named:
+        entities = entities.filter(pk__in=named)
     return list(entities.order_by("pk").values_list("pk", flat=True))
 
 

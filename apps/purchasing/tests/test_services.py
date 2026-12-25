@@ -31,9 +31,15 @@ from apps.finance.tests.factories import (
     PaymentRecordFactory,
     PeriodCloseFactory,
 )
-from apps.inventory.models import ProductCogs, ProductVariantWarehouse, StockMovement
+from apps.inventory.models import (
+    ProductCogs,
+    ProductVariantWarehouse,
+    StockMovement,
+    StockValueEntry,
+)
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
+from apps.inventory.tests.test_stock_value import assert_rows_match_layer
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import (
     ColorAbbreviation,
@@ -4579,6 +4585,51 @@ class PurchaseOrderImportServiceTest(TestCase):
                 ),
             ],
         )
+
+    def test_reimport_reverses_stock_value_rows_and_keeps_the_earlier_ones(self):
+        from apps.purchasing.services.po_import_service import PurchaseOrderImportService
+
+        company, warehouse, supplier, variant, variant_map = self._make_setup()
+        inputs = {
+            "company": company,
+            "warehouse": warehouse,
+            "supplier": supplier,
+            "parsed_sheets": [self._make_parsed_sheet(variant.sku_variant_code)],
+            "variant_map": variant_map,
+        }
+        service = PurchaseOrderImportService()
+        service.import_purchase_orders(**inputs)
+        first = StockValueEntry.objects.get()
+        self.assertEqual(first.purchase_order_detail, PurchaseOrderDetail.objects.get())
+
+        # A purchase order split re-points the detail; the row follows it.
+        split = PurchaseOrderFactory(company=company, warehouse=warehouse)
+        PurchaseOrderDetail.objects.update(purchase_order=split)
+        first.refresh_from_db()
+        assert first.purchase_order_detail is not None
+        self.assertEqual(first.purchase_order_detail.purchase_order, split)
+
+        service.import_purchase_orders(**inputs)
+        service.import_purchase_orders(**inputs)
+
+        self.assertTrue(StockValueEntry.objects.filter(pk=first.pk).exists())
+        survivor = ProductCogs.objects.get()
+        assert_rows_match_layer(self, survivor)
+        live = str(survivor.pk)
+        deleted = (
+            StockValueEntry.objects.exclude(layer_id=live)
+            .values("layer_id", "owner_period")
+            .annotate(
+                quantity_total=Sum("quantity"),
+                cost_total=Sum("remaining_cost"),
+                received_total=Sum("received_cost"),
+            )
+        )
+        self.assertEqual(len(deleted), 2)
+        for row in deleted:
+            self.assertEqual(row["quantity_total"], 0)
+            self.assertEqual(row["cost_total"], Decimal("0"))
+            self.assertEqual(row["received_total"], Decimal("0"))
 
     def test_import_po_creates_po_with_correct_status_and_number(self):
         """Import creates a PurchaseOrder with COMPLETED status and formatted PO number."""

@@ -44,7 +44,15 @@ from apps.inventory.models import (
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
+    StockValueEntry,
     Warehouse,
+)
+from apps.inventory.services.stock_value_service import (
+    LayerValue,
+    StockChange,
+    layer_value,
+    stock_change,
+    write_stock_values,
 )
 from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import (
@@ -352,7 +360,7 @@ class InventoryService:
         reference_number: str | None = None,
         movement_type: str | None = None,
         occurred_at: datetime | None = None,
-    ) -> None:
+    ) -> list[StockMovement]:
         """Create stock movement records.
 
         Args:
@@ -403,7 +411,7 @@ class InventoryService:
                 )
             )
 
-        StockMovement.objects.bulk_create(stock_movements, batch_size=100)
+        return StockMovement.objects.bulk_create(stock_movements, batch_size=100)
 
     @staticmethod
     def _received_day(item: dict[str, Any], po: PurchaseOrder) -> date:
@@ -700,6 +708,7 @@ class InventoryService:
         errors: list[dict] = []
         pvws_to_update: dict[str, ProductVariantWarehouse] = {}
         movements: list[dict] = []
+        movement_changes: list[list[StockChange]] = []
         layers_by_variant: dict[str, list[ProductCogs]] = defaultdict(list)
         new_layers: dict[str, ProductCogs] = {}
         consumed_layers: dict[str, ProductCogs] = {}
@@ -851,6 +860,7 @@ class InventoryService:
                 continue
 
             delta = new_qty - balance_before
+            changes: list[StockChange] = []
             movement = {
                 "product_variant_id": variant_id,
                 "qty": delta,
@@ -930,6 +940,7 @@ class InventoryService:
                     )
                     new_layers[str(layer.pk)] = layer
                     variant_layers.insert(0, layer)
+                    changes.append(stock_change(layer, LayerValue(), occurred_at))
                     valuation[owner_id] = (delta, value)
                     reason = StockMovement.AdjustmentReason.ADJUSTMENT
                 else:
@@ -945,7 +956,9 @@ class InventoryService:
                             if not layer.is_active or layer.remaining_qty <= 0:
                                 continue
                             quantity = min(remaining, layer.remaining_qty)
+                            before = layer_value(layer)
                             value = layer.take_cost(quantity)
+                            changes.append(stock_change(layer, before, occurred_at))
                             if str(layer.pk) not in new_layers:
                                 consumed_layers[str(layer.pk)] = layer
                             buyer_id = getattr(layer, "buying_entity_id")
@@ -972,6 +985,7 @@ class InventoryService:
                 pvw.physical_qty = new_qty
                 pvws_to_update[str(variant_id)] = pvw
                 movements.append(movement)
+                movement_changes.append(changes)
                 if costed:
                     owners = set(valuation)
                 else:
@@ -1029,13 +1043,21 @@ class InventoryService:
             map_product_variant = {str(v.id): v for v in variants}
 
             if movements:
-                self.record_multiple_stock_movements(
+                created = self.record_multiple_stock_movements(
                     warehouse_id=warehouse_id,
                     company_id=company_id,
                     data=movements,
                     map_product_variant=map_product_variant,
                     reference_number="BULK_ADJ",
                     movement_type=StockMovement.MovementType.ADJUSTMENT,
+                )
+                for stock_movement, changes in zip(created, movement_changes):
+                    for change in changes:
+                        change.source_id = str(stock_movement.pk)
+                write_stock_values(
+                    company,
+                    StockValueEntry.Cause.ADJUSTMENT,
+                    [change for changes in movement_changes for change in changes],
                 )
 
         return {
@@ -1140,6 +1162,7 @@ class InventoryService:
             if layer.is_active and layer.remaining_qty > 0
         ]
         if remaining:
+            before = [layer_value(layer) for layer, _ in remaining]
             quantities = [layer.remaining_qty for layer, _ in remaining]
             value_weights = [
                 self._receipt_value_weight(
@@ -1194,6 +1217,14 @@ class InventoryService:
                 [layer for layer, _ in remaining],
                 [*PO_FEE_FIELDS, "original_cost", "remaining_cost", "cogs_amount"],
             )
+            write_stock_values(
+                po.company,
+                StockValueEntry.Cause.FREIGHT_SETTLEMENT,
+                [
+                    stock_change(layer, value, occurred_at)
+                    for (layer, _), value in zip(remaining, before)
+                ],
+            )
 
         adjustment = sum(
             (variance - value for variance, value in zip(variances, capitalized)), Decimal("0.00")
@@ -1213,10 +1244,7 @@ class InventoryService:
     def _adjust_remaining_layer_cost(
         layer: ProductCogs, adjustment: Decimal, limit_error: str
     ) -> None:
-        original = layer.original_cost
-        if original is None:
-            original = layer.cogs_amount * layer.original_qty
-        layer.original_cost = original + adjustment
+        layer.original_cost = layer.received_cost + adjustment
         layer.remaining_cost = layer.inventory_cost + adjustment
         if max(abs(layer.original_cost), abs(layer.remaining_cost)) > MAX_PO_LAYER_VALUE:
             raise ValidationError(limit_error)
@@ -1226,7 +1254,7 @@ class InventoryService:
 
     @transaction.atomic
     def settle_po_goods_cost(
-        self, po: PurchaseOrder, paid_targets: dict[str, Decimal]
+        self, po: PurchaseOrder, paid_targets: dict[str, Decimal], occurred_at: datetime
     ) -> dict[str, Decimal]:
         if not paid_targets:
             return {}
@@ -1235,14 +1263,13 @@ class InventoryService:
             layers_by_detail[str(detail.pk)].append(layer)
         adjustments = {}
         changed = []
+        before = []
         for detail_id, paid in paid_targets.items():
             original_goods = Decimal("0.00")
             remaining = []
             remaining_goods = []
             for layer in layers_by_detail[detail_id]:
-                gross = layer.original_cost
-                if gross is None:
-                    gross = layer.cogs_amount * layer.original_qty
+                gross = layer.received_cost
                 goods = max(
                     Decimal("0.00"), gross - sum(getattr(layer, key) for key in PO_FEE_FIELDS)
                 )
@@ -1268,6 +1295,7 @@ class InventoryService:
             )
             shares = allocate_largest_remainder(int(change.scaleb(2)), weights)
             for layer, cents in zip(remaining, shares):
+                before.append(layer_value(layer))
                 self._adjust_remaining_layer_cost(
                     layer,
                     Decimal(cents).scaleb(-2),
@@ -1278,6 +1306,11 @@ class InventoryService:
         if changed:
             ProductCogs.objects.bulk_update(
                 changed, ["original_cost", "remaining_cost", "cogs_amount"]
+            )
+            write_stock_values(
+                po.company,
+                StockValueEntry.Cause.GOODS_SETTLEMENT,
+                [stock_change(layer, value, occurred_at) for layer, value in zip(changed, before)],
             )
         return adjustments
 
@@ -1400,8 +1433,12 @@ class InventoryService:
                 else:
                     newest_legacy_cogs.setdefault(str(getattr(cogs, "product_variant_id")), cogs)
 
+        now = timezone.now()
+        posted_at = closing_at or now
         released_fees = [Decimal("0.00")] * len(PO_FEE_FIELDS)
         corrected_layers = []
+        # Two lines may correct one layer: keep its first snapshot only.
+        corrected_before: dict[str, tuple[ProductCogs, LayerValue]] = {}
         for item in corrections:
             detail = item.get("purchase_order_detail")
             variant_id = str(item["product_variant_id"])
@@ -1421,6 +1458,7 @@ class InventoryService:
                     "is insufficient. This protects units already sold. Correct the receipt "
                     "batches separately or record a stock adjustment."
                 )
+            corrected_before.setdefault(str(layer.pk), (layer, layer_value(layer)))
             allocated_fees = [getattr(layer, field) for field in PO_FEE_FIELDS]
             if layer.remaining_cost is not None and layer.original_cost is not None:
                 kept_cost = layer.cost_of_first_units(
@@ -1459,6 +1497,14 @@ class InventoryService:
                     "original_cost",
                     "remaining_cost",
                     *PO_FEE_FIELDS,
+                ],
+            )
+            write_stock_values(
+                po.company,
+                StockValueEntry.Cause.RECEIPT_CORRECTION,
+                [
+                    stock_change(layer, value, posted_at)
+                    for layer, value in corrected_before.values()
                 ],
             )
 
@@ -1588,6 +1634,14 @@ class InventoryService:
 
         if create_cogs_records:
             ProductCogs.objects.bulk_create(create_cogs_records, batch_size=100)
+            write_stock_values(
+                po.company,
+                StockValueEntry.Cause.RECEIPT,
+                [
+                    stock_change(layer, LayerValue(), day_start(layer.transaction_date, now))
+                    for layer in create_cogs_records
+                ],
+            )
 
         capitalized = [sum(shares, Decimal("0.00")) for shares in fee_shares]
         if closing:
@@ -1596,7 +1650,7 @@ class InventoryService:
                 po,
                 outstanding,
                 po.has_discount if has_discount is None else has_discount,
-                closing_at or timezone.now(),
+                posted_at,
             )
             capitalized = [amount + extra for amount, extra in zip(capitalized, settled)]
         update_fields = []
