@@ -140,7 +140,7 @@ class IntercompanyFifoTest(APITestCase):
             row = next(row for row in response.data["assets"] if row["key"] == "other_receivable")
             self.assertEqual(Decimal(row["amount"]), Decimal(expected))
 
-        reopen_period(owner, period)
+        reopen_period(owner, period, user, "Cancel the sale")
         SalesOrderService().cancel_order(order, moment)
         for offset in (0, 1):
             index = year * 12 + month - 1 + offset

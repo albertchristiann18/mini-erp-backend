@@ -3,13 +3,18 @@ from typing import Any, cast
 
 from django.contrib.auth.models import User
 from django.db import transaction
-from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from apps.finance.models import CashAccount, PeriodClose, PeriodCloseBalance
+from apps.finance.models import (
+    CashAccount,
+    PeriodClose,
+    PeriodCloseBalance,
+    PeriodCloseHistory,
+)
 from apps.finance.period_snapshots import build_period_snapshot
+from apps.finance.selectors import later_closed_periods, later_closes
 from apps.finance.services.period_close_checks import check_period_close
 from apps.finance.services.period_service import period_bounds
 from apps.marketplace.models import BusinessEntity
@@ -85,6 +90,13 @@ def close_period(
     existing.closed_at = timezone.now()
     existing.snapshot = snapshot
     existing.save()
+    PeriodCloseHistory.objects.create(
+        company=entity.company,
+        business_entity=entity,
+        period=period,
+        action=PeriodCloseHistory.Action.CLOSED,
+        user=actor,
+    )
     PeriodCloseBalance.objects.bulk_create(
         PeriodCloseBalance(
             company=entity.company,
@@ -98,7 +110,7 @@ def close_period(
 
 
 @transaction.atomic
-def reopen_period(entity: BusinessEntity, period: str) -> None:
+def reopen_period(entity: BusinessEntity, period: str, actor: User, reason: str) -> None:
     BusinessEntity.objects.select_for_update().get(pk=entity.pk)
     target = get_object_or_404(
         PeriodClose.objects.select_for_update(),
@@ -109,14 +121,30 @@ def reopen_period(entity: BusinessEntity, period: str) -> None:
     )
     if target.snapshot.get("retroloaded"):
         raise ValidationError({"period": "Imported history cannot be reopened"})
-    later = PeriodClose.objects.filter(
-        business_entity=entity,
-        period__gt=period,
-        is_opening=False,
-        status=PeriodClose.Status.CLOSED,
-    ).filter(Q(snapshot__retroloaded__isnull=True) | ~Q(snapshot__retroloaded=True))
+    later = later_closes(entity, period)
+    # Read before the update: the queryset filters on CLOSED, so it is empty afterwards.
+    later_periods = later_closed_periods(entity, period)
     PeriodCloseBalance.objects.filter(period_close__in=later).delete()
     later.update(status=PeriodClose.Status.STALE)
     target.balances.all().delete()
     target.status = PeriodClose.Status.OPEN
     target.save(update_fields=["status"])
+    reopened = PeriodCloseHistory.objects.create(
+        company=entity.company,
+        business_entity=entity,
+        period=period,
+        action=PeriodCloseHistory.Action.REOPENED,
+        user=actor,
+        reason=reason,
+    )
+    PeriodCloseHistory.objects.bulk_create(
+        PeriodCloseHistory(
+            company=entity.company,
+            business_entity=entity,
+            period=later_period,
+            action=PeriodCloseHistory.Action.MARKED_OUTDATED,
+            user=actor,
+            caused_by=reopened,
+        )
+        for later_period in later_periods
+    )

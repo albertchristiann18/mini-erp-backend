@@ -12,6 +12,7 @@ from apps.finance.models import (
     AccountsReceivable,
     CashAccount,
     PaymentRecord,
+    PeriodCloseHistory,
     RecapCategory,
     RecapTransaction,
     Subcategory,
@@ -20,6 +21,7 @@ from apps.finance.services.period_service import MAX_REPORT_MONTHS
 from apps.finance.services.recap_service import RULES
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
+from core.utils import user_display_name
 
 
 class ShopeeOrderUploadSerializer(serializers.Serializer):
@@ -226,6 +228,10 @@ class OpeningsPeriodSerializer(serializers.Serializer):
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
+class ReopenPeriodSerializer(OpeningsPeriodSerializer):
+    reason = serializers.CharField(max_length=500)
+
+
 class StatementBalanceSerializer(serializers.Serializer):
     account = serializers.CharField()
     amount = serializers.DecimalField(max_digits=18, decimal_places=2)
@@ -239,6 +245,35 @@ class ClosePeriodSerializer(OpeningsPeriodSerializer):
 class CloseCheckSerializer(serializers.Serializer):
     scope = serializers.RegexField(r"^entity:.+$")
     period = serializers.RegexField(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class PeriodCloseHistorySerializer(serializers.ModelSerializer):
+    id = serializers.CharField(read_only=True)
+    user_name = serializers.SerializerMethodField()
+    created_at = serializers.DateTimeField(source="cdate", read_only=True)
+    caused_by_period = serializers.CharField(
+        source="caused_by.period", default=None, read_only=True
+    )
+    outdated_periods = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PeriodCloseHistory
+        fields = [
+            "id",
+            "action",
+            "user_name",
+            "created_at",
+            "reason",
+            "caused_by_period",
+            "outdated_periods",
+        ]
+        read_only_fields = fields
+
+    def get_user_name(self, obj: PeriodCloseHistory) -> str | None:
+        return user_display_name(obj.user)
+
+    def get_outdated_periods(self, obj: PeriodCloseHistory) -> list[str]:
+        return [row.period for row in obj.outdated.all()]
 
 
 class OpeningsWriteSerializer(OpeningsPeriodSerializer):

@@ -22,7 +22,7 @@ from apps.purchasing.services.short_receipt_service import ReceiptResolution
 from core.models import Company
 from core.selectors import get_or_not_found
 from core.serializers import require_own
-from core.utils import compress_pdf_iterative
+from core.utils import compress_pdf_iterative, user_display_name
 
 PURCHASE_ORDER_ATTACHMENT_FIELDS = (
     "purchase_order_invoice_file",
@@ -1017,9 +1017,7 @@ class PurchaseOrderStatusHistorySerializer(serializers.ModelSerializer):
         fields = ["id", "from_status", "to_status", "changed_by_name", "note", "cdate"]
 
     def get_changed_by_name(self, obj: PurchaseOrderStatusHistory) -> str | None:
-        if obj.changed_by:
-            return obj.changed_by.get_full_name() or obj.changed_by.username
-        return None
+        return user_display_name(obj.changed_by)
 
 
 class PurchaseOrderReadSerializer(serializers.ModelSerializer):

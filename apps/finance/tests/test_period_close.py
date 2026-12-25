@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
+from typing import Any
 
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.test import APITestCase
@@ -11,6 +14,7 @@ from apps.finance.tests.factories import (
     PeriodCloseFactory,
     ShopeeIncomeEntryFactory,
 )
+from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
@@ -42,7 +46,7 @@ class ReopenAPITest(APITestCase):
 
         response = self.client.post(
             "/finance/periods/reopen/",
-            {"entity": str(self.entity.id), "period": "2026-09"},
+            {"entity": str(self.entity.id), "period": "2026-09", "reason": "Missed expense"},
             format="json",
         )
 
@@ -61,7 +65,7 @@ class ReopenAPITest(APITestCase):
         finance = UserFactory()
         UserProfileFactory(user=finance, company=self.company, role="finance")
         self.client.force_authenticate(user=finance)
-        body = {"entity": str(self.entity.id), "period": "2026-09"}
+        body = {"entity": str(self.entity.id), "period": "2026-09", "reason": "Missed expense"}
         response = self.client.post("/finance/periods/reopen/", body, format="json")
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.client.force_authenticate(user=self.user)
@@ -73,7 +77,7 @@ class ReopenAPITest(APITestCase):
         PeriodCloseFactory(company=self.company, business_entity=self.entity, period="2026-09")
         response = self.client.post(
             "/finance/periods/reopen/",
-            {"entity": str(self.entity.id), "period": "2026-09"},
+            {"entity": str(self.entity.id), "period": "2026-09", "reason": "Missed expense"},
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
@@ -95,10 +99,11 @@ class ReopenAPITest(APITestCase):
         )
         response = self.client.post(
             "/finance/periods/reopen/",
-            {"entity": str(self.entity.id), "period": "2026-08"},
+            {"entity": str(self.entity.id), "period": "2026-08", "reason": "Missed expense"},
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("period", response.data)
         history.refresh_from_db()
         later.refresh_from_db()
         self.assertEqual(history.status, PeriodClose.Status.CLOSED)
@@ -190,3 +195,195 @@ class CloseAPITest(APITestCase):
             {"scope": f"entity:{self.entity.id}", "period": "2020-02"},
         )
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class PeriodHistoryAPITest(APITestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        self.user = UserFactory(first_name="Ada", last_name="Admin")
+        UserProfileFactory(user=self.user, company=self.company, role="admin")
+        self.client.force_authenticate(user=self.user)
+        PeriodCloseFactory(company=self.company, business_entity=self.entity, period="2020-01")
+
+    def close(self, *periods: str) -> None:
+        for period in periods:
+            response = self.client.post(
+                "/finance/periods/close/",
+                {
+                    "entity": str(self.entity.id),
+                    "period": period,
+                    "statement_balances": [{"account": str(self.account.id), "amount": "0.00"}],
+                    "confirm_empty": True,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+
+    def reopen(self, period: str, **body: str) -> Response:
+        return self.client.post(
+            "/finance/periods/reopen/",
+            {"entity": str(self.entity.id), "period": period, **body},
+            format="json",
+        )
+
+    def history(
+        self, period: str, entity: BusinessEntity | None = None, expected: int = 200
+    ) -> Any:
+        response = self.client.get(
+            "/finance/periods/history/",
+            {"scope": f"entity:{(entity or self.entity).id}", "period": period},
+        )
+        self.assertEqual(response.status_code, expected, response.data)
+        return response.data
+
+    def test_closing_a_month_records_who_closed_it_without_a_reason(self) -> None:
+        self.close("2020-02")
+
+        data = self.history("2020-02")
+
+        self.assertEqual(data["later_closed_periods"], [])
+        [row] = data["history"]
+        self.assertEqual(
+            set(row),
+            {
+                "id",
+                "action",
+                "user_name",
+                "created_at",
+                "reason",
+                "caused_by_period",
+                "outdated_periods",
+            },
+        )
+        self.assertEqual(row["action"], "CLOSED")
+        self.assertEqual(row["user_name"], "Ada Admin")
+        self.assertIsNotNone(row["created_at"])
+        self.assertIsNone(row["reason"])
+        self.assertIsNone(row["caused_by_period"])
+        self.assertEqual(row["outdated_periods"], [])
+
+    def test_reopening_marks_later_months_outdated_and_names_the_cause(self) -> None:
+        other = PeriodCloseFactory(company=self.company, period="2020-03", is_opening=False)
+        self.close("2020-02", "2020-03", "2020-04")
+        self.assertEqual(self.history("2020-02")["later_closed_periods"], ["2020-03", "2020-04"])
+
+        response = self.reopen("2020-02", reason="Missed expense")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = self.history("2020-02")
+        self.assertEqual(data["later_closed_periods"], [])
+        reopened = data["history"][0]
+        self.assertEqual(reopened["action"], "REOPENED")
+        self.assertEqual(reopened["user_name"], "Ada Admin")
+        self.assertEqual(reopened["reason"], "Missed expense")
+        self.assertIsNone(reopened["caused_by_period"])
+        self.assertEqual(reopened["outdated_periods"], ["2020-03", "2020-04"])
+        for period in ("2020-03", "2020-04"):
+            marked, closed = self.history(period)["history"]
+            self.assertEqual(closed["action"], "CLOSED")
+            self.assertEqual(marked["action"], "MARKED_OUTDATED")
+            self.assertEqual(marked["user_name"], "Ada Admin")
+            self.assertEqual(marked["caused_by_period"], "2020-02")
+            self.assertIsNone(marked["reason"])
+            self.assertEqual(marked["outdated_periods"], [])
+        self.assertEqual(self.history("2020-03", other.business_entity)["history"], [])
+
+    def test_each_reopen_of_the_same_month_lists_only_its_own_outdated_months(self) -> None:
+        self.close("2020-02", "2020-03")
+        self.reopen("2020-02", reason="First fix")
+        self.close("2020-02", "2020-03", "2020-04")
+        self.reopen("2020-02", reason="Second fix")
+
+        rows = self.history("2020-02")["history"]
+
+        self.assertEqual(
+            [(row["action"], row["reason"], row["outdated_periods"]) for row in rows],
+            [
+                ("REOPENED", "Second fix", ["2020-03", "2020-04"]),
+                ("CLOSED", None, []),
+                ("REOPENED", "First fix", ["2020-03"]),
+                ("CLOSED", None, []),
+            ],
+        )
+
+    def test_reopen_without_a_valid_reason_changes_nothing(self) -> None:
+        self.close("2020-02", "2020-03")
+        bodies: list[dict[str, str]] = [
+            {},
+            {"reason": ""},
+            {"reason": "   "},
+            {"reason": "x" * 501},
+        ]
+
+        for body in bodies:
+            with self.subTest(body=body):
+                response = self.reopen("2020-02", **body)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("reason", response.data)
+
+        for period in ("2020-02", "2020-03"):
+            close = PeriodClose.objects.get(business_entity=self.entity, period=period)
+            self.assertEqual(close.status, PeriodClose.Status.CLOSED)
+            self.assertEqual(close.balances.count(), 1)
+            self.assertEqual([row["action"] for row in self.history(period)["history"]], ["CLOSED"])
+
+    def test_reason_is_trimmed_before_the_length_limit(self) -> None:
+        self.close("2020-02")
+
+        response = self.reopen("2020-02", reason=f"  {'x' * 500}  ")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.history("2020-02")["history"][0]["reason"], "x" * 500)
+
+    def test_report_readers_can_read_history_of_own_company_only(self) -> None:
+        viewer = UserFactory()
+        UserProfileFactory(user=viewer, company=self.company, role="viewer")
+        self.client.force_authenticate(user=viewer)
+
+        self.history("2020-02")
+        self.history("2020-02", BusinessEntityFactory(), expected=404)
+        self.history("2020-13", expected=400)
+
+    def test_later_closed_months_skip_opening_imported_and_other_entities(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        for period, extra in (
+            ("2020-02", {}),
+            ("2020-06", {}),
+            ("2020-03", {}),
+            ("2020-04", {"snapshot": {"retroloaded": True}}),
+            ("2020-05", {"is_opening": True}),
+        ):
+            PeriodCloseFactory(
+                company=self.company,
+                business_entity=entity,
+                period=period,
+                **{"is_opening": False, **extra},
+            )
+        PeriodCloseFactory(company=self.company, period="2020-07", is_opening=False)
+
+        data = self.history("2020-02", entity)
+
+        self.assertEqual(data["later_closed_periods"], ["2020-03", "2020-06"])
+
+    def test_months_closed_before_history_existed_have_no_history(self) -> None:
+        PeriodCloseFactory(
+            company=self.company, business_entity=self.entity, period="2020-02", is_opening=False
+        )
+
+        self.assertEqual(self.history("2020-02")["history"], [])
+
+    def test_history_query_count_does_not_grow_with_rows(self) -> None:
+        self.close("2020-02", "2020-03")
+        self.reopen("2020-02", reason="First fix")
+        with CaptureQueriesContext(connection) as few:
+            self.history("2020-02")
+        for _ in range(3):
+            self.close("2020-02", "2020-03")
+            self.reopen("2020-02", reason="Another fix")
+
+        with CaptureQueriesContext(connection) as many:
+            self.history("2020-02")
+
+        self.assertEqual(len(many), len(few))

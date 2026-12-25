@@ -33,9 +33,11 @@ from apps.finance.models import (
 from apps.finance.performance_report import pnl_performance_report
 from apps.finance.report_selectors import pnl_report
 from apps.finance.selectors import (
+    later_closed_periods,
     list_cash_accounts,
     list_finance_scopes,
     list_subcategories,
+    period_close_history,
     period_header,
     recap_listing,
 )
@@ -53,12 +55,14 @@ from apps.finance.serializers import (
     OpeningsPeriodSerializer,
     OpeningsUploadSerializer,
     OpeningsWriteSerializer,
+    PeriodCloseHistorySerializer,
     PnlPerformanceQuerySerializer,
     RecapBalanceRowSerializer,
     RecapQuerySerializer,
     RecapRowSerializer,
     RecapWriteSerializer,
     RecordPaymentSerializer,
+    ReopenPeriodSerializer,
     ReportQuerySerializer,
     SettleReceivableSerializer,
     ShopeeIncomeHoldResolveSerializer,
@@ -416,16 +420,32 @@ class ClosePeriodView(APIView):
         )
 
 
+class PeriodCloseHistoryView(APIView):
+    permission_classes = [IsFinanceRoleOrReadOnly]
+
+    def get(self, request: Request) -> Response:
+        serializer = CloseCheckSerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        entity = get_company_entity(request.user.profile.company, data["scope"].partition(":")[2])
+        history = period_close_history(entity, data["period"])
+        return Response(
+            {
+                "history": PeriodCloseHistorySerializer(history, many=True).data,
+                "later_closed_periods": later_closed_periods(entity, data["period"]),
+            }
+        )
+
+
 class ReopenPeriodView(APIView):
     permission_classes = [IsAdminRoleOrReadOnly]
 
     def post(self, request: Request) -> Response:
-        serializer = OpeningsPeriodSerializer(data=request.data)
+        serializer = ReopenPeriodSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        entity = get_company_entity(
-            request.user.profile.company, serializer.validated_data["entity"]
-        )
-        reopen_period(entity, serializer.validated_data["period"])
+        data = serializer.validated_data
+        entity = get_company_entity(request.user.profile.company, data["entity"])
+        reopen_period(entity, data["period"], request.user, data["reason"])
         return Response(status=status.HTTP_200_OK)
 
 
