@@ -815,6 +815,8 @@ class QCPPhase1Test(APITestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(len(response.data["variants"]), 1)
         self.assertEqual(response.data["variants"][0]["name"], "Default")
+        product = Product.objects.get(id=response.data["id"])
+        self.assertEqual(response.data["sku_code"], product.sku_code)
         self.assertTrue(response.data["variants"][0]["sku_variant_code"].endswith("-DEFAULT"))
 
     def test_create_product_with_variants_does_not_create_default(self):
