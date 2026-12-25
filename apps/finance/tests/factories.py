@@ -13,6 +13,7 @@ from apps.finance.models import (
     HistoricalCogsCost,
     HistoricalCogsCoverage,
     HistoricalCogsOrder,
+    IntercompanyFifoPosting,
     PaymentRecord,
     PeriodClose,
     PeriodCloseBalance,
@@ -40,6 +41,17 @@ class HistoricalCostFactory(factory.django.DjangoModelFactory):
 class HistoricalOrderFactory(factory.django.DjangoModelFactory):
     class Meta:
         model = HistoricalCogsOrder
+
+
+class IntercompanyFifoPostingFactory(factory.django.DjangoModelFactory):
+    """`seller` owes `owner` the cost; pass company, owner, seller, occurred_at and amount."""
+
+    class Meta:
+        model = IntercompanyFifoPosting
+
+    sales_order_item_id = factory.Sequence(lambda n: f"item-{n}")
+    owner_period = "2026-09"
+    seller_period = "2026-09"
 
 
 class AccountsPayableFactory(factory.django.DjangoModelFactory):

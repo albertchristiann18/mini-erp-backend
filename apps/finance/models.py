@@ -353,6 +353,12 @@ class RecapTransaction(DefaultModel):
         IN = "IN", "In"
         OUT = "OUT", "Out"
 
+    class Purpose(models.TextChoices):
+        """Why money moved between two entities; set on both rows of the transfer."""
+
+        PAY_BACK_STOCK = "PAY_BACK_STOCK", "Pay back stock"
+        LOAN = "LOAN", "Loan"
+
     id = ULIDField(
         primary_key=True, default=generate_ulid, editable=False, db_column="recap_transaction_id"
     )
@@ -385,6 +391,7 @@ class RecapTransaction(DefaultModel):
     transfer_pair = models.OneToOneField(
         "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
+    purpose = models.CharField(max_length=20, choices=Purpose.choices, null=True, blank=True)
 
     class Meta:
         constraints = [
