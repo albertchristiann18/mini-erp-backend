@@ -3,6 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 from django.db import transaction
+from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
 from apps.finance.models import PeriodClose
@@ -12,13 +13,15 @@ from apps.finance.services.historical_cogs_service import (
     _rows,
     read_flat_costs,
 )
-from apps.finance.services.period_service import period_bounds
+from apps.finance.services.period_service import day_start, period_bounds
 from apps.inventory.models import (
     MAX_STOCK_QUANTITY,
     ProductCogs,
     ProductVariantWarehouse,
+    StockValueEntry,
     Warehouse,
 )
+from apps.inventory.services.stock_value_service import LayerValue, stock_change, write_stock_values
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
@@ -152,7 +155,7 @@ def import_opening_fifo(
         ProductVariantWarehouse.objects.bulk_create(new_stocks)
         ProductVariantWarehouse.objects.bulk_update(list(by_variant.values()), ["physical_qty"])
         ProductVariant.objects.bulk_update(variants, ["total_available_qty"])
-        ProductCogs.objects.bulk_create(
+        layers = ProductCogs.objects.bulk_create(
             [
                 ProductCogs(
                     company=company,
@@ -171,5 +174,11 @@ def import_opening_fifo(
                 )
                 for variant in variants
             ]
+        )
+        opened_at = day_start(opening_date, timezone.now())
+        write_stock_values(
+            company,
+            StockValueEntry.Cause.OPENING_STOCK,
+            [stock_change(layer, LayerValue(), opened_at) for layer in layers],
         )
         return len(variants)

@@ -15,7 +15,7 @@ from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.finance.models import AccountsReceivable, IntercompanyFifoPosting, RecapTransaction
 from apps.finance.services.period_service import period_for
 from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
-from apps.inventory.models import StockMovement
+from apps.inventory.models import StockMovement, StockValueEntry
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
@@ -1008,7 +1008,10 @@ class SalesActionDateAPITest(APITestCase):
 
     def _order(self) -> SalesOrder:
         order = SalesOrderFactory(
-            company=self.company, warehouse=self.warehouse, sales_channel=self.channel
+            company=self.company,
+            warehouse=self.warehouse,
+            sales_channel=self.channel,
+            order_date=self.CONFIRMED_AT,
         )
         SalesOrderItemFactory(
             sales_order=order,
@@ -1187,6 +1190,8 @@ class SalesActionDateAPITest(APITestCase):
         )
         self.assertEqual(posting.seller_period, period_for(self.company, self.LATER_AT))
         self.assertEqual(posting.amount, amount)
+        reversal = StockValueEntry.objects.get(cause__in=["cancel", "return"])
+        self.assertEqual(reversal.owner_period, posting.owner_period)
 
     def test_closed_owner_month_does_not_refuse_the_cancellation(self) -> None:
         owner = self._stock_of_another_entity()
@@ -1221,3 +1226,23 @@ class SalesActionDateAPITest(APITestCase):
         )
         self.assertEqual(posting.seller_period, period_for(self.company, self.CONFIRMED_AT))
         self.assertEqual(posting.amount, Decimal("250000"))
+        self.assertEqual(StockValueEntry.objects.get().owner_period, posting.owner_period)
+
+    def test_confirm_dated_before_the_sale_is_rejected(self) -> None:
+        order = self._order()
+        url = f"/sales-orders/{order.pk}/confirm/"
+
+        response = self._post(url, self.CONFIRMED_AT - dt.timedelta(minutes=1))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Date cannot be before the sale.", response.data["error"])
+        self.assertFalse(StockValueEntry.objects.exists())
+        self.assertEqual(self._post(url, self.CONFIRMED_AT).status_code, status.HTTP_200_OK)
+
+    def test_upload_confirm_keeps_its_own_date_rules(self) -> None:
+        order = self._order()
+
+        SalesOrderService().confirm_order(order, self.CONFIRMED_AT - dt.timedelta(days=1))
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "CONFIRMED")

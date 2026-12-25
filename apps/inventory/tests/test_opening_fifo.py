@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,9 +9,16 @@ from django.test import TestCase
 from openpyxl import Workbook
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
+from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.finance.tests.factories import PeriodCloseFactory
-from apps.inventory.models import ProductCogs, ProductVariantWarehouse, StockMovement
+from apps.inventory.models import (
+    ProductCogs,
+    ProductVariantWarehouse,
+    StockMovement,
+    StockValueEntry,
+)
 from apps.inventory.tests.factories import ProductVariantWarehouseFactory
+from apps.inventory.tests.test_stock_value import assert_rows_match_layer
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from core.factories import WarehouseFactory
 
@@ -39,13 +47,13 @@ class OpeningFifoTest(TestCase):
         book.save(self.path)
         book.close()
 
-    def run_import(self):
+    def run_import(self, opening_date: str = "2026-10-01") -> None:
         call_command(
             "import_opening_fifo",
             company=str(self.entity.company_id),
             entity=str(self.entity.pk),
             warehouse=str(self.warehouse.pk),
-            opening_date="2026-10-01",
+            opening_date=opening_date,
             workbook=str(self.path),
         )
 
@@ -61,6 +69,13 @@ class OpeningFifoTest(TestCase):
         self.assertEqual(layer.buying_entity, self.entity)
         self.assertEqual(ProductVariantWarehouse.objects.get().physical_qty, 5)
         self.assertFalse(StockMovement.objects.exists())
+        entry = StockValueEntry.objects.get()
+        self.assertEqual(
+            (entry.cause, entry.quantity, entry.remaining_cost, entry.received_cost),
+            ("opening_stock", 5, Decimal("51.25"), Decimal("51.25")),
+        )
+        self.assertEqual(entry.occurred_at, datetime(2026, 10, 1, tzinfo=COMPANY_TZ))
+        assert_rows_match_layer(self, layer)
         layer.remaining_qty = 2
         layer.remaining_cost = Decimal("20.50")
         layer.save(update_fields=["remaining_qty", "remaining_cost"])
@@ -126,7 +141,7 @@ class OpeningFifoTest(TestCase):
         self.assertFalse(StockMovement.objects.exists())
 
     def test_configured_opening_rejects_mismatched_cutoff(self):
-        PeriodCloseFactory(
+        close = PeriodCloseFactory(
             company=self.entity.company, business_entity=self.entity, period="2026-09"
         )
         self.workbook([("SKU-1", 2, 0)], [("SKU-1", 10)])
@@ -134,3 +149,6 @@ class OpeningFifoTest(TestCase):
             self.run_import()
         self.assertFalse(ProductCogs.objects.exists())
         self.assertFalse(ProductVariantWarehouse.objects.exists())
+        cutoff = period_bounds(self.entity.company, close.period)[1]
+        self.run_import(cutoff.date().isoformat())
+        self.assertEqual(StockValueEntry.objects.get().owner_period, close.period)

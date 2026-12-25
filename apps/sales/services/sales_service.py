@@ -45,11 +45,14 @@ def _action_moment(
     occurred_at: datetime | None,
     seller_ids: Iterable[object],
     confirmed_date: datetime | None = None,
+    order_date: datetime | None = None,
 ) -> datetime:
     """Date of a confirm, cancel or return (default now), checked against the sellers' months."""
     moment = action_time(occurred_at, timezone.now())
     if confirmed_date and moment < confirmed_date:
         raise ValidationError("Date cannot be before the order was confirmed.")
+    if order_date and moment < order_date:
+        raise ValidationError("Date cannot be before the sale.")
     assert_periods_open(company, seller_ids, moment)
     return moment
 
@@ -307,7 +310,8 @@ class SalesOrderService:
         """User-facing confirm: validates the date and the sellers' months."""
         so = self._lock_for_action(so, SalesOrder.OrderStatus.CONFIRMED)
         sellers = so.items.values_list("business_entity_id", flat=True)
-        return self.confirm_order(so, _action_moment(so.company, occurred_at, sellers))
+        moment = _action_moment(so.company, occurred_at, sellers, order_date=so.order_date)
+        return self.confirm_order(so, moment)
 
     @transaction.atomic
     def cancel_order_at(self, so: SalesOrder, occurred_at: datetime | None = None) -> SalesOrder:

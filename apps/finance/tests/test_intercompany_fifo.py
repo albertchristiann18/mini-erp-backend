@@ -6,9 +6,11 @@ from decimal import Decimal
 
 from rest_framework.test import APITestCase
 
+from apps.finance.models import IntercompanyFifoPosting
 from apps.finance.services.period_close_service import reopen_period
 from apps.finance.services.period_service import period_for
 from apps.finance.tests.factories import PeriodCloseFactory
+from apps.inventory.models import StockValueEntry
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.sales.services.sales_service import SalesOrderService
@@ -84,6 +86,12 @@ class IntercompanyFifoTest(APITestCase):
             self.assertEqual(Decimal(row["amount"]), Decimal("0"))
 
     def test_closed_owner_period_books_forward_and_carries_balance(self):
+        self._sell_in_closed_owner_period_then_cancel(sold_before_stock_rows=False)
+
+    def test_cancelling_a_sale_without_stock_rows_lands_with_its_debt_row(self):
+        self._sell_in_closed_owner_period_then_cancel(sold_before_stock_rows=True)
+
+    def _sell_in_closed_owner_period_then_cancel(self, *, sold_before_stock_rows: bool) -> None:
         company = CompanyFactory()
         seller = BusinessEntityFactory(company=company)
         owner = BusinessEntityFactory(company=company)
@@ -140,8 +148,19 @@ class IntercompanyFifoTest(APITestCase):
             row = next(row for row in response.data["assets"] if row["key"] == "other_receivable")
             self.assertEqual(Decimal(row["amount"]), Decimal(expected))
 
+        sale_period = IntercompanyFifoPosting.objects.get().owner_period
+        self.assertGreater(sale_period, period)
+        self.assertEqual(StockValueEntry.objects.get().owner_period, sale_period)
+        if sold_before_stock_rows:
+            StockValueEntry.objects.all().delete()
+
         reopen_period(owner, period, user, "Cancel the sale")
         SalesOrderService().cancel_order(order, moment)
+        self.assertEqual(
+            StockValueEntry.objects.get(cause="cancel").owner_period,
+            IntercompanyFifoPosting.objects.get(amount__lt=0).owner_period,
+        )
+        self.assertEqual(StockValueEntry.objects.get(cause="cancel").owner_period, sale_period)
         for offset in (0, 1):
             index = year * 12 + month - 1 + offset
             target = f"{index // 12:04d}-{index % 12 + 1:02d}"

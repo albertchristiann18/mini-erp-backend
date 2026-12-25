@@ -139,6 +139,12 @@ class ProductCogs(DefaultModel):
             return self.remaining_cost
         return self.cogs_amount * self.remaining_qty
 
+    @property
+    def received_cost(self) -> Decimal:
+        if self.original_cost is not None:
+            return self.original_cost
+        return self.cogs_amount * self.original_qty
+
     @staticmethod
     def cost_of_first_units(total: Decimal, units: int, quantity: int) -> Decimal:
         # Assign residual cents to the last units so a full allocation always recovers total.
@@ -194,3 +200,57 @@ class StockMovement(DefaultModel):
 
     class Meta:
         ordering = ["-cdate"]
+
+
+class StockValueEntry(DefaultModel):
+    """One change of a FIFO layer. Append-only: never edited or deleted; a correction adds a row."""
+
+    class Cause(models.TextChoices):
+        STARTING_BALANCE = "starting_balance", "Starting balance"
+        OPENING_STOCK = "opening_stock", "Opening stock"
+        RECEIPT = "receipt", "Receipt"
+        RECEIPT_CORRECTION = "receipt_correction", "Receipt correction"
+        ADJUSTMENT = "adjustment", "Adjustment"
+        SALE = "sale", "Sale"
+        CANCEL = "cancel", "Cancel"
+        RETURN = "return", "Return"
+        GOODS_SETTLEMENT = "goods_settlement", "Goods settlement"
+        FREIGHT_SETTLEMENT = "freight_settlement", "Freight settlement"
+        IMPORT_REVERSAL = "import_reversal", "Import reversal"
+
+    id = ULIDField(
+        primary_key=True,
+        default=generate_ulid,
+        editable=False,
+        db_column="stock_value_entry_id",
+    )
+    # Not a foreign key: rows must survive when an import deletes and recreates layers.
+    layer_id = models.CharField(max_length=26)
+    owner = models.ForeignKey(
+        "marketplace.BusinessEntity",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    purchase_order_detail = models.ForeignKey(
+        "purchasing.PurchaseOrderDetail",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    # Sale, cancel, return: sales order item id. Adjustment: stock movement id.
+    source_id = models.CharField(max_length=26, blank=True, default="")
+    quantity = models.IntegerField()
+    remaining_cost = models.DecimalField(max_digits=18, decimal_places=2)
+    received_cost = models.DecimalField(max_digits=18, decimal_places=2)
+    occurred_at = models.DateTimeField()
+    owner_period = models.CharField(max_length=7)
+    cause = models.CharField(max_length=20, choices=Cause.choices)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["company", "owner", "owner_period"]),
+            models.Index(fields=["layer_id"]),
+        ]
