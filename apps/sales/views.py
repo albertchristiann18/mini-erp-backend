@@ -134,7 +134,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             so = service.update_sales_order(instance, serializer.validated_data)
             return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_200_OK)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=["post"])
     def confirm(self, request: Request, pk: Any = None) -> Response:
@@ -144,7 +144,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             so = service.confirm_order(so)
             return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_200_OK)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=["post"])
     def cancel(self, request: Request, pk: Any = None) -> Response:
@@ -154,7 +154,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
             so = service.cancel_order(so)
             return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_200_OK)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class SalesReturnViewSet(viewsets.ModelViewSet):
@@ -210,7 +210,7 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
         except SalesOrder.DoesNotExist:
             return Response({"error": "Sales order not found."}, status=status.HTTP_404_NOT_FOUND)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=["post"])
     def receive(self, request: Request, pk: Any = None) -> Response:
@@ -220,7 +220,7 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
             sales_return = service.receive_return(sales_return)
             return Response(SalesReturnSerializer(sales_return).data, status=status.HTTP_200_OK)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(
         detail=True,

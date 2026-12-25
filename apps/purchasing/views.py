@@ -58,7 +58,7 @@ def _validation_error_response(e: ValidationError) -> Response:
     """Mirrors DRF's own field-dict error shape so the frontend's error normalizer can parse it."""
     if hasattr(e, "message_dict"):
         return Response(e.message_dict, status=status.HTTP_400_BAD_REQUEST)
-    return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+    return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 def _finance_action_response(recorded: PurchaseOrderFinanceAction) -> Response:
@@ -161,7 +161,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             po = services.create_purchase_order(serializer.validated_data)
             return Response({"id": str(po.id)}, status=status.HTTP_201_CREATED)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     def retrieve(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """Get a Purchase Order with all details"""
@@ -386,7 +386,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             )
             return Response(result, status=200)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=400)
+            return Response({"error": " ".join(e.messages)}, status=400)
 
     @action(detail=True, methods=["post"], url_path="resolve-sourcing-conflicts")
     def resolve_sourcing_conflicts(self, request: Request, pk: Any = None) -> Response:
@@ -406,7 +406,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             )
             return Response(result, status=200)
         except ValidationError as e:
-            return Response({"error": str(e)}, status=400)
+            return Response({"error": " ".join(e.messages)}, status=400)
 
 
 class ReplenishmentView(APIView):

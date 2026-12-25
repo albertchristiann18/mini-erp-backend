@@ -380,6 +380,7 @@ class InventoryService:
         For PURCHASE (ORDERED):
         - ProductVariantWarehouse.incoming_qty += ordered_qty
         - ProductVariant.total_incoming_qty += ordered_qty
+        - a later line change on an ordered PO passes the signed difference as ordered_qty
 
         For INBOUND (DELIVERED), apply the difference between the submitted and processed
         receipt quantities. Incoming changes are capped to this PO's outstanding units.
@@ -458,18 +459,20 @@ class InventoryService:
                 update_pvws.append(pvw)
 
             if new_status == PurchaseOrder.POStatus.ORDERED:
-                pvw.incoming_qty += ordered_qty
+                # Negative when an ordered PO is reduced; incoming never drops below 0.
+                change = max(ordered_qty, -pvw.incoming_qty)
+                pvw.incoming_qty += change
                 update_fields_pvw.add("incoming_qty")
 
-                pv.total_incoming_qty += ordered_qty
+                pv.total_incoming_qty = max(0, pv.total_incoming_qty + change)
                 update_fields_pv.add("total_incoming_qty")
 
                 movements.append(
                     {
                         "product_variant_id": product_variant_id,
-                        "qty": ordered_qty,
+                        "qty": change,
                         "field_change": "incoming_qty",
-                        "qty_before": pvw.incoming_qty - ordered_qty,
+                        "qty_before": pvw.incoming_qty - change,
                         "note": item.get("note"),
                     }
                 )

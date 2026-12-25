@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.utils import timezone
 from django_ulid.models import ULIDField
 
@@ -889,6 +889,17 @@ class PurchaseOrderService:
             )
 
         details_data = data.pop("order_details", None)
+        # A blank line can still get its variant while SHIPPED; receipts post their own.
+        changes_incoming = ordering or (
+            old_status in (PurchaseOrder.POStatus.ORDERED, PurchaseOrder.POStatus.SHIPPED)
+            and not receiving
+        )
+        # Ordering counts: the ORDERED posting above used the lines as they were before this save.
+        posted_qty = (
+            self.ordered_qty_by_variant(po)
+            if details_data is not None and changes_incoming
+            else None
+        )
 
         if new_status and new_status != old_status:
             from apps.purchasing.models import PurchaseOrderStatusHistory
@@ -910,6 +921,8 @@ class PurchaseOrderService:
 
         if details_data is not None:
             self._update_order_details(po, details_data, old_status, new_status or old_status)
+        if posted_qty is not None:
+            self.post_incoming_change(po, posted_qty)
 
         # Quantity and price are editable only in DRAFT and ORDERED; later lines are receipts.
         if "exchange_rate" in updated_fields or (
@@ -930,6 +943,32 @@ class PurchaseOrderService:
         self._recalculate_po_totals(po)
 
         return po
+
+    @staticmethod
+    def ordered_qty_by_variant(po: PurchaseOrder) -> dict[str, int]:
+        rows = (
+            PurchaseOrderDetail.objects.filter(purchase_order=po, product_variant__isnull=False)
+            .values("product_variant_id")
+            .annotate(total=Sum("ordered_qty"))
+        )
+        return {str(row["product_variant_id"]): row["total"] for row in rows}
+
+    def post_incoming_change(self, po: PurchaseOrder, posted_qty: dict[str, int]) -> None:
+        """Move incoming stock by what the order's lines changed since `posted_qty` was read."""
+        current_qty = self.ordered_qty_by_variant(po)
+        InventoryService().update_stock_on_po(
+            po,
+            PurchaseOrder.POStatus.ORDERED,
+            [
+                {
+                    "product_variant_id": variant_id,
+                    "ordered_qty": current_qty.get(variant_id, 0) - posted_qty.get(variant_id, 0),
+                    "note": f"Stock movement for PO {po.purchase_order_number} quantity change",
+                }
+                for variant_id in sorted(posted_qty.keys() | current_qty.keys())
+                if current_qty.get(variant_id, 0) != posted_qty.get(variant_id, 0)
+            ],
+        )
 
     def _update_order_details(
         self, po: PurchaseOrder, details_data: list, current_status: str, new_status: str
@@ -1262,6 +1301,7 @@ class PurchaseOrderService:
 
         # Sync AP total_amount if it exists
         from apps.finance.models import AccountsPayable
+        from apps.finance.services.accounts_payable_service import payable_status
 
         ap = (
             AccountsPayable.objects.select_for_update()
@@ -1273,4 +1313,5 @@ class PurchaseOrderService:
         payable_total = po.total_order_amount if ap.excludes_shipping_freight else po.total_amount
         if ap.total_amount != payable_total:
             ap.total_amount = payable_total
-            ap.save(update_fields=["total_amount", "udate"])
+            ap.status = payable_status(ap)
+            ap.save(update_fields=["total_amount", "status", "udate"])
