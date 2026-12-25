@@ -9,6 +9,7 @@ from django.test import TestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.tests.factories import ProductCogsFactory, WarehouseFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrder
 from apps.purchasing.tests.factories import (
     ProductSupplierFactory,
@@ -406,6 +407,39 @@ class MigrateServiceTest(TestCase):
                 purchase_order=parent_po, product_variant=split_variant
             ).exists()
         )
+
+    def test_split_deliveries_reports_a_code_held_by_two_entities(self) -> None:
+        from datetime import date
+
+        company = CompanyFactory()
+        for _ in range(2):
+            ProductVariantFactory(
+                product=ProductFactory(
+                    company=company, business_entity=BusinessEntityFactory(company=company)
+                ),
+                sku_variant_code="DUP-1",
+            )
+        self._create_po_with_number(
+            "PO-2025-001",
+            company=company,
+            warehouse=WarehouseFactory(company=company),
+            supplier=SupplierFactory(company=company),
+            status="COMPLETED",
+        )
+        split_tracker_row: list = [None] * 35
+        split_tracker_row[0] = 1
+        split_tracker_row[5] = date(2025, 5, 15)
+        tracker_wb = _make_tracker_wb({1: [tuple([1] + [None] * 34), tuple(split_tracker_row)]})
+        detail_row: list = [None] * 20
+        detail_row[8] = "DUP-1"
+        detail_row[16] = date(2025, 5, 15)
+        detail_wb = _make_split_detail_wb("PO Recap 2 April 2025", [tuple(detail_row)])
+        output = io.StringIO()
+
+        step_split_deliveries(company, tracker_wb, detail_wb, output)
+
+        self.assertIn("more than one business entity", output.getvalue())
+        self.assertNotIn("not in DB", output.getvalue())
 
     def test_split_deliveries_updates_fifo_reference_number(self) -> None:
         from datetime import date

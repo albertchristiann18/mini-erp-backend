@@ -19,6 +19,7 @@ from apps.catalog.services.product_service import (
     EntityClearRefusedError,
     PhotoSource,
     ProductService,
+    SkuClashError,
 )
 from apps.marketplace.selectors import get_company_entity
 from core.models import Company
@@ -127,7 +128,7 @@ class ProductSerializer(serializers.ModelSerializer):
                 company_id=str(getattr(instance, "company_id")),
                 changes=validated_data,
             )
-        except EntityClearRefusedError as err:
+        except (EntityClearRefusedError, SkuClashError) as err:
             raise serializers.ValidationError({"business_entity": str(err)}) from err
 
     def get_dimension_images(self, obj: Product) -> list[dict]:

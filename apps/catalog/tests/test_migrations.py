@@ -1,11 +1,23 @@
 from decimal import Decimal
 
 from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
 from apps.catalog.models import Category, Product, ProductVariant
-from apps.catalog.tests.factories import ProductVariantFactory, ProductVariantMarketplaceFactory
+from apps.catalog.tests.factories import (
+    ProductFactory,
+    ProductVariantFactory,
+    ProductVariantMarketplaceFactory,
+)
+from apps.marketplace.tests.factories import BusinessEntityFactory
+from core.factories import CompanyFactory
+
+
+def _migrate_to_latest() -> None:
+    executor = MigrationExecutor(connection)
+    executor.migrate(executor.loader.graph.leaf_nodes())
 
 
 class DatabaseSchemaRegressionTests(TestCase):
@@ -290,3 +302,49 @@ class MoneyFieldsDecimalConversionRegressionTests(TestCase):
         listing.refresh_from_db()
 
         self.assertIsNone(listing.discounted_price)
+
+
+class SkuPerEntityMigrationTest(TransactionTestCase):
+    def test_existing_variants_get_their_products_entity_and_codes_become_per_entity(self):
+        company = CompanyFactory()
+        entity = BusinessEntityFactory(company=company)
+        other_entity = BusinessEntityFactory(company=company)
+        owned = ProductVariantFactory(
+            product=ProductFactory(company=company, business_entity=entity)
+        )
+        unowned = ProductVariantFactory(product=ProductFactory(company=company))
+        self.addCleanup(_migrate_to_latest)
+
+        MigrationExecutor(connection).migrate([("catalog", "0007_product_business_entity")])
+        _migrate_to_latest()
+
+        owned.refresh_from_db()
+        unowned.refresh_from_db()
+        self.assertEqual(owned.business_entity_id, entity.id)
+        self.assertIsNone(unowned.business_entity_id)
+        ProductVariantFactory(
+            product=ProductFactory(company=company, business_entity=other_entity),
+            sku_variant_code=owned.sku_variant_code,
+        )
+
+
+class ProductSkuSequenceTest(TestCase):
+    def test_codes_past_999_keep_the_full_number(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT last_value, is_called FROM product_sku_seq")
+            before = cursor.fetchone()
+            cursor.execute("SELECT setval('product_sku_seq', 1009)")
+
+        def restore() -> None:
+            # Sequences ignore the test's rollback.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT setval('product_sku_seq', %s, %s)", before)
+
+        self.addCleanup(restore)
+        first = ProductFactory()
+        second = ProductFactory(company=first.company, category=first.category)
+        first.refresh_from_db()
+        second.refresh_from_db()
+
+        prefix = first.category.category_code.upper()
+        self.assertEqual([first.sku_code, second.sku_code], [f"{prefix}-1010", f"{prefix}-1011"])

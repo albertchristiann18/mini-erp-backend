@@ -34,6 +34,8 @@ class ImportResult:
     warehouse_stock_created: int
     product_suppliers_created: int
     warehouse_name: str
+    ambiguous_product_codes: list[str]
+    ambiguous_variant_codes: list[str]
 
 
 class CatalogImportService:
@@ -46,6 +48,7 @@ class CatalogImportService:
         warehouse_name: str = "Master Warehouse",
     ) -> ImportResult:
         from apps.catalog.models import Category, Product, ProductVariant
+        from apps.catalog.selectors import products_by_sku, variants_by_sku
         from apps.inventory.models import ProductVariantWarehouse, Warehouse
         from apps.purchasing.models import ProductSupplier, Supplier
 
@@ -119,9 +122,9 @@ class CatalogImportService:
         cat_map = {r["category_code"]: str(r["id"]) for r in all_cat_qs}
 
         # Step 4 — group variant rows by sku_code for variant_options building
-        variants_by_sku: dict[str, list[VariantRow]] = {}
+        rows_by_sku: dict[str, list[VariantRow]] = {}
         for vr in variant_rows:
-            variants_by_sku.setdefault(vr.sku_code, []).append(vr)
+            rows_by_sku.setdefault(vr.sku_code, []).append(vr)
 
         # Step 5 — bulk-create products
         # sku_code is set explicitly from the Excel; editable=False only affects admin forms
@@ -141,7 +144,7 @@ class CatalogImportService:
             if row.sku_code in existing_sku_codes:
                 continue
 
-            variant_list = variants_by_sku.get(row.sku_code, [])
+            variant_list = rows_by_sku.get(row.sku_code, [])
             variant_options, dim1_options, dim2_options = build_variant_options(variant_list)
 
             product = Product(
@@ -171,13 +174,9 @@ class CatalogImportService:
 
         # Fetch all products (existing + new) for this company that match our sku_codes
         all_sku_codes = [r.sku_code for r in master_sku_rows]
-        sku_to_product_id: dict[str, str] = dict(
-            Product.objects.filter(company=company, sku_code__in=all_sku_codes).values_list(
-                "sku_code", "id"
-            )
-        )
-        # Convert ULID objects to strings
-        sku_to_product_id = {k: str(v) for k, v in sku_to_product_id.items()}
+        # A code held by more than one entity is left out: nothing is attached to a guess.
+        products, ambiguous_products = products_by_sku(company.pk, all_sku_codes)
+        sku_to_product_id = {sku: str(product.pk) for sku, product in products.items()}
 
         # Step 6 — bulk-create ProductSupplier links
         existing_ps = set(
@@ -249,13 +248,10 @@ class CatalogImportService:
 
         # Step 8 — bulk-create ProductVariantWarehouse stock rows
         # Fetch all variant ids by sku_variant_code for the rows we care about
-        variant_code_to_id: dict[str, str] = dict(
-            ProductVariant.objects.filter(
-                company=company,
-                sku_variant_code__in=[vr.sku_variant_code for vr in variant_rows],
-            ).values_list("sku_variant_code", "id")
+        matches, ambiguous_variants = variants_by_sku(
+            company.pk, [vr.sku_variant_code for vr in variant_rows]
         )
-        variant_code_to_id = {k: str(v) for k, v in variant_code_to_id.items()}
+        variant_code_to_id = {code: str(variant.pk) for code, variant in matches.items()}
 
         existing_pvw = set(
             ProductVariantWarehouse.objects.filter(
@@ -295,4 +291,6 @@ class CatalogImportService:
             warehouse_stock_created=warehouse_stock_created,
             product_suppliers_created=product_suppliers_created,
             warehouse_name=warehouse_name,
+            ambiguous_product_codes=sorted(ambiguous_products),
+            ambiguous_variant_codes=sorted(ambiguous_variants),
         )

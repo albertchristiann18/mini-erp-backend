@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 from typing import Any
 
 from django.utils import timezone
@@ -21,7 +22,8 @@ class ShopeeProductMatchService:
     """
 
     def match_products_for_shop(self, shop: ShopeeShop) -> dict[str, Any]:
-        from apps.catalog.models import ProductVariant, ProductVariantMarketplace
+        from apps.catalog.models import ProductVariantMarketplace
+        from apps.catalog.selectors import variants_by_sku
         from apps.marketplace.models import MarketplaceConnection
 
         matched = 0
@@ -31,7 +33,7 @@ class ShopeeProductMatchService:
         # Resolve marketplace and company
         connection = (
             MarketplaceConnection.objects.select_related("company")
-            .filter(shopee_shop=shop, is_active=True)
+            .filter(shopee_shop=shop, company=shop.company, is_active=True)
             .first()
         )
         if not connection:
@@ -76,7 +78,8 @@ class ShopeeProductMatchService:
                 errors.append(f"get_item_base_info batch {i}: {e}")
                 continue
 
-        # Step 3: for each item, match to ProductVariantMarketplace
+        # Step 3: collect the SKU of each model (model_id 0 for single-variant items)
+        listings: list[tuple[int, int, str]] = []
         for item in items:
             item_id: int = item["item_id"]
             item_sku: str = item.get("item_sku", "").strip()
@@ -91,44 +94,43 @@ class ShopeeProductMatchService:
                 continue
 
             if models:
-                # Multi-variant item: match model_sku -> sku_variant_code
-                for model in models:
-                    model_sku: str = model.get("model_sku", "").strip()
-                    model_id: int = model.get("model_id", 0)
-                    if not model_sku:
-                        skipped += 1
-                        continue
-                    variant = ProductVariant.objects.filter(sku_variant_code=model_sku).first()
-                    if not variant:
-                        skipped += 1
-                        continue
-                    updated = ProductVariantMarketplace.objects.filter(
-                        product_variant=variant,
-                        marketplace=marketplace,
-                        product_variant__company=connection.company,
-                    ).update(shopee_item_id=item_id, shopee_model_id=model_id)
-                    if updated:
-                        matched += updated
-                    else:
-                        skipped += 1
+                listings.extend(
+                    (item_id, m.get("model_id", 0), m["model_sku"].strip()) for m in models
+                )
+            elif item_sku:
+                listings.append((item_id, 0, item_sku))
             else:
-                # Single-variant item (no models): match item_sku -> sku_variant_code
-                if not item_sku:
-                    skipped += 1
-                    continue
-                variant = ProductVariant.objects.filter(sku_variant_code=item_sku).first()
-                if not variant:
-                    skipped += 1
-                    continue
-                updated = ProductVariantMarketplace.objects.filter(
-                    product_variant=variant,
-                    marketplace=marketplace,
-                    product_variant__company=connection.company,
-                ).update(shopee_item_id=item_id, shopee_model_id=0)
-                if updated:
-                    matched += updated
-                else:
-                    skipped += 1
+                skipped += 1
+
+        # Step 4: match each SKU -> sku_variant_code and write the Shopee ids
+        variants, _ = variants_by_sku(
+            connection.company.pk,
+            {sku for _, _, sku in listings},
+            business_entity_id=getattr(connection, "business_entity_id"),
+        )
+        rows_by_variant: defaultdict[str, list[ProductVariantMarketplace]] = defaultdict(list)
+        for row in ProductVariantMarketplace.objects.filter(
+            product_variant__in=variants.values(),
+            marketplace=marketplace,
+            product_variant__company=connection.company,
+        ):
+            rows_by_variant[str(getattr(row, "product_variant_id"))].append(row)
+
+        changed: dict[str, ProductVariantMarketplace] = {}
+        for item_id, model_id, sku in listings:
+            variant = variants.get(sku)
+            rows = rows_by_variant.get(str(variant.pk), []) if variant else []
+            if not rows:
+                skipped += 1
+                continue
+            for row in rows:
+                row.shopee_item_id = item_id
+                row.shopee_model_id = model_id
+                changed[str(row.pk)] = row  # a later listing with the same SKU wins
+            matched += len(rows)
+        ProductVariantMarketplace.objects.bulk_update(
+            changed.values(), ["shopee_item_id", "shopee_model_id"]
+        )
 
         return {"matched": matched, "skipped": skipped, "errors": errors}
 

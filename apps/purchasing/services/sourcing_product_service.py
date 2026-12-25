@@ -8,6 +8,7 @@ from django.db import IntegrityError, transaction
 from django.http import Http404
 
 from apps.catalog.models import Category, Product, ProductVariant
+from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, products_by_sku, variants_by_sku
 from apps.purchasing.models import ColorAbbreviation, PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.services.sourcing_service import generate_variant_suffix
@@ -363,25 +364,17 @@ class SourcingProductService:
                     sku_code = "-".join(parts[:2]) if len(parts) >= 2 else vc
                     all_track_a_codes.append(sku_code)
 
-        products_by_sku: dict[str, Product] = {
-            p.sku_code: p
-            for p in Product.objects.filter(company=po.company, sku_code__in=all_track_a_codes)
-        }
+        buying_entity_id = getattr(po, "buying_entity_id")
+        company_id = getattr(po, "company_id")
+        products, ambiguous_products = products_by_sku(
+            company_id, all_track_a_codes, preferred_entity_id=buying_entity_id
+        )
 
-        all_variant_codes = [
-            effective_variant_codes_map[sr.row_key]
-            for grp in product_groups.values()
-            for sr in grp
-            if effective_variant_codes_map.get(sr.row_key)
-        ]
+        all_variant_codes = [code for code in effective_variant_codes_map.values() if code]
 
-        variants_by_sku_variant_code: dict[str, ProductVariant] = {
-            v.sku_variant_code: v
-            for v in ProductVariant.objects.filter(
-                product__in=products_by_sku.values(),
-                sku_variant_code__in=all_variant_codes,
-            )
-        }
+        variants, ambiguous_variants = variants_by_sku(
+            company_id, all_variant_codes, preferred_entity_id=buying_entity_id
+        )
 
         for group_key, group_items in product_groups.items():
             first = group_items[0]
@@ -409,41 +402,49 @@ class SourcingProductService:
                 parts = variant_code_val.split("-")
                 sku_code = "-".join(parts[:2]) if len(parts) >= 2 else variant_code_val
 
-                try:
-                    existing_product = products_by_sku[sku_code]
-                    try:
-                        existing_variant = variants_by_sku_variant_code[variant_code_val]
-                        ordered_qty = sr.qty_suggested or 1
-                        po_detail = _create_po_detail(po, existing_variant.id, sr, ordered_qty)
-                        _record_added(added, sr, po_detail)
-                    except KeyError:
-                        sku_conflicts.append(
-                            {
-                                "row_key": sr.row_key,
-                                "row": {
-                                    "product_name": sr.product_name,
-                                    "variant_name": sr.variant_name,
-                                    "variant_code": sr.variant_code,
-                                    "variant_id": sr.variant_id,
-                                    "category_id": sr.category_id,
-                                    "unit_price": str(sr.unit_price),
-                                    "discounted_price": str(sr.discounted_price)
-                                    if sr.discounted_price
-                                    else None,
-                                    "qty_suggested": sr.qty_suggested,
-                                    "supplier_link": sr.supplier_link,
-                                    "dim1_key": sr.dim1_key,
-                                    "dim1_value": sr.dim1_value,
-                                    "dim2_key": sr.dim2_key,
-                                    "dim2_value": sr.dim2_value,
-                                },
-                                "variant_code": variant_code_val,
-                                "sku_code": sku_code,
-                                "existing_product_id": str(existing_product.id),
-                                "existing_product_name": existing_product.name,
-                            }
-                        )
-                except KeyError:
+                existing_variant = variants.get(variant_code_val)
+                if variant_code_val in ambiguous_variants or (
+                    sku_code in ambiguous_products
+                    and (existing_variant is None or existing_variant.product.sku_code != sku_code)
+                ):
+                    _record_skipped(skipped, sr, f"SKU code is in {MORE_THAN_ONE_ENTITY}")
+                    continue
+
+                existing_product = products.get(sku_code)
+                if existing_variant is not None and (
+                    existing_product is None or existing_variant.product == existing_product
+                ):
+                    ordered_qty = sr.qty_suggested or 1
+                    po_detail = _create_po_detail(po, existing_variant.id, sr, ordered_qty)
+                    _record_added(added, sr, po_detail)
+                elif existing_product:
+                    sku_conflicts.append(
+                        {
+                            "row_key": sr.row_key,
+                            "row": {
+                                "product_name": sr.product_name,
+                                "variant_name": sr.variant_name,
+                                "variant_code": sr.variant_code,
+                                "variant_id": sr.variant_id,
+                                "category_id": sr.category_id,
+                                "unit_price": str(sr.unit_price),
+                                "discounted_price": str(sr.discounted_price)
+                                if sr.discounted_price
+                                else None,
+                                "qty_suggested": sr.qty_suggested,
+                                "supplier_link": sr.supplier_link,
+                                "dim1_key": sr.dim1_key,
+                                "dim1_value": sr.dim1_value,
+                                "dim2_key": sr.dim2_key,
+                                "dim2_value": sr.dim2_value,
+                            },
+                            "variant_code": variant_code_val,
+                            "sku_code": sku_code,
+                            "existing_product_id": str(existing_product.id),
+                            "existing_product_name": existing_product.name,
+                        }
+                    )
+                else:
                     if not category_id:
                         _record_skipped(skipped, sr, "No category assigned")
                         continue

@@ -122,8 +122,11 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         )
 
         marketplace_name = ""
+        business_entity_id = None
         if channel_id:
-            marketplace_name = get_company_channel(request.user.profile.company, channel_id).label
+            channel = get_company_channel(request.user.profile.company, channel_id)
+            marketplace_name = channel.label
+            business_entity_id = getattr(channel, "business_entity_id")
 
         try:
             rows = InventoryService.parse_marketplace_xlsx(file_obj)
@@ -143,6 +146,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
             company_id=str(request.user.profile.company_id),
             marketplace_name=marketplace_name,
             dry_run=dry_run,
+            business_entity_id=business_entity_id,
         )
         return Response(result, status=200)
 

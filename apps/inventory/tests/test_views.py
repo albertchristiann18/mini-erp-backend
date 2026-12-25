@@ -912,7 +912,10 @@ class MarketplaceReconcileTest(APITestCase):
         self.company = CompanyFactory()
         self.warehouse = WarehouseFactory(company=self.company)
         self.category = CategoryFactory(company=self.company)
-        self.product = ProductFactory(category=self.category, company=self.company)
+        self.entity = BusinessEntityFactory(company=self.company)
+        self.product = ProductFactory(
+            category=self.category, company=self.company, business_entity=self.entity
+        )
         self.variant = ProductVariantFactory(
             product=self.product,
             company=self.company,
@@ -1284,7 +1287,9 @@ class MarketplaceReconcileTest(APITestCase):
 
     def test_channel_preview_matches_apply_and_writes_nothing(self):
         stock = self._stocked_variant()
-        channel = str(MarketplaceConnectionFactory(company=self.company).id)
+        channel = str(
+            MarketplaceConnectionFactory(company=self.company, business_entity=self.entity).id
+        )
 
         preview = self._post_reconcile(channel=channel, dry_run="true")
 
@@ -1303,7 +1308,10 @@ class MarketplaceReconcileTest(APITestCase):
         for display_name, label, qty in cases:
             with self.subTest(display_name=display_name):
                 channel = MarketplaceConnectionFactory(
-                    company=self.company, platform="TIKTOK", display_name=display_name
+                    company=self.company,
+                    platform="TIKTOK",
+                    display_name=display_name,
+                    business_entity=self.entity,
                 )
                 response = self._post_reconcile(qty, channel=str(channel.id))
 
