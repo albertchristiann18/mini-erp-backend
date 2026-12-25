@@ -142,9 +142,11 @@ class RecordPaymentSerializer(PurchaseOrderCashSerializer):
         choices=PaymentRecord.PaymentMethod.choices, required=False
     )
     supplier_credits = SelectedSupplierCreditSerializer(many=True, required=False)
-    reference_number = serializers.CharField(required=False, default="")
+    reference_number = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default=""
+    )
     proof_file = serializers.FileField(required=False)
-    note = serializers.CharField(required=False, default="")
+    note = serializers.CharField(required=False, allow_blank=True, default="")
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         if {"request_id", "occurred_at", "cash_account_id", "supplier_credits"} & attrs.keys():
@@ -192,7 +194,9 @@ class SettleReceivableSerializer(serializers.Serializer):
         max_digits=18, decimal_places=2, min_value=Decimal("0")
     )
     settlement_date = serializers.DateField()
-    marketplace_settlement_id = serializers.CharField(required=False, default="")
+    marketplace_settlement_id = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default=""
+    )
 
 
 class CompanyCutoffSerializer(serializers.ModelSerializer):
