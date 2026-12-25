@@ -110,8 +110,12 @@ class PurchaseOrderService:
         variant_ids = [str(d.product_variant.id) for d in details]  # type: ignore[union-attr]
 
         # Avg sales
-        avg7_list = InventoryService().get_avg_sales_per_day(variant_ids=variant_ids, days=7)
-        avg30_list = InventoryService().get_avg_sales_per_day(variant_ids=variant_ids, days=30)
+        avg7_list = InventoryService().get_avg_sales_per_day(
+            variant_ids=variant_ids, days=7, company_id=str(po.company.pk)
+        )
+        avg30_list = InventoryService().get_avg_sales_per_day(
+            variant_ids=variant_ids, days=30, company_id=str(po.company.pk)
+        )
         avg7_map: dict[str, float] = {r["variant_id"]: r["avg_sales_per_day"] for r in avg7_list}
         avg30_map: dict[str, float] = {r["variant_id"]: r["avg_sales_per_day"] for r in avg30_list}
 

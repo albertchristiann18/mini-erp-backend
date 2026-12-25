@@ -1,7 +1,7 @@
 import logging
 from calendar import monthrange
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -253,6 +253,7 @@ class InventoryService:
         self,
         variant_ids: list[str],
         days: int,
+        company_id: str,
     ) -> list[dict]:
         from datetime import timedelta
 
@@ -262,7 +263,8 @@ class InventoryService:
         from apps.catalog.models import ProductVariant
         from apps.sales.models import SalesOrder, SalesOrderItem
 
-        date_from = timezone.now().date() - timedelta(days=days)
+        date_from = timezone.localdate(timezone=COMPANY_TZ) - timedelta(days=days)
+        start = datetime.combine(date_from, time.min, tzinfo=COMPANY_TZ)
 
         valid_statuses = [
             SalesOrder.OrderStatus.CONFIRMED,
@@ -274,8 +276,9 @@ class InventoryService:
         items = (
             SalesOrderItem.objects.filter(
                 product_variant_id__in=variant_ids,
+                sales_order__company_id=company_id,
                 sales_order__status__in=valid_statuses,
-                sales_order__order_date__date__gte=date_from,
+                sales_order__order_date__gte=start,
             )
             .values("product_variant_id")
             .annotate(total_qty=Sum("quantity"))
@@ -284,7 +287,7 @@ class InventoryService:
             str(item["product_variant_id"]): item["total_qty"] for item in items
         }
 
-        variants = ProductVariant.objects.filter(id__in=variant_ids).values(
+        variants = ProductVariant.objects.filter(id__in=variant_ids, company_id=company_id).values(
             "id", "sku_variant_code", "name"
         )
 

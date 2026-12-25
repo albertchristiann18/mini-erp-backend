@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from apps.catalog.models import Product, ProductPhoto, ProductVariant
 from apps.catalog.photos import catalog_photo_url
 from apps.catalog.services.product_service import PhotoSource
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
     StockMovement,
     Warehouse,
@@ -189,13 +190,17 @@ class AvgSalesView(APIView):
         from apps.inventory.services.inventory_service import InventoryService
 
         service = InventoryService()
-        results = service.get_avg_sales_per_day(variant_ids=variant_ids, days=days)
+        results = service.get_avg_sales_per_day(
+            variant_ids=variant_ids,
+            days=days,
+            company_id=str(request.user.profile.company_id),
+        )
 
         from datetime import timedelta
 
         from django.utils import timezone
 
-        date_from = (timezone.now().date() - timedelta(days=days)).isoformat()
+        date_from = (timezone.localdate(timezone=COMPANY_TZ) - timedelta(days=days)).isoformat()
 
         return Response(
             {
