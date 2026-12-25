@@ -39,6 +39,7 @@ from apps.catalog.serializers import (
 )
 from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
+from apps.inventory.services.stock_value_service import assert_no_stock_layers
 from core.permissions import IsStaffOrReadOnly
 from core.private_media import local_file_response
 from core.utils import active_unless_asked
@@ -115,6 +116,10 @@ class ProductViewSet(viewsets.ModelViewSet):
         if self.action == "create":
             return ProductCreateSerializer
         return ProductSerializer
+
+    def perform_destroy(self, instance: Product) -> None:
+        assert_no_stock_layers("product", product_variant__product=instance)
+        super().perform_destroy(instance)
 
     def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         from apps.catalog.services.product_service import ProductService

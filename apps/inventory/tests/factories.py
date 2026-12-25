@@ -7,8 +7,10 @@ from apps.inventory.models import (
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
+    StockValueEntry,
 )
 from core.factories import CompanyFactory, WarehouseFactory
+from core.utils import generate_ulid
 
 
 class ProductCogsFactory(factory.django.DjangoModelFactory):
@@ -58,3 +60,17 @@ class StockMovementFactory(factory.django.DjangoModelFactory):
     balance_after = 10
     reference_number = ""
     note = ""
+
+
+class StockValueEntryFactory(factory.django.DjangoModelFactory):
+    """One stock value row, for owner periods that real flows cannot produce in a test."""
+
+    class Meta:
+        model = StockValueEntry
+
+    company = factory.SelfAttribute("owner.company")  # type: ignore[no-untyped-call]
+    layer_id = factory.LazyFunction(generate_ulid)  # type: ignore[no-untyped-call]
+    quantity = 1
+    remaining_cost = Decimal("100.00")
+    received_cost = Decimal("100.00")
+    cause = StockValueEntry.Cause.STARTING_BALANCE

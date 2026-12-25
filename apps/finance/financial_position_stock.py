@@ -2,14 +2,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TypedDict
 
-from django.db.models import DecimalField, ExpressionWrapper, F, Sum
-from django.db.models.functions import Coalesce
+from django.db.models import Max, Q, Sum
 from django.utils import timezone
 
 from apps.finance.models import PurchaseOrderUpcomingEntry
 from apps.finance.report_selectors import sales_postings
-from apps.inventory.models import ProductCogs, StockMovement
-from apps.inventory.services.inventory_service import InventoryService
+from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
+from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
@@ -18,6 +17,13 @@ class StockRow(TypedDict):
     timestamp: datetime | None
     label: str
     amount: Decimal
+
+
+class EntityStock(TypedDict):
+    inventory: Decimal | None
+    upcoming_inventory: Decimal | None
+    # WIB date of the entity's starting balance, also when this month has values.
+    available_from: str | None
 
 
 def financial_position_stock_rows(
@@ -137,43 +143,64 @@ def financial_position_stock_rows(
     return rows
 
 
-def financial_position_stock(company: Company, entity: BusinessEntity) -> dict[str, Decimal]:
-    money = DecimalField(max_digits=28, decimal_places=2)
-    layers = ProductCogs.objects.filter(company=company, buying_entity=entity)
-    inventory = layers.filter(is_active=True).aggregate(
-        total=Sum(InventoryService.inventory_cost_expression())
-    )["total"] or Decimal("0")
-    entries = (
-        PurchaseOrderUpcomingEntry.objects.filter(
+def financial_position_stock(
+    company: Company, entities: list[BusinessEntity], period: str
+) -> dict[str, EntityStock]:
+    """Month-end stock per entity, keyed by entity id, from the stock value rows."""
+    result: dict[str, EntityStock] = {
+        str(entity.pk): {"inventory": None, "upcoming_inventory": None, "available_from": None}
+        for entity in entities
+    }
+    now = timezone.now()
+    if period > period_for(company, now):
+        return result
+    rows = StockValueEntry.objects.filter(company=company, owner__in=entities)
+    # owner_period, not occurred_at: rows written after a close move on, so a closed month holds.
+    until_period = rows.filter(owner_period__lte=period)
+    starting = Q(cause=StockValueEntry.Cause.STARTING_BALANCE)
+    totals = {
+        str(row["owner_id"]): row
+        for row in rows.values("owner_id")
+        .annotate(
+            inventory=Sum("remaining_cost", filter=Q(owner_period__lte=period)),
+            starting_period=Max("owner_period", filter=starting),
+            starting_at=Max("occurred_at", filter=starting),
+        )
+        .order_by()
+    }
+    paid = {
+        (str(row["purchase_order__buying_entity_id"]), str(row["purchase_order_id"])): row["total"]
+        for row in PurchaseOrderUpcomingEntry.objects.filter(
             company=company,
             purchase_order__company=company,
-            purchase_order__buying_entity=entity,
-            occurred_at__lte=timezone.now(),
+            purchase_order__buying_entity__in=entities,
+            occurred_at__lte=min(period_bounds(company, period)[1], now),
         )
         .exclude(kind=PurchaseOrderUpcomingEntry.Kind.GOODS_SPREAD)
-        .values("purchase_order_id")
+        .values("purchase_order__buying_entity_id", "purchase_order_id")
         .annotate(total=Sum("amount"))
-    )
-    paid = {row["purchase_order_id"]: row["total"] for row in entries}
-    received = (
-        layers.filter(purchase_order_detail__purchase_order_id__in=paid)
         .order_by()
-        .values("purchase_order_detail__purchase_order_id")
-        .annotate(
-            total=Sum(
-                Coalesce(
-                    "original_cost",
-                    ExpressionWrapper(F("cogs_amount") * F("original_qty"), output_field=money),
-                    output_field=money,
-                )
-            )
-        )
-    )
-    for row in received:
-        paid[row["purchase_order_detail__purchase_order_id"]] -= row["total"]
-    return {
-        "inventory": inventory,
-        "upcoming_inventory": sum(
-            (max(Decimal("0"), amount) for amount in paid.values()), Decimal("0")
-        ),
     }
+    for row in (
+        until_period.filter(
+            purchase_order_detail__purchase_order_id__in=[order for _, order in paid]
+        )
+        .values("owner_id", "purchase_order_detail__purchase_order_id")
+        .annotate(total=Sum("received_cost"))
+        .order_by()
+    ):
+        key = (str(row["owner_id"]), str(row["purchase_order_detail__purchase_order_id"]))
+        if key in paid:
+            paid[key] -= row["total"]
+    for entity_id, stock in result.items():
+        total = totals.get(entity_id)
+        if total and total["starting_at"]:
+            stock["available_from"] = total["starting_at"].astimezone(COMPANY_TZ).date().isoformat()
+            if total["starting_period"] > period:
+                continue
+        stock["inventory"] = (total and total["inventory"]) or Decimal("0")
+        stock["upcoming_inventory"] = sum(
+            (max(Decimal("0"), amount) for key, amount in paid.items() if key[0] == entity_id),
+            Decimal("0"),
+        )
+    return result

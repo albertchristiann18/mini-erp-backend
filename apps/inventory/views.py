@@ -28,6 +28,7 @@ from apps.inventory.serializers import (
     WarehouseSerializer,
 )
 from apps.inventory.services.inventory_service import InventoryService
+from apps.inventory.services.stock_value_service import assert_no_stock_layers
 from apps.marketplace.selectors import get_company_channel
 from core.permissions import IsStaffOrReadOnly
 from core.selectors import get_or_not_found
@@ -381,6 +382,10 @@ class WarehouseViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer: Serializer) -> None:
         serializer.save(company=self.request.user.profile.company)
+
+    def perform_destroy(self, instance: Warehouse) -> None:
+        assert_no_stock_layers("warehouse", warehouse=instance)
+        super().perform_destroy(instance)
 
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:

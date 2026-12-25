@@ -4,8 +4,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 from django.db.models import QuerySet, Sum
+from rest_framework.exceptions import APIException
 
 from apps.finance.services.period_service import (
     entity_closes,
@@ -36,6 +38,19 @@ class StockChange:
     source_id: str = ""
     # The row may not count before this owner period.
     floor_period: str = ""
+
+
+class StockLayersExist(APIException):
+    status_code = 409
+
+    def __init__(self, label: str) -> None:
+        super().__init__({"error": f"Cannot delete {label} — it has stock cost records"})
+
+
+def assert_no_stock_layers(label: str, **layers: Any) -> None:
+    # Deleting would cascade to the FIFO layers and leave their stock value rows behind.
+    if ProductCogs.objects.filter(**layers).exists():
+        raise StockLayersExist(label)
 
 
 def _id(value: object) -> str | None:

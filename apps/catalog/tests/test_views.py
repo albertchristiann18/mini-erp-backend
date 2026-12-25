@@ -32,6 +32,7 @@ from apps.catalog.tests.factories import (
     ProductVariantFactory,
 )
 from apps.catalog.views import ProductViewSet
+from apps.inventory.models import ProductCogs
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.tests.factories import ProductCogsFactory
 from apps.purchasing.models import ProductSupplier
@@ -623,6 +624,33 @@ class CategoryDeleteTest(APITestCase):
             response = self.client.delete(f"/category/{self.category.id}/")
             self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertTrue(Category.objects.filter(id=self.category.id).exists())
+
+
+class ProductDeleteTest(APITestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        user = UserFactory(is_staff=True)
+        UserProfileFactory(user=user, company=self.company, role="admin")
+        self.client.force_authenticate(user=user)
+        self.product = ProductFactory(company=self.company)
+        self.variant = ProductVariantFactory(product=self.product, company=self.company)
+
+    def test_product_with_only_opening_stock_cannot_be_deleted(self) -> None:
+        layer = ProductCogsFactory(company=self.company, product_variant=self.variant)
+
+        response = self.client.delete(f"/product/{self.product.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.data, {"error": "Cannot delete product — it has stock cost records"}
+        )
+        self.assertTrue(ProductCogs.objects.filter(pk=layer.pk).exists())
+
+    def test_product_without_stock_layers_can_be_deleted(self) -> None:
+        response = self.client.delete(f"/product/{self.product.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Product.objects.filter(pk=self.product.pk).exists())
 
 
 class CategoryCompanyScopeTest(APITestCase):
