@@ -430,6 +430,31 @@ class AvgSalesViewTest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
 
+    def test_window_starts_at_jakarta_midnight(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        variant = ProductVariantFactory(company=self.company)
+        # the window's first Jakarta midnight is 2 March 17:00 UTC
+        for order_date, quantity in (
+            (datetime(2026, 3, 2, 16, 59, tzinfo=UTC), 100),
+            (datetime(2026, 3, 2, 17, 0, tzinfo=UTC), 7),
+        ):
+            so = SalesOrderFactory(
+                company=self.company,
+                warehouse=self.warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=order_date,
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=variant, quantity=quantity)
+
+        # 01:00 on 10 March in Jakarta, still 9 March in UTC
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 3, 9, 18, tzinfo=UTC)):
+            response = self.client.get(f"/avg-sales/?days=7&variant_ids={variant.id}")
+
+        self.assertEqual(response.data["date_from"], "2026-03-03")
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 7)
+
 
 class InventorySummaryAPITest(APITestCase):
     """Tests for GET /api/inventory/inventory-summary/ endpoint"""
