@@ -116,6 +116,10 @@ class OffsetDateTimeField(serializers.DateTimeField):
         return cast(datetime, super().to_internal_value(parsed))
 
 
+class OccurredAtSerializer(serializers.Serializer):
+    occurred_at = OffsetDateTimeField(required=False)
+
+
 class PurchaseOrderAmountSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
     request_id = serializers.CharField(max_length=128)

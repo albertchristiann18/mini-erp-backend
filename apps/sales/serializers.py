@@ -117,10 +117,6 @@ class SalesOrderPaymentSerializer(serializers.Serializer):
     paid_at = OffsetDateTimeField()
 
 
-class SalesActionDateSerializer(serializers.Serializer):
-    occurred_at = OffsetDateTimeField(required=False)
-
-
 class SalesOrderUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = SalesOrder

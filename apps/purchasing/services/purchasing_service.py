@@ -1,19 +1,25 @@
 import logging
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Max, Q, Sum
 from django.utils import timezone
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
-from apps.finance.models import PurchaseOrderFinanceAction
-from apps.finance.services.period_service import COMPANY_TZ, assert_period_open
+from apps.finance.models import PaymentRecord, PurchaseOrderFinanceAction
+from apps.finance.services.period_service import (
+    COMPANY_TZ,
+    action_time,
+    assert_periods_open,
+    day_start,
+    lock_company_entities,
+)
 from apps.finance.services.purchase_order_finance_service import lock_open_purchase_order_period
-from apps.inventory.models import ProductVariantWarehouse, Warehouse
+from apps.inventory.models import ProductCogs, ProductVariantWarehouse, Warehouse
 from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.models import BusinessEntity
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
@@ -440,9 +446,11 @@ class PurchaseOrderService:
         po: PurchaseOrder,
         delivery_date: date,
         has_discount: bool,
+        buyer_ids: list[Any],
     ) -> list[dict]:
         """Build receipt changes from the persisted processed quantity of each PO detail."""
         inventory_data: list[dict] = []
+        added_on: set[date] = set()
         for item in items:
             detail = existing_details_map.get(str(item.get("id")))
             if not detail or detail.product_variant_id is None:
@@ -464,11 +472,7 @@ class PurchaseOrderService:
             received_date = self._receipt_date(item.get("received_date") or delivery_date)
             assert received_date is not None
             if received_qty > detail.updated_qty:
-                if po.buying_entity is not None:
-                    assert_period_open(
-                        po.buying_entity,
-                        datetime.combine(received_date, time.min, tzinfo=COMPANY_TZ),
-                    )
+                added_on.add(received_date)
                 item["received_date"] = received_date
             else:
                 item.pop("received_date", None)
@@ -498,7 +502,48 @@ class PurchaseOrderService:
                     "note": f"Stock movement for PO {po.purchase_order_number} inbound",
                 }
             )
+        now = timezone.now()
+        assert_periods_open(po.company, buyer_ids, *(day_start(day, now) for day in added_on))
         return inventory_data
+
+    @staticmethod
+    def _assert_after_receipts_and_payments(
+        po: PurchaseOrder, receipts: list[dict], closing_at: datetime, now: datetime
+    ) -> None:
+        """A completion cannot be dated before the order's last receipt or payment."""
+        days = [
+            item["received_date"] for item in receipts if item["received_qty"] > item["updated_qty"]
+        ]
+        days.append(po.order_details.aggregate(last=Max("received_date"))["last"])
+        # Payments with a finance action are compared by the action's exact time.
+        days.append(
+            PaymentRecord.objects.filter(
+                company=po.company,
+                accounts_payable__purchase_order=po,
+                finance_action__isnull=True,
+            ).aggregate(last=Max("payment_date"))["last"]
+        )
+        # A line keeps only one received date; each added receipt has its own cost layer.
+        days.append(
+            ProductCogs.objects.filter(InventoryService.po_layers_q(po)).aggregate(
+                last=Max("transaction_date")
+            )["last"]
+        )
+        moments = [day_start(day, now) for day in days if day]
+        paid_at = PurchaseOrderFinanceAction.objects.filter(
+            company=po.company,
+            purchase_order=po,
+            kind__in=[
+                PurchaseOrderFinanceAction.Kind.GOODS_PAYMENT,
+                PurchaseOrderFinanceAction.Kind.FREIGHT_PAYMENT,
+            ],
+        ).aggregate(last=Max("occurred_at"))["last"]
+        if paid_at:
+            moments.append(min(paid_at, now))
+        if moments and closing_at < max(moments):
+            raise ValidationError(
+                {"occurred_at": "Date cannot be before the order's last receipt or payment."}
+            )
 
     @transaction.atomic
     def update_purchase_order(
@@ -514,8 +559,6 @@ class PurchaseOrderService:
         )
         old_status = po.status
         if "supplier" in data and data["supplier"] != po.supplier:
-            from apps.finance.models import PaymentRecord
-
             if PaymentRecord.objects.filter(
                 company=po.company, accounts_payable__purchase_order=po
             ).exists():
@@ -575,6 +618,9 @@ class PurchaseOrderService:
         short_receipts = data.pop("short_receipts", None)
         if short_receipts is not None and not closing:
             raise ValidationError({"short_receipts": "Resolve short receipts at completion."})
+        occurred_at = data.pop("occurred_at", None)
+        if occurred_at is not None and not closing:
+            raise ValidationError({"occurred_at": "A date applies only when completing the PO."})
         receiving = (new_status or old_status) == PurchaseOrder.POStatus.DELIVERED or closing
         warehouse_id = data.get("warehouse_id")
         if warehouse_id and str(warehouse_id) != str(po.warehouse.pk):
@@ -742,11 +788,20 @@ class PurchaseOrderService:
             if closing
             else []
         )
-        closing_at = timezone.now() if decisions else None
-        if closing_at is not None:
-            lock_open_purchase_order_period(po, closing_at)
+        closing_at = None
+        if closing:
+            now = timezone.now()
+            closing_at = action_time(occurred_at, now)
+            if decisions:
+                # Full row lock, so it comes before the weaker lock below.
+                lock_open_purchase_order_period(po, closing_at)
         inventory_service = InventoryService()
         if receiving:
+            # Held before any stock lock, so a month close cannot slip in after the checks.
+            buyer_ids = lock_company_entities(po.company, getattr(po, "buying_entity_id"))
+            # With decisions, lock_open_purchase_order_period already checked this moment.
+            if closing_at is not None and not decisions:
+                assert_periods_open(po.company, buyer_ids, closing_at)
             first_delivery = (
                 new_status == PurchaseOrder.POStatus.DELIVERED and old_status != new_status
             )
@@ -772,8 +827,10 @@ class PurchaseOrderService:
                     order_details = [*order_details, *pending]
                     data["order_details"] = order_details
             receipts = self._build_delivery_inventory_data(
-                order_details, existing_details_map, po, delivery_date, has_discount
+                order_details, existing_details_map, po, delivery_date, has_discount, buyer_ids
             )
+            if closing_at is not None:
+                self._assert_after_receipts_and_payments(po, receipts, closing_at, now)
             if receipts or closing:
                 estimate = Decimal(str(po.shipping_fee or 0))
                 if {
@@ -817,7 +874,7 @@ class PurchaseOrderService:
                     )
                 if receipts:
                     inventory_service.update_stock_on_po(
-                        po, PurchaseOrder.POStatus.DELIVERED, receipts
+                        po, PurchaseOrder.POStatus.DELIVERED, receipts, closing_at
                     )
                 inventory_service.update_cogs_on_po(
                     po,
@@ -830,13 +887,14 @@ class PurchaseOrderService:
                     has_discount=has_discount,
                     closing_at=closing_at,
                 )
-            if closing_at is not None:
+            if decisions:
                 targets = {
                     str(decision.balance.detail.pk): decision.balance.net_paid
                     for decision in decisions
                     if decision.resolution == ReceiptResolution.SPREAD
                 }
                 adjustments = inventory_service.settle_po_goods_cost(po, targets)
+                assert closing_at is not None
                 post_completion_entries(po, decisions, adjustments, closing_at)
             if receipts:
                 variant_ids = [str(item["product_variant_id"]) for item in receipts]
@@ -886,6 +944,7 @@ class PurchaseOrderService:
                 po=po,
                 new_status=new_status or old_status,
                 data=inventory_data,
+                occurred_at=closing_at,
             )
 
         details_data = data.pop("order_details", None)

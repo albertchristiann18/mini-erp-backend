@@ -31,8 +31,11 @@ from apps.finance.models import PeriodClose
 from apps.finance.services.period_service import (
     COMPANY_TZ,
     PeriodClosed,
-    assert_period_open,
+    action_time,
+    assert_periods_open,
     closed_period_q,
+    day_start,
+    lock_company_entities,
     period_for,
 )
 from apps.inventory.models import (
@@ -160,7 +163,9 @@ class InventoryService:
             )
             .order_by("variant_name", "variant_id")
         )
-        return [{**row, "variant_id": str(row["variant_id"])} for row in rows]
+        # `__date` lookups compile in the active timezone, so evaluate under the company's.
+        with timezone.override(COMPANY_TZ):
+            return [{**row, "variant_id": str(row["variant_id"])} for row in rows]
 
     @transaction.atomic
     def record_single_stock_movement(
@@ -350,6 +355,7 @@ class InventoryService:
         Args:
             warehouse_id: The warehouse ID
             data: List of dicts with product_variant_id, qty, note, field_change, qty_before
+                and optionally occurred_at, which overrides the call's value
             map_product_variant: Dict mapping id -> ProductVariant.
             reference_number: Optional reference (e.g., PO number)
             movement_type: Type of movement (PURCHASE, INBOUND, etc.).
@@ -390,11 +396,30 @@ class InventoryService:
                     reason=item.get("reason", ""),
                     inventory_value=item.get("inventory_value"),
                     valuation_by_entity=item.get("valuation_by_entity", []),
-                    occurred_at=occurred_at,
+                    occurred_at=item.get("occurred_at") or occurred_at,
                 )
             )
 
         StockMovement.objects.bulk_create(stock_movements, batch_size=100)
+
+    @staticmethod
+    def _received_day(item: dict[str, Any], po: PurchaseOrder) -> date:
+        return (
+            item.get("received_date") or po.delivery_date or timezone.localdate(timezone=COMPANY_TZ)
+        )
+
+    @staticmethod
+    def po_layers_q(po: PurchaseOrder) -> Q:
+        """The order's cost layers, including older ones linked only by its number."""
+        return Q(company=po.company) & (
+            Q(purchase_order_detail__in=po.order_details.all())
+            | Q(
+                purchase_order_detail__isnull=True,
+                reference_number=po.purchase_order_number,
+                warehouse=po.warehouse,
+                product_variant_id__in=po.order_details.values("product_variant_id"),
+            )
+        )
 
     @transaction.atomic
     def update_stock_on_po(
@@ -402,6 +427,7 @@ class InventoryService:
         po: PurchaseOrder,
         new_status: str,
         data: list[dict],
+        occurred_at: datetime | None = None,
     ) -> None:
         """Update stock/inventory when PO status changes.
 
@@ -417,9 +443,12 @@ class InventoryService:
             po: PurchaseOrder instance (must have warehouse.id attribute)
             new_status: Target status (ORDERED or DELIVERED)
             data: List of dicts with product_variant_id, ordered_qty, received_qty, updated_qty
+            occurred_at: Date of every movement except added receipts, which use their
+                received_date; defaults to now.
         """
         if not data:
             return
+        now = timezone.now()
 
         if getattr(po.warehouse, "company_id") != po.company.pk:
             raise ValidationError("Warehouse does not belong to this company.")
@@ -537,6 +566,12 @@ class InventoryService:
                             "note": item.get("note"),
                         }
                     )
+                received_at = None
+                if qty_diff > 0:
+                    received_at = day_start(
+                        self._received_day(item, po),
+                        now,
+                    )
                 movements.append(
                     {
                         "product_variant_id": product_variant_id,
@@ -544,6 +579,7 @@ class InventoryService:
                         "field_change": "physical_qty",
                         "qty_before": physical_before,
                         "note": item.get("note"),
+                        "occurred_at": received_at,
                     }
                 )
 
@@ -587,6 +623,7 @@ class InventoryService:
                 map_product_variant=map_product_variant,
                 reference_number=po.purchase_order_number,
                 movement_type=movement_type,
+                occurred_at=occurred_at,
             )
 
         ProductVariantWarehouse.objects.bulk_create(new_pvws, batch_size=100)
@@ -679,6 +716,12 @@ class InventoryService:
         ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
+        now = timezone.now()
+        today = timezone.localdate(now, timezone=COMPANY_TZ)
+        moments = [action_time(u.get("occurred_at"), now) for u in updates]
+        company = Company.objects.get(pk=company_id)
+        # Before any stock lock: sales lock entities, then stock.
+        entity_ids = {str(pk) for pk in lock_company_entities(company)}
 
         if costed:
             self._create_missing_stock_records(
@@ -699,19 +742,20 @@ class InventoryService:
                 product_variant__product__is_active=True,
                 warehouse__is_active=True,
             )
+        locked = ["self", "product_variant", "warehouse"]
+        if costed:
+            locked.append("product_variant__product")
         pvws = list(
-            adjustment_stocks.select_for_update()
+            adjustment_stocks.select_for_update(of=locked)
             .filter(
                 product_variant_id__in=variant_ids,
                 warehouse_id=warehouse_id,
             )
-            .select_related(
-                "product_variant__product" if costed else "product_variant", "warehouse"
-            )
+            .select_related("product_variant__product", "warehouse")
             .order_by("product_variant_id")
         )
         pvw_map = {str(pvw.product_variant.id): pvw for pvw in pvws}
-        if costed and pvws:
+        if pvws:
             entities = dict(
                 BusinessEntity.objects.filter(
                     company_id=company_id, brand__company_id=company_id
@@ -720,6 +764,7 @@ class InventoryService:
             active_entity_ids = [str(entity_id) for entity_id, active in entities.items() if active]
             if len(active_entity_ids) == 1:
                 default_entity_id = active_entity_ids[0]
+        if costed and pvws:
             layers = (
                 ProductCogs.objects.select_for_update(of=("self",))
                 .filter(
@@ -733,9 +778,8 @@ class InventoryService:
             for layer in layers:
                 layers_by_variant[str(getattr(layer, "product_variant_id"))].append(layer)
 
-        occurred_at = timezone.now()
-        today = timezone.localdate(occurred_at, timezone=COMPANY_TZ)
-        for update in updates:
+        owners_by_period: dict[str, set[str]] = defaultdict(set)
+        for update, occurred_at in zip(updates, moments):
             variant_id = update.get("variant_id")
             raw_qty = update.get("qty", 0)
             update_type = update.get("type", "replace")
@@ -810,6 +854,7 @@ class InventoryService:
                 "field_change": "physical_qty",
                 "qty_before": balance_before,
                 "note": f"Bulk {update_type}: {qty}",
+                "occurred_at": occurred_at,
             }
             if costed:
                 if new_qty > MAX_STOCK_QUANTITY or abs(delta) > MAX_STOCK_QUANTITY:
@@ -849,7 +894,11 @@ class InventoryService:
                             raise ValidationError(
                                 "Unable to date the manual layer before existing stock."
                             )
-                        received_date = earliest - timedelta(days=1) if earliest else today
+                        received_date = (
+                            earliest - timedelta(days=1)
+                            if earliest
+                            else timezone.localdate(occurred_at, timezone=COMPANY_TZ)
+                        )
                     if (
                         type(received_date) is not date
                         or received_date > today
@@ -920,6 +969,16 @@ class InventoryService:
                 pvw.physical_qty = new_qty
                 pvws_to_update[str(variant_id)] = pvw
                 movements.append(movement)
+                if costed:
+                    owners = set(valuation)
+                else:
+                    entity_id = getattr(pvw.product_variant.product, "business_entity_id")
+                    owners = {str(entity_id) if entity_id is not None else default_entity_id}
+                # Any part with no known owner answers to every entity's month close.
+                owned = {owner for owner in owners if owner is not None}
+                owners_by_period[period_for(company, occurred_at)] |= (
+                    entity_ids if None in owners else owned
+                )
 
             results.append(
                 {
@@ -932,23 +991,13 @@ class InventoryService:
 
         if costed and errors:
             raise ValidationError(errors[0]["error"])
+        if owners_by_period:
+            closed = Q()
+            for period, period_owners in owners_by_period.items():
+                closed |= Q(business_entity_id__in=period_owners) & closed_period_q(period)
+            if PeriodClose.objects.filter(closed, company_id=company_id).exists():
+                raise PeriodClosed()
         if costed and movements:
-            affected_entities = {
-                entry["entity_id"]
-                for movement in movements
-                for entry in movement["valuation_by_entity"]
-                if entry["entity_id"] is not None
-            }
-            if affected_entities:
-                period = period_for(pvws[0].warehouse.company, occurred_at)
-                if (
-                    PeriodClose.objects.filter(
-                        company_id=company_id, business_entity_id__in=affected_entities
-                    )
-                    .filter(closed_period_q(period))
-                    .exists()
-                ):
-                    raise PeriodClosed()
             ProductCogs.objects.bulk_create(new_layers.values(), batch_size=100)
             ProductCogs.objects.bulk_update(
                 consumed_layers.values(), ["remaining_qty", "remaining_cost"], batch_size=100
@@ -984,7 +1033,6 @@ class InventoryService:
                     map_product_variant=map_product_variant,
                     reference_number="BULK_ADJ",
                     movement_type=StockMovement.MovementType.ADJUSTMENT,
-                    occurred_at=occurred_at,
                 )
 
         return {
@@ -1030,15 +1078,7 @@ class InventoryService:
         variant_counts = Counter(variants)
         layers = list(
             ProductCogs.objects.select_for_update(of=("self",))
-            .filter(company=po.company, warehouse=po.warehouse, original_qty__gt=0)
-            .filter(
-                Q(purchase_order_detail_id__in=details)
-                | Q(
-                    purchase_order_detail__isnull=True,
-                    reference_number=po.purchase_order_number,
-                    product_variant_id__in=variant_counts,
-                )
-            )
+            .filter(InventoryService.po_layers_q(po), warehouse=po.warehouse, original_qty__gt=0)
             .select_related("product_variant__product")
             .order_by("transaction_date", "cdate", "id")
         )
@@ -1088,9 +1128,8 @@ class InventoryService:
         occurred_at: datetime,
     ) -> list[Decimal]:
         capitalized = [Decimal("0.00")] * len(variances)
-        if po.buying_entity is not None:
-            entity = BusinessEntity.objects.select_for_update().get(pk=po.buying_entity.pk)
-            assert_period_open(entity, occurred_at)
+        buyers = lock_company_entities(po.company, getattr(po, "buying_entity_id"))
+        assert_periods_open(po.company, buyers, occurred_at)
         layers = self._po_freight_layers(po)
         remaining = [
             (layer, detail)
@@ -1507,7 +1546,7 @@ class InventoryService:
             item_exchange_rate = Decimal(str(item.get("exchange_rate") or exchange_rate)).quantize(
                 Decimal("0.001"), rounding=ROUND_HALF_UP
             )
-            received_date = item.get("received_date") or po.delivery_date or timezone.localdate()
+            received_date = self._received_day(item, po)
             if unit_price_foreign and item_exchange_rate != 1:
                 price_rmb = unit_price_foreign
                 unit_price_idr = Decimal(str(unit_price_foreign)) * item_exchange_rate

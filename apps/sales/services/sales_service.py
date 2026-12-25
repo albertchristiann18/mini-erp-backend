@@ -12,6 +12,7 @@ from rest_framework.exceptions import APIException
 
 from apps.catalog.models import Product, ProductVariant
 from apps.finance.services.period_service import (
+    action_time,
     assert_period_open,
     assert_periods_open,
     lock_company_entities,
@@ -46,10 +47,7 @@ def _action_moment(
     confirmed_date: datetime | None = None,
 ) -> datetime:
     """Date of a confirm, cancel or return (default now), checked against the sellers' months."""
-    now = timezone.now()
-    moment = occurred_at or now
-    if moment > now:
-        raise ValidationError("Date cannot be in the future.")
+    moment = action_time(occurred_at, timezone.now())
     if confirmed_date and moment < confirmed_date:
         raise ValidationError("Date cannot be before the order was confirmed.")
     assert_periods_open(company, seller_ids, moment)
