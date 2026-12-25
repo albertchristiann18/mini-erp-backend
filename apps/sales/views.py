@@ -10,6 +10,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
+from apps.finance.serializers import OccurredAtSerializer
 from apps.finance.services.period_service import COMPANY_TZ
 from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesReturn
@@ -144,9 +145,11 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm(self, request: Request, pk: Any = None) -> Response:
         so = self.get_object()
+        serializer = OccurredAtSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
             service = SalesOrderService()
-            so = service.confirm_order(so)
+            so = service.confirm_order_at(so, **serializer.validated_data)
             return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
@@ -154,9 +157,11 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request: Request, pk: Any = None) -> Response:
         so = self.get_object()
+        serializer = OccurredAtSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
             service = SalesOrderService()
-            so = service.cancel_order(so)
+            so = service.cancel_order_at(so, **serializer.validated_data)
             return Response(SalesOrderDetailSerializer(so).data, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
@@ -220,9 +225,11 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def receive(self, request: Request, pk: Any = None) -> Response:
         sales_return = self.get_object()
+        serializer = OccurredAtSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
             service = SalesReturnService()
-            sales_return = service.receive_return(sales_return)
+            sales_return = service.receive_return(sales_return, **serializer.validated_data)
             return Response(SalesReturnSerializer(sales_return).data, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)

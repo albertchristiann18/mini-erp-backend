@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
+from apps.finance.serializers import OccurredAtSerializer
 from apps.inventory.models import (
     MAX_ADJUSTMENT_NOTE_LENGTH,
     MAX_STOCK_QUANTITY,
@@ -9,6 +10,15 @@ from apps.inventory.models import (
     Warehouse,
 )
 from apps.purchasing.models import ProductSupplier, Supplier
+
+ULID_PATTERN = r"\A[0-7][0-9A-HJKMNP-TV-Z]{25}\Z"
+
+
+class PlainStockAdjustmentSerializer(OccurredAtSerializer):
+    variant_id = serializers.RegexField(ULID_PATTERN)
+    warehouse_id = serializers.RegexField(ULID_PATTERN)
+    qty = serializers.IntegerField(min_value=0, max_value=MAX_STOCK_QUANTITY)
+    type = serializers.ChoiceField(choices=("replace", "set", "add", "min"), required=False)
 
 
 class WarehouseSerializer(serializers.ModelSerializer):
@@ -54,9 +64,9 @@ class StockMovementSerializer(serializers.ModelSerializer):
         return StockMovement.MovementType(obj.movement_type).name
 
 
-class CostedStockAdjustmentSerializer(serializers.Serializer):
-    variant_id = serializers.RegexField(r"\A[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
-    warehouse_id = serializers.RegexField(r"\A[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+class CostedStockAdjustmentSerializer(OccurredAtSerializer):
+    variant_id = serializers.RegexField(ULID_PATTERN)
+    warehouse_id = serializers.RegexField(ULID_PATTERN)
     type = serializers.ChoiceField(choices=("add", "min", "set"))
     qty = serializers.IntegerField(min_value=0, max_value=MAX_STOCK_QUANTITY)
     unit_cost = serializers.DecimalField(

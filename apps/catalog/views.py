@@ -1,4 +1,6 @@
 import mimetypes
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Type
 
 from django.conf import settings
@@ -47,6 +49,14 @@ def _prepare_uploaded_photo(upload: UploadedFile) -> None:
         product_service.prepare_catalog_photo_upload(upload)
     except ValueError as exc:
         raise ValidationError({"error": str(exc)}) from exc
+
+
+@contextmanager
+def _sku_clash_as_400() -> Iterator[None]:
+    try:
+        yield
+    except product_service.SkuClashError as err:
+        raise ValidationError({"error": str(err)}) from err
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -220,12 +230,13 @@ class ProductViewSet(viewsets.ModelViewSet):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        result = ProductService().save_variants(
-            product_id=str(product.id),
-            company_id=str(product.company_id),
-            variant_options=serializer.validated_data["variant_options"],
-            variants=list(serializer.validated_data["variants"]),
-        )
+        with _sku_clash_as_400():
+            result = ProductService().save_variants(
+                product_id=str(product.id),
+                company_id=str(product.company_id),
+                variant_options=serializer.validated_data["variant_options"],
+                variants=list(serializer.validated_data["variants"]),
+            )
         return Response(result, status=status.HTTP_200_OK)
 
     def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
@@ -235,7 +246,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         validated_data = serializer.validated_data
 
         services = product_service.ProductService()
-        created = services.create_product_with_variants(validated_data)
+        with _sku_clash_as_400():
+            created = services.create_product_with_variants(validated_data)
 
         if is_many:
             return Response(created, status=status.HTTP_201_CREATED)
@@ -296,7 +308,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         )
         serializer.is_valid(raise_exception=True)
         services = product_service.ProductService()
-        services.create_product_with_variants(serializer.validated_data)
+        with _sku_clash_as_400():
+            services.create_product_with_variants(serializer.validated_data)
         return Response({"created": len(request.data), "errors": []}, status=201)
 
     @action(

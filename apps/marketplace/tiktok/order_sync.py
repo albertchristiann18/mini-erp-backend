@@ -5,8 +5,9 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import variants_by_sku
 from apps.marketplace.models import MarketplaceConnection
+from apps.marketplace.selectors import get_tiktok_channel
 from apps.marketplace.services.skipped_sync_order_service import (
     clear_skipped_sync_orders,
     mark_skipped_sync_order,
@@ -34,9 +35,7 @@ class TikTokOrderSyncer:
     def __init__(self, shop: TikTokShop):
         self.shop = shop
         self.client = TikTokClient(shop)
-        self.channel = MarketplaceConnection.objects.filter(
-            tiktok_shop=shop, company=shop.company, platform="TIKTOK"
-        ).first()
+        self.channel = get_tiktok_channel(shop)
 
     def sync_orders(self, order_ids: Optional[List[str]] = None) -> int:
         """Fetch orders from TikTok and upsert as SalesOrders."""
@@ -106,11 +105,17 @@ class TikTokOrderSyncer:
 
         # Build items
         items_data = []
-        for item in order_data.get("line_items", []):
+        line_items = order_data.get("line_items", [])
+        variants, _ = variants_by_sku(
+            self.shop.company.pk,
+            {item.get("seller_sku", "").strip() for item in line_items} - {""},
+            business_entity_id=getattr(self.channel, "business_entity_id"),
+        )
+        for item in line_items:
             sku = item.get("seller_sku", "").strip()
             if not sku:
                 continue
-            variant = ProductVariant.objects.filter(sku_variant_code=sku).first()
+            variant = variants.get(sku)
             if not variant:
                 logger.warning(f"Cannot find variant for TikTok SKU: {sku}")
                 continue

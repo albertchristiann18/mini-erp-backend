@@ -120,14 +120,14 @@ def financial_position_stock_rows(
     for movement in StockMovement.objects.filter(
         company=company,
         reason=StockMovement.AdjustmentReason.ENDORSE,
-        cdate__gt=start,
-        cdate__lte=end,
+        occurred_at__gt=start,
+        occurred_at__lte=end,
     ):
         for valuation in movement.valuation_by_entity:
             if valuation["entity_id"] == str(entity.pk) and Decimal(valuation["amount"]):
                 rows["Inventory"].append(
                     {
-                        "timestamp": movement.cdate,
+                        "timestamp": movement.occurred_at,
                         "label": "Endorse",
                         "amount": Decimal(valuation["amount"]),
                     }

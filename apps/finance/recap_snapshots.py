@@ -216,7 +216,10 @@ def _frozen_recap(
             if key in params
         ):
             continue
-        selected.append({**row, "entity": str(entity.pk)})
+        # Months frozen before transfers between entities have neither key.
+        selected.append(
+            {"purpose": None, "counterparty_entity": None, **row, "entity": str(entity.pk)}
+        )
     total_in = sum((Decimal(row["amount"]) for row in selected if row["direction"] == "IN"), ZERO)
     total_out = sum((Decimal(row["amount"]) for row in selected if row["direction"] == "OUT"), ZERO)
     listing = {

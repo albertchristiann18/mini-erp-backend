@@ -17,6 +17,7 @@ from rest_framework.views import APIView
 
 from apps.finance.models import PurchaseOrderFinanceAction
 from apps.finance.serializers import (
+    OccurredAtSerializer,
     PurchaseOrderAmountSerializer,
     PurchaseOrderCashSerializer,
     PurchaseOrderRefundSerializer,
@@ -238,6 +239,9 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
                 )
                 choices.is_valid(raise_exception=True)
                 data["short_receipts"] = choices.validated_data
+            dated = OccurredAtSerializer(data=request.data)
+            dated.is_valid(raise_exception=True)
+            data.update(dated.validated_data)
             po = service.update_purchase_order(po, data, changed_by=request.user)
             return Response(PurchaseOrderReadSerializer(po).data, status=status.HTTP_200_OK)
         except ValidationError as e:

@@ -19,6 +19,7 @@ from apps.catalog.services.product_service import (
     EntityClearRefusedError,
     PhotoSource,
     ProductService,
+    SkuClashError,
 )
 from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.selectors import get_company_entity
@@ -138,7 +139,7 @@ class ProductSerializer(serializers.ModelSerializer):
                 company_id=str(getattr(instance, "company_id")),
                 changes=validated_data,
             )
-        except EntityClearRefusedError as err:
+        except (EntityClearRefusedError, SkuClashError) as err:
             raise serializers.ValidationError({"business_entity": str(err)}) from err
 
     def get_variants(self, obj: Product) -> Any:

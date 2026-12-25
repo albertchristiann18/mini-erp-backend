@@ -27,7 +27,10 @@ from apps.finance.selectors import (
     period_header,
     resolve_scope,
 )
-from apps.finance.services.intercompany_service import intercompany_fifo_balances
+from apps.finance.services.intercompany_service import (
+    IntercompanyPosition,
+    intercompany_positions,
+)
 from apps.finance.services.period_service import period_bounds, period_for
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
@@ -71,17 +74,13 @@ def consolidated_position(
     profits = next(
         (line["entities"] for line in live_pnl["lines"] if line["key"] == "net_profit"), []
     )
-    fifo = (
-        intercompany_fifo_balances(
-            company,
-            params["period"],
-            {
-                str(entity.pk): prior[str(entity.pk)][0].period if prior.get(str(entity.pk)) else ""
-                for entity in live
-            },
-        )
-        if live
-        else {}
+    positions = intercompany_positions(
+        company,
+        params["period"],
+        {
+            str(entity.pk): prior[str(entity.pk)][0].period if prior.get(str(entity.pk)) else ""
+            for entity in live
+        },
     )
     reports = [
         financial_position_report(
@@ -105,7 +104,7 @@ def consolidated_position(
                     (row["amount"] for row in profits if row["entity"] == str(entity.pk)),
                     Decimal(0),
                 ),
-                "fifo_amounts": fifo.get(str(entity.pk), (Decimal(0),) * 4),
+                "intercompany": positions.get(str(entity.pk), IntercompanyPosition()),
             },
         )
         for entity in entities
@@ -400,17 +399,16 @@ def financial_position_report(
     stock_rows = financial_position_stock_rows(
         company, entity, start, end, include_receipts=current
     )
-    fifo_amounts = (
-        _context["fifo_amounts"]
+    position: IntercompanyPosition = (
+        _context["intercompany"]
         if _context is not None
-        else intercompany_fifo_balances(
+        else intercompany_positions(
             company,
             params["period"],
             {str(entity.pk): balance_baseline.period if balance_baseline else ""},
-        ).get(str(entity.pk), (Decimal(0),) * 4)
+        )[str(entity.pk)]
     )
-    receivable_delta, payable_delta, receivable_balance, payable_balance = fifo_amounts
-    for amount in (payable_delta, -receivable_delta):
+    for amount in (position.payable, -position.receivable):
         if amount:
             stock_rows["Inventory"].append(
                 {"timestamp": end, "label": "Stock transfer", "amount": amount}
@@ -450,19 +448,25 @@ def financial_position_report(
     }
     baseline_snapshot = balance_baseline.snapshot if balance_baseline else {}
     amounts["other_receivable"] = (
-        Decimal(baseline_snapshot.get("other_receivable", "0")) + receivable_balance
+        Decimal(baseline_snapshot.get("other_receivable", "0")) + position.other_receivable
     )
     amounts["other_payable"] = (
-        Decimal(baseline_snapshot.get("other_payable", "0")) + payable_balance
+        Decimal(baseline_snapshot.get("other_payable", "0")) + position.other_payable
     )
+    amounts["loans_given"] += position.loans_given
     sales_rows = financial_position_sales(company, entity, start, end)
     amounts["sales_receivable"] += sum((row["amount"] for row in sales_rows), Decimal("0"))
     groups: dict[str, dict[str, dict[str, Any]]] = {"loans": {}, "capital": {}}
-    for key in groups:
-        for row in previous_snapshot.get(key, []):
-            name = row["who"].strip()
+    carried = {
+        key: [(row["who"], Decimal(row["amount"])) for row in previous_snapshot.get(key, [])]
+        for key in groups
+    }
+    carried["loans"].extend(position.loans)
+    for key, named_amounts in carried.items():
+        for who, amount in named_amounts:
+            name = who.strip()
             group = groups[key].setdefault(name.casefold(), {"label": name, "amount": Decimal("0")})
-            group["amount"] += Decimal(row["amount"])
+            group["amount"] += amount
     equipment_rows: list[dict[str, Any]] = []
     transactions = RecapTransaction.objects.filter(
         company=company,
