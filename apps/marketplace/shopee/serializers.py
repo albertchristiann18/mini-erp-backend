@@ -18,7 +18,6 @@ class ShopeeShopSerializer(serializers.ModelSerializer):
             "is_active",
             "marketplace",
             "default_warehouse",
-            "access_token",
             "token_expires_at",
             "is_token_expired",
             "last_order_sync_at",
@@ -29,7 +28,6 @@ class ShopeeShopSerializer(serializers.ModelSerializer):
         ]
         extra_kwargs = {
             "partner_key": {"write_only": True},
-            "access_token": {"read_only": True},
         }
 
     def get_is_token_expired(self, obj: ShopeeShop) -> bool:

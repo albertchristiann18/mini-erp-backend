@@ -32,6 +32,8 @@ from apps.catalog.tests.factories import (
     ProductVariantFactory,
 )
 from apps.catalog.views import ProductViewSet
+from apps.inventory.services.inventory_service import InventoryService
+from apps.inventory.tests.factories import ProductCogsFactory
 from apps.purchasing.models import ProductSupplier
 from apps.purchasing.tests.factories import ProductSupplierFactory, SupplierFactory
 from core import settings as backend_settings
@@ -557,6 +559,22 @@ class ProductDetailAPITest(APITestCase):
         self.assertEqual(variant_data["total_available_qty"], 120)
         self.assertEqual(variant_data["total_incoming_qty"], 30)
 
+    def test_product_detail_shows_cost_of_the_remaining_stock_layers(self) -> None:
+        warehouse = WarehouseFactory(company=self.company)
+        for cost, remaining in ((Decimal("40000"), 3), (Decimal("50000"), 7)):
+            ProductCogsFactory(
+                company=self.company,
+                product_variant=self.variant,
+                warehouse=warehouse,
+                cogs_amount=cost,
+                remaining_qty=remaining,
+            )
+
+        variant_data = self.client.get(f"/product/{self.product.id}/").data["variants"][0]
+
+        self.assertEqual(variant_data["stock_cost_total"], "470000.00")
+        self.assertEqual(variant_data["unit_stock_cost"], "47000.00")
+
 
 class CategoryDeleteTest(APITestCase):
     def setUp(self):
@@ -644,6 +662,35 @@ class CategoryCompanyScopeTest(APITestCase):
         response = self.client.delete(f"/category/{self.category_a1.id}/")
         self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
 
+    def test_switched_off_category_can_be_found_and_switched_on_again(self) -> None:
+        self.client.force_authenticate(user=self.staff_user)
+        off = CategoryFactory(company=self.company_a, is_active=False)
+        foreign = CategoryFactory(company=self.company_b, is_active=False)
+
+        active_only = self.client.get("/category/").data["results"]
+        everything = self.client.get("/category/?include_inactive=true").data["results"]
+        self.assertNotIn(str(off.id), [c["id"] for c in active_only])
+        self.assertIn(str(off.id), [c["id"] for c in everything])
+        self.assertNotIn(str(foreign.id), [c["id"] for c in everything])
+        self.assertEqual(
+            self.client.get(f"/category/{foreign.id}/").status_code, status.HTTP_404_NOT_FOUND
+        )
+
+        response = self.client.patch(f"/category/{off.id}/", {"is_active": True}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        off.refresh_from_db()
+        self.assertTrue(off.is_active)
+
+    def test_switched_off_category_cannot_be_deleted(self) -> None:
+        self.client.force_authenticate(user=self.staff_user)
+        off = CategoryFactory(company=self.company_a, is_active=False)
+
+        for query in ("", "?include_inactive=true"):
+            response = self.client.delete(f"/category/{off.id}/{query}")
+            self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.assertTrue(Category.objects.filter(pk=off.pk).exists())
+
     def test_category_delete_other_company_returns_404(self):
         self.client.force_authenticate(user=self.staff_user)
         response = self.client.delete(f"/category/{self.category_b1.id}/")
@@ -674,7 +721,8 @@ class QCPPhase1Test(APITestCase):
         from apps.catalog.serializers import VariantSerializer
 
         variant = ProductVariantFactory(company=self.company)
-        serializer = VariantSerializer(variant)
+        annotated = InventoryService.with_stock_cost(ProductVariant.objects.filter(pk=variant.pk))
+        serializer = VariantSerializer(annotated.get())
         self.assertIsNone(serializer.data["photo_url"])
 
     def test_product_photo_url_falls_back_to_product_photo(self):

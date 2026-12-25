@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
 
+from apps.catalog.models import ProductVariant
 from apps.catalog.tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory
 from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
@@ -2183,3 +2184,46 @@ class AdjustStockBatchServiceTest(TestCase):
         self.assertIsNotNone(movement)
         self.assertEqual(movement.movement_type, StockMovement.MovementType.ADJUSTMENT)
         self.assertEqual(movement.quantity, -3)
+
+
+class StockCostTest(TestCase):
+    """Tests for InventoryService.with_stock_cost and stock_cost"""
+
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        self.variant = ProductVariantFactory(
+            product__company=self.company, current_cogs=Decimal("1500.50")
+        )
+        ProductVariantWarehouseFactory(
+            product_variant=self.variant, warehouse=self.warehouse, physical_qty=4
+        )
+
+    def _layer(self, **kwargs: object) -> None:
+        ProductCogsFactory(
+            **{
+                "company": self.company,
+                "product_variant": self.variant,
+                "warehouse": self.warehouse,
+                **kwargs,
+            }
+        )
+
+    def _stock_cost(self) -> tuple[Decimal, Decimal]:
+        variants = ProductVariant.objects.filter(pk=self.variant.pk)
+        return InventoryService.stock_cost(InventoryService.with_stock_cost(variants).get())
+
+    def test_stock_cost_adds_remaining_cost_and_unit_cost_times_quantity_layers(self) -> None:
+        self._layer(cogs_amount=Decimal("99"), remaining_qty=4, remaining_cost=Decimal("100.01"))
+        self._layer(cogs_amount=Decimal("10"), remaining_qty=6)
+
+        self.assertEqual(self._stock_cost(), (Decimal("16.00"), Decimal("160.01")))
+
+    def test_stock_cost_without_layers_falls_back_to_current_cogs(self) -> None:
+        self.assertEqual(self._stock_cost(), (Decimal("1500.50"), Decimal("6002.00")))
+
+    def test_stock_cost_ignores_layers_of_another_company(self) -> None:
+        self._layer(cogs_amount=Decimal("10"), remaining_qty=4)
+        self._layer(company=CompanyFactory(), cogs_amount=Decimal("999"), remaining_qty=5)
+
+        self.assertEqual(self._stock_cost(), (Decimal("10.00"), Decimal("40.00")))

@@ -36,7 +36,7 @@ from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, PurchaseOrderFactory
 from apps.sales.models import SalesOrder
 from apps.sales.tests.factories import SalesOrderFactory
-from core.factories import CompanyFactory, WarehouseFactory
+from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
 from core.models import UserProfile
 
 
@@ -1823,10 +1823,7 @@ class TestShopeeManageOrder(TestCase):
     )
     def test_shipping_document_action_returns_file_url(self, mock_get):
         """POST /shopee/shops/{id}/shipping-document/ returns file_url from Shopee API."""
-        from django.contrib.auth import get_user_model
-
-        User = get_user_model()
-        user = User.objects.create_user(username="labeluser", password="pass", is_staff=True)
+        user = UserProfileFactory(company=self.company, user__is_staff=True).user
         client = APIClient()
         client.force_authenticate(user=user)
 
@@ -1843,10 +1840,7 @@ class TestShopeeManageOrder(TestCase):
 
     def test_shipping_document_action_rejects_empty_order_sns(self):
         """POST with empty order_sns list returns 400."""
-        from django.contrib.auth import get_user_model
-
-        User = get_user_model()
-        user = User.objects.create_user(username="labeluser2", password="pass", is_staff=True)
+        user = UserProfileFactory(company=self.company, user__is_staff=True).user
         client = APIClient()
         client.force_authenticate(user=user)
 
