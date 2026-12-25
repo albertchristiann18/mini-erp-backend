@@ -476,7 +476,9 @@ class ReplenishmentView(APIView):
         if not all_ids:
             all_ids = list(
                 ProductVariant.objects.filter(
-                    is_active=True, company=request.user.profile.company
+                    is_active=True,
+                    company=request.user.profile.company,
+                    mirror_of__isnull=True,
                 ).values_list("id", flat=True)
             )
             all_ids = [str(v) for v in all_ids]
