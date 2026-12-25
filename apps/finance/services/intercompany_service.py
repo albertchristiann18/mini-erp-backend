@@ -44,8 +44,6 @@ class PayBack(NamedTuple):
 class IntercompanyPosition(NamedTuple):
     """What transfers between entities add to one entity's Financial Position."""
 
-    receivable: Decimal = ZERO  # stock posted this month, gross (Inventory rows)
-    payable: Decimal = ZERO
     other_receivable: Decimal = ZERO  # change since the baseline close
     other_payable: Decimal = ZERO
     loans_given: Decimal = ZERO  # change since the period start
@@ -191,7 +189,6 @@ def intercompany_positions(
     if not baselines:
         return {}
     start, end = period_bounds(company, period)
-    month_amounts = {key: [ZERO, ZERO] for key in baselines}  # receivable, payable
     # entity -> counterparty -> what the entity owes it: [at window start, at period end]
     stock: dict[str, dict[str, list[Decimal]]] = {key: {} for key in baselines}
     loans: dict[str, dict[str, list[Decimal]]] = {key: {} for key in baselines}
@@ -203,7 +200,7 @@ def intercompany_positions(
         net[1] += at_end
 
     # Each entity reads its own period column: a closed month pushes only that side forward.
-    for own, other, index, sign in (("owner", "seller", 0, -1), ("seller", "owner", 1, 1)):
+    for own, other, sign in (("owner", "seller", -1), ("seller", "owner", 1)):
         rows = (
             IntercompanyFifoPosting.objects.filter(
                 company=company,
@@ -214,8 +211,6 @@ def intercompany_positions(
         )
         for row in rows:
             key, month = str(row[f"{own}_id"]), row[f"{own}_period"]
-            if month == period:
-                month_amounts[key][index] += row["total"]
             amount = sign * row["total"]
             at_start = amount if month <= baselines[key] else ZERO
             add(stock[key], str(row[f"{other}_id"]), at_start, amount)
@@ -271,8 +266,6 @@ def intercompany_positions(
 
     return {
         key: IntercompanyPosition(
-            receivable=month_amounts[key][0],
-            payable=month_amounts[key][1],
             other_receivable=change(stock[key], -1),
             other_payable=change(stock[key], 1),
             loans_given=change(loans[key], -1),
