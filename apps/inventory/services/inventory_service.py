@@ -229,6 +229,7 @@ class InventoryService:
         self,
         variant_ids: list[str],
         days: int,
+        company_id: str,
     ) -> list[dict]:
         from datetime import timedelta
 
@@ -251,6 +252,7 @@ class InventoryService:
         items = (
             SalesOrderItem.objects.filter(
                 product_variant_id__in=variant_ids,
+                sales_order__company_id=company_id,
                 sales_order__status__in=valid_statuses,
                 sales_order__order_date__gte=start,
             )
@@ -261,7 +263,7 @@ class InventoryService:
             str(item["product_variant_id"]): item["total_qty"] for item in items
         }
 
-        variants = ProductVariant.objects.filter(id__in=variant_ids).values(
+        variants = ProductVariant.objects.filter(id__in=variant_ids, company_id=company_id).values(
             "id", "sku_variant_code", "name"
         )
 

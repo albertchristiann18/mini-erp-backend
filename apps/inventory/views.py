@@ -190,7 +190,11 @@ class AvgSalesView(APIView):
         from apps.inventory.services.inventory_service import InventoryService
 
         service = InventoryService()
-        results = service.get_avg_sales_per_day(variant_ids=variant_ids, days=days)
+        results = service.get_avg_sales_per_day(
+            variant_ids=variant_ids,
+            days=days,
+            company_id=str(request.user.profile.company_id),
+        )
 
         from datetime import timedelta
 

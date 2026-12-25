@@ -350,6 +350,7 @@ class AvgSalesViewTest(APITestCase):
         user = User.objects.create_user(username="staff", password="password", is_staff=True)
         self.client.force_authenticate(user=user)
         self.company = CompanyFactory()
+        UserProfileFactory(user=user, company=self.company, role="admin")
         self.warehouse = WarehouseFactory(company=self.company)
 
     def test_missing_variant_ids_returns_400(self):
@@ -454,6 +455,34 @@ class AvgSalesViewTest(APITestCase):
 
         self.assertEqual(response.data["date_from"], "2026-03-03")
         self.assertEqual(response.data["results"][0]["total_qty_sold"], 7)
+
+    def test_other_company_variants_are_not_returned(self):
+        from apps.sales.models import SalesOrder
+        from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+
+        other_company = CompanyFactory()
+        variant = ProductVariantFactory(company=self.company)
+        other_variant = ProductVariantFactory(company=other_company)
+        for company, warehouse, sold, quantity in (
+            (self.company, self.warehouse, variant, 30),
+            (other_company, WarehouseFactory(company=other_company), other_variant, 60),
+        ):
+            so = SalesOrderFactory(
+                company=company,
+                warehouse=warehouse,
+                status=SalesOrder.OrderStatus.COMPLETED,
+                order_date=timezone.now(),
+            )
+            SalesOrderItemFactory(sales_order=so, product_variant=sold, quantity=quantity)
+
+        response = self.client.get(
+            f"/avg-sales/?days=30&variant_ids={variant.id},{other_variant.id}"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r["variant_id"] for r in response.data["results"]], [str(variant.id)])
+        self.assertEqual(response.data["results"][0]["avg_sales_per_day"], 1.0)
+        self.assertEqual(response.data["results"][0]["total_qty_sold"], 30)
 
 
 class InventorySummaryAPITest(APITestCase):
