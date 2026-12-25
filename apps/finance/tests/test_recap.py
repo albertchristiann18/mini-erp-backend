@@ -359,14 +359,10 @@ class RecapTransferTest(RecapBase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertNotIn("warnings", response.data)
 
-    def test_transfer_accounts_must_share_the_entity_and_differ(self) -> None:
-        elsewhere = CashAccountFactory(company=self.company)
-
-        to_other_entity = self.transfer(to_account=str(elsewhere.id))
+    def test_transfer_needs_a_different_destination_account(self) -> None:
         to_itself = self.transfer(to_account=str(self.bank.id))
         no_target = self.transfer(to_account=None)
 
-        self.assertEqual(to_other_entity.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(to_itself.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(no_target.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertFalse(RecapTransaction.objects.exists())

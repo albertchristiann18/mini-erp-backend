@@ -4,7 +4,8 @@ from decimal import Decimal, InvalidOperation
 
 import openpyxl
 
-from apps.catalog.models import Category, ProductVariant
+from apps.catalog.models import Category
+from apps.catalog.selectors import variants_by_sku
 from apps.purchasing.models import ColorAbbreviation
 from core.models import Company
 
@@ -219,13 +220,9 @@ class SourcingService:
                 if _vc_raw:
                     all_variant_codes.add(_vc_raw)
 
-        variant_code_map: dict[str, str] = {}
-        if all_variant_codes:
-            for pv in ProductVariant.objects.filter(
-                sku_variant_code__in=all_variant_codes,
-                company=company,
-            ).only("id", "sku_variant_code"):
-                variant_code_map[pv.sku_variant_code] = str(pv.id)
+        # A code held by more than one variant stays unlinked; adding to a PO resolves it.
+        matches, _ = variants_by_sku(company.pk, all_variant_codes)
+        variant_code_map = {code: str(variant.pk) for code, variant in matches.items()}
 
         # Pre-load ColorAbbreviation for this company
         color_abbreviations = set(

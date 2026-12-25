@@ -1,3 +1,4 @@
+from datetime import date, datetime, time, timedelta
 from typing import Any, Type
 
 from django.core.exceptions import ValidationError
@@ -9,6 +10,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.marketplace.selectors import get_company_channel
 from apps.sales.models import SalesOrder, SalesReturn
 from apps.sales.selectors import filter_by_platform, sales_order_summary
@@ -75,9 +77,12 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         date_from = query.validated_data.get("date_from")
         date_to = query.validated_data.get("date_to")
         if date_from:
-            qs = qs.filter(order_date__date__gte=date_from)
-        if date_to:
-            qs = qs.filter(order_date__date__lte=date_to)
+            start = datetime.combine(date_from, time.min, tzinfo=COMPANY_TZ)
+            qs = qs.filter(order_date__gte=start)
+        # date.max has no next day, and no upper bound means the same thing
+        if date_to and date_to < date.max:
+            end = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=COMPANY_TZ)
+            qs = qs.filter(order_date__lt=end)
         return qs  # type: ignore[no-any-return]
 
     def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:

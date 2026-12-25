@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from apps.catalog.models import Product, ProductPhoto, ProductVariant
 from apps.catalog.photos import catalog_photo_url
 from apps.catalog.services.product_service import PhotoSource
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.inventory.models import (
     StockMovement,
     Warehouse,
@@ -121,8 +122,11 @@ class InventoryBulkViewSet(viewsets.ViewSet):
         )
 
         marketplace_name = ""
+        business_entity_id = None
         if channel_id:
-            marketplace_name = get_company_channel(request.user.profile.company, channel_id).label
+            channel = get_company_channel(request.user.profile.company, channel_id)
+            marketplace_name = channel.label
+            business_entity_id = getattr(channel, "business_entity_id")
 
         try:
             rows = InventoryService.parse_marketplace_xlsx(file_obj)
@@ -142,6 +146,7 @@ class InventoryBulkViewSet(viewsets.ViewSet):
             company_id=str(request.user.profile.company_id),
             marketplace_name=marketplace_name,
             dry_run=dry_run,
+            business_entity_id=business_entity_id,
         )
         return Response(result, status=200)
 
@@ -189,13 +194,17 @@ class AvgSalesView(APIView):
         from apps.inventory.services.inventory_service import InventoryService
 
         service = InventoryService()
-        results = service.get_avg_sales_per_day(variant_ids=variant_ids, days=days)
+        results = service.get_avg_sales_per_day(
+            variant_ids=variant_ids,
+            days=days,
+            company_id=str(request.user.profile.company_id),
+        )
 
         from datetime import timedelta
 
         from django.utils import timezone
 
-        date_from = (timezone.now().date() - timedelta(days=days)).isoformat()
+        date_from = (timezone.localdate(timezone=COMPANY_TZ) - timedelta(days=days)).isoformat()
 
         return Response(
             {

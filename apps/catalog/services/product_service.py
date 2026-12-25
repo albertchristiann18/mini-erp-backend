@@ -1,4 +1,7 @@
 import logging
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, cast
@@ -7,7 +10,8 @@ from uuid import uuid4
 import ulid
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models import QuerySet
 from django.db.models.fields.files import FieldFile
 from django.utils import timezone
 from PIL import Image
@@ -118,6 +122,40 @@ class EntityClearRefusedError(ValueError):
     """The product's stock or open orders do not allow clearing its business entity."""
 
 
+class SkuClashError(ValueError):
+    """A SKU code is already used within the business entity."""
+
+
+@contextmanager
+def _sku_clash_as_error() -> Iterator[None]:
+    """For clashes a pre-check cannot see: trigger-made codes, swapped codes, races."""
+    try:
+        yield
+    except IntegrityError as err:
+        if "_sku_unique_" not in str(err):
+            raise
+        raise SkuClashError("A SKU code is already used in this business entity") from err
+
+
+def _check_codes_free(
+    others: QuerySet,
+    field: str,
+    codes: list[str],
+    company_id: str,
+    business_entity_id: str | None,
+) -> None:
+    """Refuse codes listed twice, or held by `others` in the entity (or the no-entity pool)."""
+    pool = (
+        others.filter(business_entity_id=business_entity_id)
+        if business_entity_id
+        else others.filter(company_id=company_id, business_entity__isnull=True)
+    )
+    taken = next((code for code, count in Counter(codes).items() if count > 1), None)
+    taken = taken or pool.filter(**{f"{field}__in": codes}).values_list(field, flat=True).first()
+    if taken:
+        raise SkuClashError(f"SKU code '{taken}' is already used in this business entity")
+
+
 class ProductService:
     @transaction.atomic
     def delete_photo(self, product: Product, photo: ProductPhoto) -> None:
@@ -134,6 +172,7 @@ class ProductService:
             photo.udate = now  # bulk_update skips auto_now
         ProductPhoto.objects.bulk_update(photos, ["order", "is_primary", "udate"])
 
+    @_sku_clash_as_error()
     @transaction.atomic
     def create_product_with_variants(self, validated_data: list | dict) -> list[dict]:
         if isinstance(validated_data, dict):
@@ -210,6 +249,13 @@ class ProductService:
                     )
                     variant_product_map.append(i)
 
+        _check_codes_free(
+            ProductVariant.objects.all(),
+            "sku_variant_code",
+            [v.sku_variant_code for v in variants],
+            company_id,
+            None,
+        )
         created_variants = ProductVariant.objects.bulk_create(variants, batch_size=100)
 
         created_variants_by_product: dict[int, list[ProductVariant]] = {
@@ -250,6 +296,7 @@ class ProductService:
             for i, product in enumerate(created_products)
         ]
 
+    @_sku_clash_as_error()
     @transaction.atomic
     def save_variants(
         self,
@@ -261,6 +308,17 @@ class ProductService:
         product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
         product.variant_options = variant_options
         product.save(update_fields=["variant_options", "udate"])
+
+        typed = [v for v in variants if v.get("sku_variant_code")]
+        _check_codes_free(
+            ProductVariant.objects.exclude(
+                product_id=product_id, id__in=[v["id"].strip() for v in typed if v.get("id")]
+            ),
+            "sku_variant_code",
+            [v["sku_variant_code"] for v in typed],
+            company_id,
+            getattr(product, "business_entity_id"),
+        )
 
         incoming_ids: set[str] = set()
         created_count = 0
@@ -386,6 +444,7 @@ class ProductService:
         product.save()
         return product
 
+    @_sku_clash_as_error()
     @transaction.atomic
     def move_to_business_entity(
         self, product_id: str, business_entity_id: str | None, company_id: str
@@ -410,6 +469,20 @@ class ProductService:
                     "Cannot clear the business entity while the product has stock "
                     "or open sales or purchase orders"
                 )
+            _check_codes_free(
+                Product.objects.exclude(pk=product.pk),
+                "sku_code",
+                [product.sku_code],
+                company_id,
+                new_entity_id,
+            )
+            _check_codes_free(
+                ProductVariant.objects.exclude(product=product),
+                "sku_variant_code",
+                list(product.variants.values_list("sku_variant_code", flat=True)),
+                company_id,
+                new_entity_id,
+            )
             product.business_entity = business_entity
             product.save(update_fields=["business_entity", "udate"])
             if business_entity is not None:

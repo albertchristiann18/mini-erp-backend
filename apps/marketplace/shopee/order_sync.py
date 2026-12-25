@@ -11,6 +11,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import variants_by_sku
 from apps.marketplace.models import MarketplaceConnection
 from apps.marketplace.services.skipped_sync_order_service import (
     clear_skipped_sync_orders,
@@ -143,8 +144,8 @@ class ShopeeOrderSyncer:
 
         # Build items
         items_data = []
-        for item in shopee_order.get("item_list", []):
-            variant = self._find_variant(item)
+        shopee_items = shopee_order.get("item_list", [])
+        for item, variant in zip(shopee_items, self._find_variants(shopee_items)):
             if not variant:
                 logger.warning(
                     f"Cannot find variant for Shopee item: {item.get('item_sku', '')} / model_sku={item.get('model_sku', '')}"
@@ -194,20 +195,21 @@ class ShopeeOrderSyncer:
         logger.info(f"Created SalesOrder {so.order_number} from Shopee order {order_sn}")
         return so
 
-    def _find_variant(self, shopee_item: dict) -> Optional[ProductVariant]:
-        """Find our ProductVariant by matching SKU from Shopee item, scoped to this shop's company."""
-        # Try model_sku first, then item_sku
-        for sku_field in ["model_sku", "item_sku"]:
-            sku = shopee_item.get(sku_field, "").strip()
-            if sku:
-                variant = ProductVariant.objects.filter(
-                    sku_variant_code=sku,
-                    company=self.shop.company,
-                ).first()
-                if variant:
-                    return variant
-
-        return None
+    def _find_variants(self, shopee_items: list[dict]) -> list[ProductVariant | None]:
+        """Each item's ProductVariant by SKU, within the shop channel's company and entity."""
+        if not self.channel:
+            return [None] * len(shopee_items)
+        codes = [
+            (item.get("model_sku", "").strip(), item.get("item_sku", "").strip())
+            for item in shopee_items
+        ]
+        variants, _ = variants_by_sku(
+            self.shop.company.pk,
+            {code for pair in codes for code in pair if code},
+            business_entity_id=getattr(self.channel, "business_entity_id"),
+        )
+        # model_sku wins over item_sku
+        return [variants.get(model_sku) or variants.get(item_sku) for model_sku, item_sku in codes]
 
     def _update_order_status(self, so: SalesOrder, new_status: str) -> None:
         """Update order status if it's a valid forward transition."""

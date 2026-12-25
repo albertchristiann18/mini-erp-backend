@@ -13,7 +13,10 @@ import openpyxl
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
-from apps.purchasing.services.po_import_service import PurchaseOrderImportService
+from apps.purchasing.services.po_import_service import (
+    PurchaseOrderImportService,
+    build_po_variant_map,
+)
 from core.models import Company
 from core.parsers.import_purchase_orders_parser import parse_po_sheet
 
@@ -86,18 +89,7 @@ class Command(BaseCommand):
             )
         self.stdout.write(f"  Supplier:  {supplier.name}")
 
-        # 5. Build variant_map: {sku_variant_code: str(variant_id)}
-        from apps.catalog.models import ProductVariant
-
-        variant_map: dict[str, str] = {
-            row["sku_variant_code"]: str(row["id"])
-            for row in ProductVariant.objects.filter(company=company).values(
-                "sku_variant_code", "id"
-            )
-        }
-        self.stdout.write(f"  Variants in DB: {len(variant_map)}")
-
-        # 6. Parse each sheet from SHEETS_TO_IMPORT
+        # 5. Parse each sheet from SHEETS_TO_IMPORT
         parsed_sheets = []
         sheets_skipped = 0
 
@@ -124,9 +116,11 @@ class Command(BaseCommand):
         if not parsed_sheets:
             raise CommandError("No sheets could be parsed — nothing to import.")
 
-        # 7. Call service
+        # 6. Match SKUs and call service
         service = PurchaseOrderImportService()
         try:
+            variant_map = build_po_variant_map(company, parsed_sheets)
+            self.stdout.write(f"  Variants matched: {len(variant_map)}")
             result = service.import_purchase_orders(
                 company=company,
                 warehouse=warehouse,
@@ -137,7 +131,7 @@ class Command(BaseCommand):
         except ValidationError as error:
             raise CommandError(" ".join(error.messages)) from error
 
-        # 8. Print summary
+        # 7. Print summary
         self.stdout.write(self.style.SUCCESS("\nImport complete:"))
         self.stdout.write(f"  Sheets imported:  {result.sheets_imported}")
         self.stdout.write(f"  Sheets skipped:   {result.sheets_skipped}")

@@ -826,11 +826,11 @@ class SalesOrderSummaryTest(APITestCase):
         self.warehouse = WarehouseFactory(company=self.company)
         self.client.force_authenticate(user=UserProfileFactory(company=self.company).user)
 
-    def _order(self, day: int = 1, hour: int = 12, **fields: object) -> SalesOrder:
+    def _order(self, day: int = 1, hour: int = 12, minute: int = 0, **fields: object) -> SalesOrder:
         return SalesOrderFactory(
             company=self.company,
             warehouse=self.warehouse,
-            order_date=dt.datetime(2026, 3, day, hour, tzinfo=dt.timezone.utc),
+            order_date=dt.datetime(2026, 3, day, hour, minute, tzinfo=dt.timezone.utc),
             **fields,
         )
 
@@ -857,17 +857,41 @@ class SalesOrderSummaryTest(APITestCase):
             response = self.client.get("/sales-orders/", params)
             self.assertEqual(len(response.data["results"]), size)
 
-    def test_daily_orders_are_grouped_by_utc_day_ascending(self):
-        self._order(day=3, hour=0)
-        self._order(day=2, hour=1)
-        self._order(day=2, hour=23)
+    def test_daily_orders_are_grouped_by_jakarta_day_ascending(self):
+        # 17:00 UTC is midnight in Jakarta
+        self._order(day=2, hour=17)
+        self._order(day=1, hour=17)
+        self._order(day=2, hour=16, minute=59)
 
         self.assertEqual(
             self._summary()["daily_orders"],
             [{"date": "2026-03-02", "count": 2}, {"date": "2026-03-03", "count": 1}],
         )
 
-    def test_cancelled_order_counts_in_every_total(self):
+    def test_date_filters_cover_whole_jakarta_days(self):
+        before = self._order(day=1, hour=16, minute=59)
+        first = self._order(day=1, hour=17)
+        last = self._order(day=2, hour=16, minute=59)
+        after = self._order(day=2, hour=17)
+
+        for params, orders in (
+            ({"date_from": "2026-03-02"}, (first, last, after)),
+            ({"date_to": "2026-03-02"}, (before, first, last)),
+        ):
+            with self.subTest(params=params):
+                rows = self.client.get("/sales-orders/", params).data["results"]
+                self.assertEqual({row["id"] for row in rows}, {str(o.id) for o in orders})
+                self.assertEqual(self._summary(**params)["total_orders"], len(orders))
+
+    def test_extreme_date_filters_are_accepted(self):
+        self._order()
+
+        for params in ({"date_from": "0001-01-01"}, {"date_to": "9999-12-31"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._summary(**params)["total_orders"], 1)
+                self.assertEqual(self.client.get("/sales-orders/", params).data["count"], 1)
+
+    def test_cancelled_order_is_counted_but_earns_no_net_revenue(self):
         self._order(status=SalesOrder.OrderStatus.CANCELLED, net_revenue=Decimal("1500"))
         self._order(net_revenue=Decimal("500"))
 
@@ -875,9 +899,18 @@ class SalesOrderSummaryTest(APITestCase):
             self._summary(),
             {
                 "total_orders": 2,
-                "net_revenue": "2000.00",
+                "net_revenue": "500.00",
                 "cancelled_orders": 1,
                 "daily_orders": [{"date": "2026-03-01", "count": 2}],
+            },
+        )
+        self.assertEqual(
+            self._summary(status="CANCELLED"),
+            {
+                "total_orders": 1,
+                "net_revenue": "0.00",
+                "cancelled_orders": 1,
+                "daily_orders": [{"date": "2026-03-01", "count": 1}],
             },
         )
 

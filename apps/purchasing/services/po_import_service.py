@@ -38,6 +38,21 @@ class PoImportResult:
     movements_created: int
 
 
+def build_po_variant_map(company: "Company", parsed_sheets: list[ParsedPoSheet]) -> dict[str, str]:
+    """SKU code -> variant id. Refuses ambiguous codes: skipping one would drop its
+    history, because a re-import first deletes the purchase orders' rows."""
+    from apps.catalog.selectors import MORE_THAN_ONE_ENTITY, variants_by_sku
+
+    matches, ambiguous = variants_by_sku(
+        company.pk, {row.sku_variant_code for sheet in parsed_sheets for row in sheet.rows}
+    )
+    if ambiguous:
+        raise ValidationError(
+            f"SKU codes found in {MORE_THAN_ONE_ENTITY}: {', '.join(sorted(ambiguous))}"
+        )
+    return {sku: str(variant.pk) for sku, variant in matches.items()}
+
+
 class PurchaseOrderImportService:
     def import_purchase_orders(
         self,

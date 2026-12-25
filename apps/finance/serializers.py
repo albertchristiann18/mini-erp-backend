@@ -4,7 +4,7 @@ from typing import Any, cast
 
 from django.conf import settings
 from django.urls import reverse
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework import serializers
 
 from apps.finance.models import (
@@ -314,6 +314,21 @@ class RecapWriteSerializer(serializers.Serializer):
     direction = serializers.ChoiceField(choices=RecapTransaction.Direction.choices, required=False)
     amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
     to_account = serializers.CharField(required=False)
+    purpose = serializers.ChoiceField(
+        choices=RecapTransaction.Purpose.choices, required=False, allow_null=True
+    )
+
+
+class IntercompanyBalanceQuerySerializer(serializers.Serializer):
+    from_entity = serializers.CharField()
+    to_entity = serializers.CharField()
+    as_of = serializers.DateTimeField()
+
+    def validate_as_of(self, value: datetime) -> datetime:
+        # A bare date would mean midnight and miss that day's sales.
+        if parse_date(self.initial_data["as_of"]) is not None:
+            raise serializers.ValidationError("Give a date and a time")
+        return value
 
 
 class RecapRowSerializer(serializers.ModelSerializer):
@@ -326,9 +341,15 @@ class RecapRowSerializer(serializers.ModelSerializer):
     )
     transfer_pair = serializers.CharField(source="transfer_pair_id", read_only=True)
     report_line = serializers.SerializerMethodField()
+    counterparty_entity = serializers.SerializerMethodField()
 
     def get_report_line(self, obj: RecapTransaction) -> str | None:
         return RULES[obj.category].report_line
+
+    def get_counterparty_entity(self, obj: RecapTransaction) -> str | None:
+        if obj.purpose is None or obj.transfer_pair is None:
+            return None
+        return str(getattr(obj.transfer_pair.cash_account, "business_entity_id"))
 
     class Meta:
         model = RecapTransaction
@@ -346,6 +367,8 @@ class RecapRowSerializer(serializers.ModelSerializer):
             "amount",
             "is_system",
             "transfer_pair",
+            "purpose",
+            "counterparty_entity",
         ]
         read_only_fields = fields
 
