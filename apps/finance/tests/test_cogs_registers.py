@@ -1,13 +1,27 @@
 from datetime import datetime
 from decimal import Decimal
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from rest_framework.test import APITestCase
 
-from apps.finance.tests.factories import PeriodCloseFactory, ShopeeIncomeEntryFactory
+from apps.catalog.tests.factories import ProductVariantFactory
+from apps.finance.models import RecapCategory, RecapTransaction
+from apps.finance.period_snapshots import build_period_snapshot
+from apps.finance.tests.factories import (
+    CashAccountFactory,
+    PeriodCloseFactory,
+    RecapTransactionFactory,
+    ShopeeIncomeEntryFactory,
+)
 from apps.inventory.models import StockMovement
-from apps.inventory.tests.factories import ProductCogsFactory, StockMovementFactory
+from apps.inventory.tests.factories import (
+    ProductCogsFactory,
+    ProductVariantWarehouseFactory,
+    StockMovementFactory,
+)
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
+from apps.sales.services.sales_service import SalesOrderService, SalesReturnService
 from apps.sales.tests.factories import (
     SalesOrderCogsDetailFactory,
     SalesOrderFactory,
@@ -15,7 +29,12 @@ from apps.sales.tests.factories import (
     SalesReturnFactory,
     SalesReturnItemFactory,
 )
-from core.factories import CompanyFactory, UserFactory, UserProfileFactory
+from core.factories import (
+    CompanyFactory,
+    UserFactory,
+    UserProfileFactory,
+    WarehouseFactory,
+)
 
 WIB = ZoneInfo("Asia/Jakarta")
 
@@ -38,9 +57,426 @@ class CogsRegistersTest(APITestCase):
         )
 
     def order(self, moment, **kwargs):
-        return SalesOrderFactory(
+        order = SalesOrderFactory(
             company=self.company, sales_channel=self.channel, confirmed_date=moment, **kwargs
         )
+        order.refresh_from_db()
+        return order
+
+    def confirmed_fifo_sale(self, moment):
+        warehouse = WarehouseFactory(company=self.company)
+        variant = ProductVariantFactory(total_available_qty=2)
+        ProductVariantWarehouseFactory(
+            company=self.company, product_variant=variant, warehouse=warehouse, physical_qty=2
+        )
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=variant,
+            warehouse=warehouse,
+            buying_entity=self.entity,
+            cogs_amount=Decimal("20"),
+            original_qty=2,
+            remaining_qty=2,
+        )
+        order = self.order(None, warehouse=warehouse)
+        item = SalesOrderItemFactory(
+            sales_order=order,
+            business_entity=self.entity,
+            product_variant=variant,
+            quantity=2,
+            line_total=Decimal("200"),
+        )
+        SalesOrderService().confirm_order(order, moment)
+        return order, item
+
+    def receive_one(self, order, item, moment):
+        returned = SalesReturnFactory(sales_order=order, status="APPROVED")
+        SalesReturnItemFactory(sales_return=returned, sales_order_item=item, quantity=1)
+        with patch("django.utils.timezone.now", return_value=moment):
+            SalesReturnService().receive_return(returned)
+
+    def sale_values(self):
+        row = next(row for row in self.all_rows()[1] if row["event"] == "SALE")
+        return {key: row[key] for key in ("quantity", "cogs", "gross", "confirmed")}
+
+    def all_rows(self, **params):
+        response = self.get_register("sales", **params)
+        self.assertEqual(response.status_code, 200)
+        summary = response.json()["summary"]
+        rows = response.json()["results"]
+        page = 1
+        while response.json()["next"]:
+            page += 1
+            response = self.get_register("sales", page=page, **params)
+            rows += response.json()["results"]
+        return summary, rows
+
+    def assert_rows_add_up(self, summary, rows):
+        for field, total in (("gross", "gross"), ("cogs", "cogs"), ("refund", "refunds")):
+            self.assertEqual(
+                sum((Decimal(row[field] or "0") for row in rows), Decimal("0")),
+                Decimal(summary[total]),
+                field,
+            )
+
+    def assert_fields(self, row, **expected):
+        self.assertEqual({key: row[key] for key in expected}, expected)
+
+    def moment(self, value):
+        return datetime.fromisoformat(value)
+
+    def cancel(self, order, item, moment, total_cost):
+        order.cancelled_date = moment
+        order.cancellation_cogs = [{"item_id": str(item.id), "total_cost": total_cost}]
+        order.save(update_fields=["cancelled_date", "cancellation_cogs"])
+
+    def wallet_line(self, company, entity, channel, moment, amount):
+        return RecapTransactionFactory(
+            company=company,
+            cash_account=CashAccountFactory(company=company, business_entity=entity),
+            occurred_at=moment,
+            category=RecapCategory.SALES,
+            subcategory=None,
+            direction=RecapTransaction.Direction.IN,
+            amount=amount,
+            is_system=True,
+            go_live_sales_channel=channel,
+        )
+
+    def release(self, order, moment, gross, cogs):
+        return ShopeeIncomeEntryFactory(
+            company=self.company,
+            channel=self.channel,
+            business_entity=self.entity,
+            sales_order=order,
+            applied=True,
+            occurred_at=moment,
+            historical_cogs=cogs,
+            payload={
+                "gross": gross,
+                "marketplace_fee": "0",
+                "seller_discounts": "0",
+                "tax": "0",
+                "return_cost": "0",
+            },
+        )
+
+    def test_every_event_is_a_row_and_rows_add_up_before_and_after_close(self):
+        PeriodCloseFactory(
+            company=self.company, business_entity=self.entity, period="2026-08", is_opening=True
+        )
+
+        def sale(day, quantity, gross, cogs):
+            order = self.order(datetime(2026, 9, day, 12, tzinfo=WIB))
+            item = SalesOrderItemFactory(
+                sales_order=order,
+                business_entity=self.entity,
+                quantity=quantity,
+                line_total=Decimal(gross),
+                actual_cogs_total=Decimal(cogs),
+            )
+            return order, item
+
+        for day in range(2, 22):
+            sale(day, 1, "10", "4")
+        cancelled, cancelled_item = sale(5, 2, "100", "0")
+        self.cancel(cancelled, cancelled_item, datetime(2026, 9, 22, 12, tzinfo=WIB), "30")
+        returned_order, returned_item = sale(6, 2, "200", "40")
+        received = SalesReturnFactory(
+            sales_order=returned_order,
+            status="RECEIVED",
+            return_date=datetime(2026, 9, 23, 12, tzinfo=WIB),
+        )
+        return_line = SalesReturnItemFactory(
+            sales_return=received,
+            sales_order_item=returned_item,
+            quantity=1,
+            reversed_cogs_total=Decimal("20"),
+        )
+        refunded_order, _ = sale(7, 1, "300", "100")
+        refunded = SalesReturnFactory(
+            sales_order=refunded_order,
+            status="APPROVED",
+            refund_amount=Decimal("70"),
+            refund_date=datetime(2026, 9, 24, 12, tzinfo=WIB),
+        )
+        old = self.order(datetime(2026, 8, 10, 12, tzinfo=WIB))
+        SalesOrderItemFactory(
+            sales_order=old, business_entity=self.entity, line_total=Decimal("500")
+        )
+        entry = self.release(old, datetime(2026, 9, 25, 11, tzinfo=WIB), "500", Decimal("25"))
+        wallet = self.wallet_line(
+            self.company,
+            self.entity,
+            self.channel,
+            datetime(2026, 9, 25, 12, tzinfo=WIB),
+            Decimal("77"),
+        )
+
+        def check(status):
+            summary, rows = self.all_rows()
+            self.assertEqual(
+                (summary["gross"], summary["cogs"], summary["refunds"]), ("1277", "245", "70")
+            )
+            self.assertEqual(len(rows), 28)
+            self.assert_rows_add_up(summary, rows)
+            moments = [self.moment(row["occurred_at"]) for row in rows]
+            self.assertEqual(moments, sorted(moments, reverse=True))
+            self.assertEqual({row["status"] for row in rows}, {status})
+            self.assertEqual([row["event"] for row in rows].count("SALE"), 23)
+            by_event = {row["event"]: row for row in rows[:5]}
+            self.assert_fields(
+                by_event["CANCELLATION"],
+                id=f"{cancelled_item.id}-cancellation",
+                order_id=str(cancelled.id),
+                order_number=cancelled.order_number,
+                channel=str(self.channel.id),
+                sku=cancelled_item.product_variant.sku_variant_code,
+                quantity=-2,
+                cogs_per_unit="15",
+                cogs="-30",
+                gross="-100",
+                refund=None,
+                fifo_layers=[],
+                fifo_layers_complete=True,
+                entity=str(self.entity.id),
+            )
+            self.assert_fields(
+                by_event["RETURN"],
+                id=str(return_line.id),
+                order_number=returned_order.order_number,
+                sku=returned_item.product_variant.sku_variant_code,
+                quantity=-1,
+                cogs_per_unit="20",
+                cogs="-20",
+                gross="0",
+                refund=None,
+            )
+            self.assert_fields(
+                by_event["REFUND"],
+                id=str(refunded.id),
+                order_number=refunded_order.order_number,
+                sku=None,
+                quantity=0,
+                cogs_per_unit="0",
+                cogs="0",
+                gross="0",
+                refund="70",
+            )
+            release, wallet_row = rows[1], rows[0]
+            self.assert_fields(
+                release,
+                id=str(entry.id),
+                event="PRE_GO_LIVE_RELEASE",
+                order_id=str(old.id),
+                order_number=old.order_number,
+                sku=None,
+                quantity=0,
+                cogs_per_unit="0",
+                cogs="25",
+                gross="500",
+                refund=None,
+            )
+            self.assertEqual(self.moment(release["confirmed"]), old.confirmed_date)
+            self.assert_fields(
+                wallet_row,
+                id=str(wallet.id),
+                event="PRE_GO_LIVE_RELEASE",
+                confirmed=None,
+                order_id=None,
+                order_number=None,
+                channel=str(self.channel.id),
+                sku=None,
+                quantity=0,
+                cogs="0",
+                gross="77",
+                refund=None,
+            )
+
+            def ids(**params):
+                return {row["id"] for row in self.all_rows(**params)[1]}
+
+            self.assertEqual(
+                ids(sku=returned_item.product_variant.sku_variant_code),
+                {str(returned_item.id), str(return_line.id)},
+            )
+            self.assertEqual(
+                ids(date_from="2026-09-23", date_to="2026-09-23"), {str(return_line.id)}
+            )
+            self.assertEqual(ids(date_from="2026-09-25"), {str(entry.id), str(wallet.id)})
+            self.assertEqual(ids(channel=str(self.channel.id)), {row["id"] for row in rows})
+            return [row["id"] for row in rows]
+
+        live_ids = check("OPEN")
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot=build_period_snapshot(self.company, self.entity, "2026-09"),
+        )
+        self.assertEqual(check("CLOSED"), live_ids)
+
+    def test_later_month_event_leaves_the_sale_row_unchanged(self):
+        confirmed = datetime(2026, 9, 10, 12, tzinfo=WIB)
+        order = self.order(confirmed)
+        item = SalesOrderItemFactory(
+            sales_order=order,
+            business_entity=self.entity,
+            quantity=2,
+            line_total=Decimal("100"),
+            actual_cogs_total=Decimal("40"),
+        )
+        layer = ProductCogsFactory(company=self.company)
+        SalesOrderCogsDetailFactory(
+            sales_order_item=item,
+            product_cogs=layer,
+            quantity_consumed=2,
+            cogs_per_unit=Decimal("20"),
+            total_cogs=Decimal("40"),
+        )
+        before = self.get_register("sales").json()["results"]
+        order.cancelled_date = datetime(2026, 10, 10, 12, tzinfo=WIB)
+        order.cancellation_cogs = [
+            {"item_id": str(item.id), "layer_id": str(layer.id), "quantity": 2, "total_cost": "40"}
+        ]
+        order.save(update_fields=["cancelled_date", "cancellation_cogs"])
+        item.actual_cogs_total = Decimal("0")
+        item.save(update_fields=["actual_cogs_total"])
+
+        self.assertEqual(self.get_register("sales").json()["results"], before)
+        summary, rows = self.all_rows(period="2026-10")
+        self.assert_rows_add_up(summary, rows)
+        self.assertEqual([row["event"] for row in rows], ["CANCELLATION"])
+        self.assertEqual(self.moment(rows[0]["confirmed"]), confirmed)
+        self.assertEqual(self.moment(rows[0]["occurred_at"]), order.cancelled_date)
+
+    def test_cancel_after_a_received_return_counts_the_returned_cost_once(self):
+        order, item = self.confirmed_fifo_sale(datetime(2026, 9, 10, 12, tzinfo=WIB))
+        before = self.sale_values()
+        self.receive_one(order, item, datetime(2026, 9, 15, 12, tzinfo=WIB))
+        self.assertEqual(self.sale_values(), before)
+
+        SalesOrderService().cancel_order(order, datetime(2026, 9, 20, 12, tzinfo=WIB))
+
+        self.assertEqual(self.sale_values(), before)
+        summary, rows = self.all_rows()
+        self.assert_rows_add_up(summary, rows)
+        self.assertEqual(
+            {row["event"]: row["cogs"] for row in rows},
+            {"SALE": "40", "RETURN": "-20", "CANCELLATION": "-20"},
+        )
+        self.assertEqual(summary["cogs"], "0")
+
+    def test_later_return_and_refund_leave_the_sale_row_unchanged(self):
+        order, item = self.confirmed_fifo_sale(datetime(2026, 9, 10, 12, tzinfo=WIB))
+        before = self.sale_values()
+
+        self.receive_one(order, item, datetime(2026, 10, 5, 12, tzinfo=WIB))
+        self.assertEqual(self.sale_values(), before)
+
+        SalesReturnFactory(
+            sales_order=order,
+            status="APPROVED",
+            refund_amount=Decimal("50"),
+            refund_date=datetime(2026, 10, 6, 12, tzinfo=WIB),
+        )
+        self.assertEqual(self.sale_values(), before)
+        summary, rows = self.all_rows(period="2026-10")
+        self.assert_rows_add_up(summary, rows)
+        self.assertEqual([row["event"] for row in rows], ["REFUND", "RETURN"])
+
+    def test_cancel_of_order_confirmed_before_opening_has_no_row(self):
+        PeriodCloseFactory(
+            company=self.company, business_entity=self.entity, period="2026-08", is_opening=True
+        )
+        order = self.order(datetime(2026, 8, 10, 12, tzinfo=WIB))
+        item = SalesOrderItemFactory(sales_order=order, business_entity=self.entity)
+        self.cancel(order, item, datetime(2026, 9, 10, 12, tzinfo=WIB), "30")
+
+        summary, rows = self.all_rows()
+
+        self.assertEqual(rows, [])
+        self.assertEqual((summary["gross"], summary["cogs"]), ("0", "0"))
+
+    def test_event_rows_follow_channel_sku_date_and_entity_filters(self):
+        other_entity = BusinessEntityFactory(company=self.company)
+        other_channel = MarketplaceConnectionFactory(
+            company=self.company, business_entity=self.entity, display_name="Other channel"
+        )
+
+        def cancelled(entity, sku):
+            order = self.order(datetime(2026, 8, 10, 12, tzinfo=WIB))
+            item = SalesOrderItemFactory(
+                sales_order=order,
+                business_entity=entity,
+                product_variant=ProductVariantFactory(sku_variant_code=sku),
+            )
+            self.cancel(order, item, datetime(2026, 9, 15, 12, tzinfo=WIB), "30")
+            return f"{item.id}-cancellation"
+
+        mine = cancelled(self.entity, "EVT-SKU-A")
+        theirs = cancelled(other_entity, "EVT-SKU-B")
+        order = SalesOrderFactory(
+            company=self.company,
+            sales_channel=other_channel,
+            confirmed_date=datetime(2026, 8, 10, 12, tzinfo=WIB),
+        )
+        SalesOrderItemFactory(sales_order=order, business_entity=self.entity)
+        refund = str(
+            SalesReturnFactory(
+                sales_order=order,
+                status="APPROVED",
+                refund_amount=Decimal("50"),
+                # Still 19 September in UTC.
+                refund_date=datetime(2026, 9, 20, 0, 30, tzinfo=WIB),
+            ).id
+        )
+
+        def ids(**params):
+            return {row["id"] for row in self.all_rows(**params)[1]}
+
+        self.assertEqual(ids(), {mine, refund})
+        self.assertEqual(ids(channel=str(self.channel.id)), {mine})
+        self.assertEqual(ids(channel=str(other_channel.id)), {refund})
+        self.assertEqual(ids(channel="SHOPEE"), set())
+        self.assertEqual(ids(sku="evt-sku"), {mine})
+        self.assertEqual(ids(date_from="2026-09-20", date_to="2026-09-20"), {refund})
+        self.assertEqual(ids(date_to="2026-09-19"), {mine})
+        self.assertEqual(ids(date_from="2026-09-19", date_to="2026-09-19"), set())
+        self.assertEqual(ids(scope="company"), {mine, theirs, refund})
+        self.assertEqual(ids(scope="company", entity=str(other_entity.id)), {theirs})
+        self.assertEqual(self.all_rows(sku="none")[0], self.all_rows()[0])
+
+    def test_another_companys_events_never_appear(self):
+        company = CompanyFactory()
+        entity = BusinessEntityFactory(company=company)
+        channel = MarketplaceConnectionFactory(company=company, business_entity=entity)
+        order = SalesOrderFactory(
+            company=company,
+            sales_channel=channel,
+            confirmed_date=datetime(2026, 8, 10, 12, tzinfo=WIB),
+        )
+        item = SalesOrderItemFactory(sales_order=order, business_entity=entity)
+        self.cancel(order, item, datetime(2026, 9, 10, 12, tzinfo=WIB), "30")
+        returned = SalesReturnFactory(
+            sales_order=order,
+            status="RECEIVED",
+            refund_amount=Decimal("50"),
+            refund_date=datetime(2026, 9, 11, 12, tzinfo=WIB),
+            return_date=datetime(2026, 9, 12, 12, tzinfo=WIB),
+        )
+        SalesReturnItemFactory(sales_return=returned, sales_order_item=item)
+        self.wallet_line(
+            company, entity, channel, datetime(2026, 9, 13, 12, tzinfo=WIB), Decimal("77")
+        )
+
+        for scope in (f"entity:{self.entity.id}", "company"):
+            summary, rows = self.all_rows(scope=scope)
+            self.assertEqual(rows, [])
+            self.assertEqual(
+                (summary["gross"], summary["cogs"], summary["refunds"]), ("0", "0", "0")
+            )
 
     def test_historical_opening_keeps_undated_rows_and_filters_them_by_date(self):
         PeriodCloseFactory(
@@ -90,6 +526,9 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(sales.status_code, 200)
         self.assertEqual(sales.data["summary"]["cogs"], "20")
         self.assertIsNone(sales.data["results"][0]["confirmed"])
+        self.assertEqual(sales.data["results"][0]["event"], "SALE")
+        self.assertIsNone(sales.data["results"][0]["occurred_at"])
+        self.assertIsNone(sales.data["results"][0]["refund"])
         self.assertEqual(sales.data["results"][0]["source_month"], "2026-09")
         self.assertEqual(self.get_register("sales", date_from="2026-09-01").data["count"], 0)
         endorse = self.get_register("endorse")
@@ -131,9 +570,18 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(summary["cancellation_cogs"], "-30")
         self.assertEqual(summary["gross"], "10")
         self.assertEqual(summary["cogs"], "10")
-        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["count"], 2)
         self.assertEqual(response.data["results"][0]["id"], str(line.id))
         self.assertEqual(len(response.data["results"][0]["fifo_layers"]), 1)
+        self.assert_fields(
+            response.data["results"][1],
+            id=f"{old.id}-cancellation",
+            event="CANCELLATION",
+            quantity=-1,
+            cogs_per_unit="30",
+            cogs="-30",
+            gross="-90",
+        )
         report = self.client.get(
             "/finance/reports/sales-expenses/",
             {
@@ -198,7 +646,7 @@ class CogsRegistersTest(APITestCase):
             refund_date=datetime(2026, 9, 10, 12, tzinfo=WIB),
             return_date=datetime(2026, 10, 10, 12, tzinfo=WIB),
         )
-        SalesReturnItemFactory(
+        line = SalesReturnItemFactory(
             sales_return=returned,
             sales_order_item=item,
             quantity=1,
@@ -208,12 +656,31 @@ class CogsRegistersTest(APITestCase):
         october = self.get_register("sales", period="2026-10").data
         self.assertEqual(september["summary"]["refunds"], "50")
         self.assertEqual(september["summary"]["returned_cogs"], "0")
-        self.assertEqual(september["count"], 2)
-        for row in september["results"]:
-            self.assertNotIn("refund", row)
+        self.assertEqual(september["count"], 3)
+        self.assertEqual([row["refund"] for row in september["results"]], ["50", None, None])
+        self.assert_fields(
+            september["results"][0],
+            id=str(returned.id),
+            event="REFUND",
+            sku=None,
+            quantity=0,
+            cogs="0",
+            gross="0",
+        )
         self.assertEqual(october["summary"]["refunds"], "0")
         self.assertEqual(october["summary"]["returned_cogs"], "-20")
-        self.assertEqual(october["count"], 0)
+        self.assertEqual(october["count"], 1)
+        self.assert_fields(
+            october["results"][0],
+            id=str(line.id),
+            event="RETURN",
+            confirmed=order.confirmed_date,
+            quantity=-1,
+            cogs_per_unit="20",
+            cogs="-20",
+            gross="0",
+            refund=None,
+        )
 
     def test_filters_and_pagination_do_not_change_channel_summary(self):
         for day in range(1, 23):
@@ -314,6 +781,13 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["summary"]["gross"], "100")
         self.assertEqual([row["id"] for row in response.data["results"]], ["frozen-line"])
+        row = response.data["results"][0]
+        self.assertEqual(
+            (row["event"], row["occurred_at"], row["refund"]),
+            ("SALE", "2026-09-10T12:00:00+07:00", None),
+        )
+        dated = self.get_register("sales", date_from="2026-09-10", date_to="2026-09-10")
+        self.assertEqual(dated.data["count"], 1)
         self.assertEqual(self.get_register("sales", channel="SHOPEE").data["count"], 0)
 
     def test_company_scope_entity_filter_separates_shared_channel(self):
