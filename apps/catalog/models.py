@@ -40,6 +40,15 @@ class Product(DefaultModel):
         blank=True,
         related_name="products",
     )
+    # Set on a Mirrored Product only: the source product whose stock it sells from.
+    mirror_of = models.ForeignKey(
+        "self",
+        on_delete=models.RESTRICT,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="mirrors",
+    )
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
     sku_code = models.CharField(
@@ -84,6 +93,10 @@ class Product(DefaultModel):
                 condition=models.Q(business_entity__isnull=True),
                 name="product_sku_unique_without_entity",
             ),
+            models.UniqueConstraint(
+                fields=["mirror_of", "business_entity"],
+                name="product_one_mirror_per_entity",
+            ),
         ]
 
     def get_shopee_reguler_shipping(self) -> Any:
@@ -96,6 +109,11 @@ class Product(DefaultModel):
             .get("expeditions", [])
         )
         return general + shopee
+
+    @property
+    def stock_product(self) -> "Product":
+        """The product holding the stock figures: the source of a mirror, else itself."""
+        return self.mirror_of or self
 
     @property
     def total_cogs_value(self) -> float:
@@ -137,6 +155,14 @@ class ProductVariant(DefaultModel):
         primary_key=True, default=generate_ulid, editable=False, db_column="product_variant_id"
     )
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")
+    mirror_of = models.ForeignKey(
+        "self",
+        on_delete=models.RESTRICT,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="mirrors",
+    )
     name = models.CharField(max_length=255)
     sku_variant_code = models.CharField(max_length=100)
     # Copy of product.business_entity for the unique rule (set by DB trigger); read the product's.
@@ -185,6 +211,11 @@ class ProductVariant(DefaultModel):
                 name="variant_sku_unique_without_entity",
             ),
         ]
+
+    @property
+    def stock_variant(self) -> "ProductVariant":
+        """The variant holding the stock: the source of a mirror variant, else itself."""
+        return self.mirror_of or self
 
     def __str__(self) -> str:
         return f"{self.sku_variant_code}-{self.name}"

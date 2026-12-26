@@ -231,7 +231,8 @@ class InventorySummaryView(APIView):
             Warehouse.objects.filter(is_active=True, company=company).order_by("name")
         )
         products = (
-            Product.objects.filter(is_active=True, company=company)
+            # A mirror holds no stock, so it never adds to the valuation.
+            Product.objects.filter(is_active=True, company=company, mirror_of__isnull=True)
             .order_by("sku_code")
             .prefetch_related(
                 Prefetch(

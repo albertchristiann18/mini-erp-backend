@@ -8,6 +8,8 @@ from apps.catalog.models import (
     ProductVariant,
     ProductVariantMarketplace,
 )
+from apps.catalog.services.product_service import ProductService
+from apps.marketplace.models import BusinessEntity
 from core.factories import CompanyFactory
 
 
@@ -79,3 +81,10 @@ class ProductDimensionImageFactory(factory.django.DjangoModelFactory):
     dim_key = "Warna"
     dim_value = "White"
     photo = factory.django.FileField(data=b"x", filename="test_dim_image.jpg")  # type: ignore[no-untyped-call]
+
+
+def create_mirror_of(product: Product, entity: BusinessEntity) -> Product:
+    """A mirror made the way the API makes it, so links and copies are real."""
+    return ProductService().create_mirror(
+        str(product.id), entity.id, str(getattr(product, "company_id"))
+    )
