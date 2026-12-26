@@ -123,6 +123,28 @@ class CompanyScopedViewsTest(APITestCase):
         off.refresh_from_db()
         self.assertTrue(off.is_active)
 
+    def test_warehouse_with_only_opening_stock_cannot_be_deleted(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+        layer = ProductCogsFactory(
+            company=self.company_a, warehouse=self.warehouse_a, product_variant=self.variant_a
+        )
+
+        response = self.client.delete(f"/warehouse/{self.warehouse_a.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.data, {"error": "Cannot delete warehouse — it has stock cost records"}
+        )
+        self.assertTrue(ProductCogs.objects.filter(pk=layer.pk).exists())
+
+    def test_warehouse_without_stock_layers_can_be_deleted(self) -> None:
+        self.client.force_authenticate(user=self.user_a)
+
+        response = self.client.delete(f"/warehouse/{self.warehouse_a.id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Warehouse.objects.filter(pk=self.warehouse_a.pk).exists())
+
     def test_switched_off_warehouse_cannot_be_deleted(self) -> None:
         self.client.force_authenticate(user=self.user_a)
         off = WarehouseFactory(company=self.company_a, is_active=False)

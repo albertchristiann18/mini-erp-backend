@@ -111,8 +111,8 @@ class PeriodSnapshotReadsTest(APITestCase):
         self.assertEqual(following.data["re_statement"]["opening"], "60")
         self.assertEqual(cogs.data["count"], 1)
         self.assertEqual(cogs.data["results"][0]["id"], str(item.id))
-        self.assertIsNone(
-            next(row for row in position.data["assets"] if row["key"] == "inventory")["amount"]
+        self.assertEqual(
+            next(row for row in position.data["assets"] if row["key"] == "inventory")["amount"], "0"
         )
 
         item.line_total = Decimal("999")

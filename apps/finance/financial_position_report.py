@@ -74,6 +74,7 @@ def consolidated_position(
     profits = next(
         (line["entities"] for line in live_pnl["lines"] if line["key"] == "net_profit"), []
     )
+    stocks = financial_position_stock(company, entities, params["period"])
     positions = intercompany_positions(
         company,
         params["period"],
@@ -105,6 +106,7 @@ def consolidated_position(
                     Decimal(0),
                 ),
                 "intercompany": positions.get(str(entity.pk), IntercompanyPosition()),
+                "stock": stocks[str(entity.pk)],
             },
         )
         for entity in entities
@@ -183,6 +185,10 @@ def consolidated_position(
         for key in keys:
             row[key] = total([row[key]])
     result["re_statement"] = statement
+    result["stock_available_from"] = max(
+        (report["stock_available_from"] for report in reports if report["stock_available_from"]),
+        default=None,
+    )
     result["ledger_blocks"] = []
     blocks = {
         block["block"]: block for report in reports for block in report.get("ledger_blocks", [])
@@ -350,11 +356,24 @@ def financial_position_report(
                         for frozen_line in frozen["liabilities_equity"]:
                             if frozen_line["key"] == "total":
                                 frozen_line["amount"] = str(exact_total)
+        frozen_inventory = next(
+            (line["amount"] for line in frozen.get("assets", []) if line["key"] == "inventory"),
+            None,
+        )
+        available_from = None
+        if frozen_inventory is None:
+            stock = (
+                _context["stock"]
+                if _context is not None
+                else financial_position_stock(company, entities, params["period"])[str(entity.pk)]
+            )
+            available_from = stock["available_from"]
         return {
             **{
                 key: frozen.get(key, {} if key == "re_statement" else [])
                 for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
             },
+            "stock_available_from": available_from,
             **header,
         }
     start, end = period_bounds(company, params["period"])
@@ -385,10 +404,11 @@ def financial_position_report(
     )
     cash, cash_rows = financial_position_cash(company, entity, previous, start, end)
     current = params["period"] == period_for(company, timezone.now())
-    # shortcut: historical stock cutoffs unavailable, upgrade when period snapshots exist
-    stock: dict[str, Decimal | None] = {"inventory": None, "upcoming_inventory": None}
-    if current:
-        stock.update(financial_position_stock(company, entity))
+    stock = (
+        _context["stock"]
+        if _context is not None
+        else financial_position_stock(company, entities, params["period"])[str(entity.pk)]
+    )
     inventory = stock["inventory"]
     upcoming_inventory = stock["upcoming_inventory"]
     adjustments = (
@@ -623,4 +643,5 @@ def financial_position_report(
             "closing": money(closing_re),
         },
         "ledger_blocks": blocks,
+        "stock_available_from": stock["available_from"] if inventory is None else None,
     }

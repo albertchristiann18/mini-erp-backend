@@ -55,14 +55,14 @@ class FinancialPositionEndpointTest(APITestCase):
         )
         self.assertEqual(response.status_code, 404)
 
-    def test_company_position_shows_entities_and_unknown_totals(self):
+    def test_company_position_shows_entities_with_zero_stock_when_none_was_recorded(self):
         other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
         response = self.client.get(
             "/finance/reports/financial-position/", {"scope": "company", "period": "2020-09"}
         )
         self.assertEqual(response.status_code, 200)
         inventory = next(row for row in response.data["assets"] if row["key"] == "inventory")
-        self.assertIsNone(inventory["amount"])
+        self.assertEqual(inventory["amount"], "0")
         self.assertEqual(
             {row["entity"] for row in inventory["entities"]},
             {str(self.entity.pk), str(other.pk)},
@@ -164,7 +164,7 @@ class FinancialPositionEndpointTest(APITestCase):
         cash = next(row for row in response.data["assets"] if row["key"] == "cash")
         self.assertEqual(cash["amount"], "15")
 
-    def test_unfrozen_past_stock_and_total_are_unavailable(self):
+    def test_unfrozen_past_month_without_a_starting_balance_has_stock_values(self):
         response = self.client.get(
             "/finance/reports/financial-position/",
             {
@@ -174,9 +174,10 @@ class FinancialPositionEndpointTest(APITestCase):
         )
         self.assertEqual(response.status_code, 200)
         assets = {row["key"]: row["amount"] for row in response.data["assets"]}
-        self.assertIsNone(assets["inventory"])
-        self.assertIsNone(assets["upcoming_inventory"])
-        self.assertIsNone(assets["total"])
+        self.assertEqual(assets["inventory"], "0")
+        self.assertEqual(assets["upcoming_inventory"], "0")
+        self.assertEqual(assets["total"], "0")
+        self.assertIsNone(response.data["stock_available_from"])
 
     def test_opening_cash_and_adjustment_flow_into_report(self):
         close = PeriodCloseFactory(
