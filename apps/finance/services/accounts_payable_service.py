@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models import QuerySet, Sum
+from django.utils import timezone
 from django_ulid.models import ULIDField
 from PIL import Image
 from rest_framework import exceptions
@@ -18,7 +19,7 @@ from apps.finance.models import (
     RecapTransaction,
 )
 from apps.finance.services.openings_service import ZERO
-from apps.finance.services.period_service import COMPANY_TZ
+from apps.finance.services.period_service import COMPANY_TZ, action_time
 from apps.finance.services.purchase_order_finance_service import (
     lock_open_purchase_order_period,
     lock_payment_purchase_orders,
@@ -133,6 +134,7 @@ class AccountsPayableService:
                     {"amount": "Payment exceeds remaining goods amount."}
                 )
 
+        action_time(occurred_at, timezone.now())
         if occurred_at.astimezone(COMPANY_TZ).date() != data["payment_date"]:
             raise exceptions.ValidationError(
                 {"payment_date": "Payment date must match the WIB date."}
