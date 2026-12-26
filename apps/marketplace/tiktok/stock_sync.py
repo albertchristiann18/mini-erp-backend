@@ -2,6 +2,7 @@ import logging
 
 from django.utils import timezone
 
+from apps.catalog.models import ProductVariant
 from apps.inventory.models import ProductVariantWarehouse
 from apps.marketplace.selectors import get_tiktok_channel
 from apps.marketplace.tiktok.client import TikTokAPIError, TikTokClient
@@ -26,25 +27,31 @@ class TikTokStockSyncer:
             logger.warning(f"Shop {self.shop.shop_id} has no sales channel, stock not pushed")
             return 0
 
-        qs = ProductVariantWarehouse.objects.filter(
-            warehouse=self.shop.warehouse,
-            product_variant__product__business_entity_id=getattr(channel, "business_entity_id"),
-        ).select_related("product_variant")
-
+        variants = ProductVariant.objects.filter(
+            product__business_entity_id=getattr(channel, "business_entity_id")
+        )
         if variant_ids:
-            qs = qs.filter(product_variant_id__in=variant_ids)
+            variants = variants.filter(id__in=variant_ids)
+        # A mirrored variant has no stock row of its own: read its source's.
+        stock_ids = {v: getattr(v, "mirror_of_id") or v.pk for v in variants}
+        quantities = {
+            str(variant_id): qty
+            for variant_id, qty in ProductVariantWarehouse.objects.filter(
+                warehouse=self.shop.warehouse, product_variant_id__in=stock_ids.values()
+            ).values_list("product_variant_id", "physical_qty")
+        }
 
         count = 0
-        for pvw in qs:
-            sku = pvw.product_variant.sku_variant_code
-            if not sku:
+        for variant, stock_id in stock_ids.items():
+            sku = variant.sku_variant_code
+            if not sku or str(stock_id) not in quantities:
                 continue
             try:
                 self.client.post(
                     "/api/products/stocks/update",
                     data={
                         "sku": sku,
-                        "available_stock": pvw.physical_qty,
+                        "available_stock": quantities[str(stock_id)],
                     },
                 )
                 count += 1

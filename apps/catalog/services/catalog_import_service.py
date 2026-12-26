@@ -49,6 +49,7 @@ class CatalogImportService:
     ) -> ImportResult:
         from apps.catalog.models import Category, Product, ProductVariant
         from apps.catalog.selectors import products_by_sku, variants_by_sku
+        from apps.catalog.services.product_service import sync_mirror_variants
         from apps.inventory.models import ProductVariantWarehouse, Warehouse
         from apps.purchasing.models import ProductSupplier, Supplier
 
@@ -132,6 +133,7 @@ class CatalogImportService:
             Product.objects.filter(
                 company=company,
                 sku_code__in=[r.sku_code for r in master_sku_rows],
+                mirror_of__isnull=True,
             ).values_list("sku_code", flat=True)
         )
 
@@ -177,6 +179,12 @@ class CatalogImportService:
         # A code held by more than one entity is left out: nothing is attached to a guess.
         products, ambiguous_products = products_by_sku(company.pk, all_sku_codes)
         sku_to_product_id = {sku: str(product.pk) for sku, product in products.items()}
+        # Locked before variants are added, so their mirrors can be synced safely.
+        sources = list(
+            Product.objects.select_for_update()
+            .filter(pk__in=sku_to_product_id.values())
+            .order_by("pk")
+        )
 
         # Step 6 — bulk-create ProductSupplier links
         existing_ps = set(
@@ -210,6 +218,7 @@ class CatalogImportService:
             ProductVariant.objects.filter(
                 company=company,
                 sku_variant_code__in=[vr.sku_variant_code for vr in variant_rows],
+                mirror_of__isnull=True,
             ).values_list("sku_variant_code", flat=True)
         )
 
@@ -245,6 +254,8 @@ class CatalogImportService:
 
         created_variants = ProductVariant.objects.bulk_create(new_variants, ignore_conflicts=True)
         variants_created = len(created_variants)
+        grown_ids = {str(getattr(v, "product_id")) for v in new_variants}
+        sync_mirror_variants([source for source in sources if str(source.pk) in grown_ids])
 
         # Step 8 — bulk-create ProductVariantWarehouse stock rows
         # Fetch all variant ids by sku_variant_code for the rows we care about

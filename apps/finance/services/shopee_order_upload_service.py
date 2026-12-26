@@ -520,8 +520,11 @@ def _apply_orders(
             ):
                 if paid > opening_end:
                     check_period(event_entity_id, paid)
-                    existing = service.confirm_order(existing, paid)
-                    AccountsPayableService().create_receivable_from_so(existing)
+                    try:
+                        existing = service.confirm_order(existing, paid)
+                        AccountsPayableService().create_receivable_from_so(existing)
+                    except DjangoValidationError as error:
+                        raise ValidationError({"file": error.messages}) from error
                 existing.confirmed_date = paid
                 confirmed_orders.append(existing)
                 updated += 1
