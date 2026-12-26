@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from django.db import connection
@@ -15,10 +15,14 @@ from apps.finance.tests.factories import (
     PeriodCloseFactory,
     ShopeeIncomeEntryFactory,
 )
+from apps.finance.tests.test_financial_position_stock import MonthEndStockTestCase
 from apps.inventory.models import StockMovement
 from apps.inventory.tests.factories import StockMovementFactory
+from apps.inventory.tests.test_stock_value import APRIL, MARCH
 from apps.marketplace.models import BusinessEntity
 from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
+from apps.sales.models import SalesOrder
+from apps.sales.services.sales_service import SalesOrderService
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
@@ -402,3 +406,69 @@ class PeriodHistoryAPITest(APITestCase):
             self.history("2020-02")
 
         self.assertEqual(len(many), len(few))
+
+
+class StockReceivedAfterSaleWarningTest(MonthEndStockTestCase):
+    """Stock received on 5 April, sold with a March date."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receive(self.order(), date(2026, 4, 5), 10)
+        self.account = self.opening("2026-02")
+
+    def warned(self, period: str = "2026-03") -> list[dict[str, Any]]:
+        response = self.client.get(
+            "/finance/periods/close-check/",
+            {"scope": f"entity:{self.entity.pk}", "period": period},
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        return [
+            row for row in response.data["warnings"] if row["code"] == "stock_received_after_sale"
+        ]
+
+    def test_sale_before_the_stock_arrived_warns_and_the_month_still_closes(self) -> None:
+        order = self.sell(2, MARCH)
+        order.refresh_from_db()
+
+        self.assertEqual(order.status, SalesOrder.OrderStatus.CONFIRMED)
+        self.assertEqual(
+            self.warned(),
+            [
+                {
+                    "code": "stock_received_after_sale",
+                    "order": str(order.pk),
+                    "order_number": order.order_number,
+                    "confirmed_at": MARCH.isoformat(),
+                    "products": [self.variant.product.name],
+                }
+            ],
+        )
+        self.close("2026-03", self.account)
+
+    def test_stock_received_on_the_day_of_the_sale_does_not_warn(self) -> None:
+        self.sell(2, datetime(2026, 4, 5, 12, tzinfo=timezone.utc))
+
+        self.assertEqual(self.warned("2026-04"), [])
+
+    def test_sale_cancelled_before_the_cutoff_does_not_warn(self) -> None:
+        SalesOrderService().cancel_order(self.sell(2, MARCH), MARCH + timedelta(days=1))
+
+        self.assertEqual(self.warned(), [])
+
+    def test_sale_cancelled_in_the_next_month_still_warns_for_its_month(self) -> None:
+        order = self.sell(2, MARCH)
+        SalesOrderService().cancel_order(order, APRIL)
+
+        self.assertEqual([row["order"] for row in self.warned()], [str(order.pk)])
+        self.assertEqual(self.warned("2026-04"), [])
+
+    def test_sale_returned_in_the_next_month_still_warns_for_its_month(self) -> None:
+        order = self.sell(1, MARCH)
+        self.return_one(order, APRIL)
+
+        self.assertEqual([row["order"] for row in self.warned()], [str(order.pk)])
+
+    def test_another_entitys_sale_does_not_warn(self) -> None:
+        self.sell(2, MARCH, seller=BusinessEntityFactory(company=self.company))
+
+        self.assertEqual(self.warned(), [])

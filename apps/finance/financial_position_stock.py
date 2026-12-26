@@ -1,16 +1,21 @@
+from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
 from typing import TypedDict
 
-from django.db.models import Max, Q, Sum
+from django.db.models import Max, Q, QuerySet, Sum
 from django.utils import timezone
 
 from apps.finance.models import AccountsPayable, PurchaseOrderUpcomingEntry
-from apps.finance.report_selectors import sales_postings
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
-from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
+from apps.inventory.models import StockMovement, StockValueEntry
 from apps.marketplace.models import BusinessEntity
+from apps.sales.models import SalesOrderItem
 from core.models import Company
+
+INVENTORY_BLOCK = "Inventory"
+UPCOMING_BLOCK = "Upcoming Inventory"
+STARTING_LABEL = StockValueEntry.Cause.STARTING_BALANCE.label
 
 
 class StockRow(TypedDict):
@@ -28,121 +33,209 @@ class EntityStock(TypedDict):
     available_from: str | None
 
 
+def _money_entries(
+    company: Company, entities: list[BusinessEntity], until: datetime
+) -> QuerySet[PurchaseOrderUpcomingEntry]:
+    """Supplier money that makes up Upcoming Inventory, up to `until`."""
+    return PurchaseOrderUpcomingEntry.objects.filter(
+        company=company,
+        purchase_order__company=company,
+        purchase_order__buying_entity__in=entities,
+        occurred_at__lte=until,
+    ).exclude(kind=PurchaseOrderUpcomingEntry.Kind.GOODS_SPREAD)
+
+
+def _order_balances(
+    company: Company,
+    entities: list[BusinessEntity],
+    until: datetime,
+    values: QuerySet[StockValueEntry],
+    received: set[tuple[str, str]] | None = None,
+) -> defaultdict[tuple[str, str, str], Decimal]:
+    """Money up to `until` less received cost in `values`, per (entity, order id, order number).
+
+    Upcoming Inventory is these balances with each one floored at zero.
+    `received`, when given, collects the (entity, order id) pairs that have received goods.
+    """
+    balances: defaultdict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    for row in (
+        _money_entries(company, entities, until)
+        .values(
+            "purchase_order__buying_entity_id",
+            "purchase_order_id",
+            "purchase_order__purchase_order_number",
+        )
+        .annotate(total=Sum("amount"))
+        .order_by()
+    ):
+        key = (
+            str(row["purchase_order__buying_entity_id"]),
+            str(row["purchase_order_id"]),
+            row["purchase_order__purchase_order_number"],
+        )
+        balances[key] += row["total"]
+    for row in (
+        values.filter(purchase_order_detail__purchase_order_id__isnull=False)
+        .values(
+            "owner_id",
+            "purchase_order_detail__purchase_order_id",
+            "purchase_order_detail__purchase_order__purchase_order_number",
+        )
+        .annotate(total=Sum("received_cost"))
+        .order_by()
+    ):
+        key = (
+            str(row["owner_id"]),
+            str(row["purchase_order_detail__purchase_order_id"]),
+            row["purchase_order_detail__purchase_order__purchase_order_number"],
+        )
+        balances[key] -= row["total"]
+        if received is not None:
+            received.add(key[:2])
+    return balances
+
+
+def _shortfall(balance: Decimal) -> Decimal:
+    """What the zero floor adds back to one order's balance."""
+    return max(Decimal("0"), -balance)
+
+
 def financial_position_stock_rows(
     company: Company,
-    entity: BusinessEntity,
-    start: datetime,
-    end: datetime,
-    *,
-    include_receipts: bool,
-) -> dict[str, list[StockRow]]:
-    rows: dict[str, list[StockRow]] = {"Inventory": [], "Upcoming Inventory": []}
-    kinds = PurchaseOrderUpcomingEntry.Kind
-    entries = (
-        PurchaseOrderUpcomingEntry.objects.filter(
-            company=company,
-            purchase_order__company=company,
-            purchase_order__buying_entity=entity,
-            occurred_at__gt=start,
-            occurred_at__lte=end,
-            kind__in=[
-                kinds.GOODS_PAYMENT,
-                kinds.FREIGHT_PAYMENT,
-                kinds.SUPPLIER_REFUND,
-                kinds.CREDIT_IN,
-                kinds.CREDIT_OUT,
-                kinds.GOODS_SPREAD,
-            ],
+    entities: list[BusinessEntity],
+    period: str,
+    stocks: dict[str, EntityStock],
+) -> dict[str, dict[str, list[StockRow]]]:
+    """Inventory and Upcoming Inventory ledger rows per entity id, for one month."""
+    start, end = period_bounds(company, period)
+    values = StockValueEntry.objects.filter(company=company, owner__in=entities)
+    month = list(
+        values.filter(owner_period=period)
+        .values(
+            "owner_id",
+            "cause",
+            "source_id",
+            "occurred_at",
+            "purchase_order_detail__purchase_order_id",
+            "purchase_order_detail__purchase_order__purchase_order_number",
         )
-        .select_related("purchase_order")
-        .order_by("occurred_at", "id")
+        .annotate(remaining=Sum("remaining_cost"), received=Sum("received_cost"))
+        .order_by()
     )
-    for entry in entries:
-        if entry.amount:
-            entry_row: StockRow = {
-                "timestamp": entry.occurred_at,
-                "label": f"{entry.purchase_order.purchase_order_number}: {entry.get_kind_display()}",
-                "amount": entry.amount,
-            }
-            rows["Upcoming Inventory"].append(entry_row)
-            if entry.kind == kinds.GOODS_SPREAD:
-                rows["Inventory"].append(
-                    {
-                        "timestamp": entry.occurred_at,
-                        "label": entry_row["label"],
-                        "amount": -entry.amount,
-                    }
-                )
-    if include_receipts:
-        # shortcut: spread mutates receipt cost, use dated valuation records when available
-        spread_detail_ids = PurchaseOrderUpcomingEntry.objects.filter(
+    cause = StockValueEntry.Cause
+    sale_causes = (cause.SALE, cause.CANCEL, cause.RETURN)
+    items = {
+        str(item_id): (seller_id, channel_id)
+        for item_id, seller_id, channel_id in SalesOrderItem.objects.filter(
             company=company,
-            purchase_order__company=company,
-            purchase_order__buying_entity=entity,
-            kind=kinds.GOODS_SPREAD,
-            detail__isnull=False,
-        ).values("detail_id")
-        layers = (
-            ProductCogs.objects.filter(
-                company=company,
-                buying_entity=entity,
-                purchase_order_detail__purchase_order__company=company,
-                purchase_order_detail__purchase_order__buying_entity=entity,
-                cdate__gt=start,
-                cdate__lte=end,
-            )
-            .exclude(purchase_order_detail__in=spread_detail_ids)
-            .select_related("purchase_order_detail__purchase_order")
-            .order_by("cdate", "id")
-        )
-        for layer in layers:
-            if layer.purchase_order_detail is None:
-                continue
-            amount = (
-                layer.original_cost
-                if layer.original_cost is not None
-                else layer.cogs_amount * layer.original_qty
-            )
-            if amount:
-                receipt_row: StockRow = {
-                    "timestamp": layer.cdate,
-                    "label": f"{layer.purchase_order_detail.purchase_order.purchase_order_number}: Receipt",
-                    "amount": amount,
-                }
-                rows["Inventory"].append(receipt_row)
-                rows["Upcoming Inventory"].append(
-                    {"timestamp": layer.cdate, "label": receipt_row["label"], "amount": -amount}
-                )
-    for (_, channel), posting in sales_postings(company, [entity], start, end).items():
-        amount = -sum(
-            (
-                posting.get(key, Decimal("0"))
-                for key in ("confirmed_cogs", "cancellation_cogs", "returned_cogs")
-            ),
-            Decimal("0"),
-        )
-        if amount:
-            rows["Inventory"].append(
-                {"timestamp": None, "label": f"Sales COGS {channel}", "amount": amount}
-            )
-    for movement in StockMovement.objects.filter(
-        company=company,
-        reason=StockMovement.AdjustmentReason.ENDORSE,
-        occurred_at__gt=start,
-        occurred_at__lte=end,
+            pk__in={row["source_id"] for row in month if row["cause"] in sale_causes},
+        ).values_list("pk", "business_entity_id", "sales_order__sales_channel_id")
+    }
+    endorsements = {
+        str(movement_id)
+        for movement_id in StockMovement.objects.filter(
+            company=company,
+            reason=StockMovement.AdjustmentReason.ENDORSE,
+            pk__in={row["source_id"] for row in month if row["cause"] == cause.ADJUSTMENT},
+        ).values_list("pk", flat=True)
+    }
+    # The month holding the entity's starting balance has no opening figure.
+    starting = {str(row["owner_id"]) for row in month if row["cause"] == cause.STARTING_BALANCE}
+    # Keyed by (entity, block, label, timestamp, source): source keeps single events apart.
+    amounts: defaultdict[tuple[str, str, str, datetime | None, str], Decimal] = defaultdict(Decimal)
+    kinds = PurchaseOrderUpcomingEntry.Kind
+    adjustment_kinds = (kinds.SHORT_RECEIPT_LOSS, kinds.CREDIT_WRITE_OFF, kinds.CREDIT_CONFIRMED)
+
+    now = timezone.now()
+    at_start = _order_balances(
+        company, entities, min(start, now), values.filter(owner_period__lt=period)
+    )
+    at_end = _order_balances(
+        company, entities, min(end, now), values.filter(owner_period__lte=period)
+    )
+    for (entity_id, _, _), balance in at_start.items():
+        if entity_id in starting:
+            amounts[entity_id, UPCOMING_BLOCK, STARTING_LABEL, None, ""] += balance
+    for row in (
+        values.filter(owner_period__lt=period)
+        .values("owner_id")
+        .annotate(remaining=Sum("remaining_cost"))
+        .order_by()
     ):
-        for valuation in movement.valuation_by_entity:
-            if valuation["entity_id"] == str(entity.pk) and Decimal(valuation["amount"]):
-                rows["Inventory"].append(
-                    {
-                        "timestamp": movement.occurred_at,
-                        "label": "Endorse",
-                        "amount": Decimal(valuation["amount"]),
-                    }
-                )
-    for block in rows.values():
-        block.sort(key=lambda row: (row["timestamp"] or end, row["label"], row["amount"]))
-    return rows
+        entity_id = str(row["owner_id"])
+        if entity_id in starting:
+            amounts[entity_id, INVENTORY_BLOCK, STARTING_LABEL, None, ""] += row["remaining"]
+
+    for entry in (
+        _money_entries(company, entities, min(end, now))
+        .filter(occurred_at__gt=start)
+        .select_related("purchase_order")
+    ):
+        entity_id = str(getattr(entry.purchase_order, "buying_entity_id"))
+        label = (
+            "Adjustment"
+            if entry.kind in adjustment_kinds
+            else f"{entry.purchase_order.purchase_order_number}: {entry.get_kind_display()}"
+        )
+        amounts[entity_id, UPCOMING_BLOCK, label, entry.occurred_at, str(entry.pk)] += entry.amount
+
+    for row in month:
+        entity_id = str(row["owner_id"])
+        order_id = row["purchase_order_detail__purchase_order_id"]
+        number = row["purchase_order_detail__purchase_order__purchase_order_number"]
+        timestamp: datetime | None = row["occurred_at"]
+        label = cause(row["cause"]).label
+        if row["cause"] == cause.STARTING_BALANCE:
+            label, timestamp = STARTING_LABEL, None
+        elif row["cause"] in sale_causes:
+            seller_id, channel_id = items.get(row["source_id"], (None, ""))
+            if seller_id is not None and str(seller_id) != entity_id:
+                label, timestamp = "Stock transfer", end
+            else:
+                label, timestamp = f"Sales COGS {channel_id}".rstrip(), None
+        else:
+            if row["cause"] == cause.ADJUSTMENT and row["source_id"] in endorsements:
+                label = "Endorse"
+            elif row["cause"] == cause.GOODS_SETTLEMENT:
+                label = kinds.GOODS_SPREAD.label
+            if number and row["cause"] in (
+                cause.RECEIPT,
+                cause.RECEIPT_CORRECTION,
+                cause.GOODS_SETTLEMENT,
+                cause.FREIGHT_SETTLEMENT,
+            ):
+                label = f"{number}: {label}"
+        source = row["source_id"] if row["cause"] == cause.ADJUSTMENT else ""
+        amounts[entity_id, INVENTORY_BLOCK, label, timestamp, source] += row["remaining"]
+        if order_id is None:
+            continue
+        amounts[entity_id, UPCOMING_BLOCK, label, timestamp, source] -= row["received"]
+
+    # Upcoming never goes below zero per purchase order, so rows add back the change in shortfall.
+    for key, balance in at_end.items():
+        entity_id, _, number = key
+        # No closing figure (before the starting balance, or a future month): nothing to tie to.
+        if stocks[entity_id]["upcoming_inventory"] is None:
+            continue
+        change = _shortfall(balance)
+        if entity_id not in starting:
+            change -= _shortfall(at_start.get(key, Decimal("0")))
+        if change:
+            label = f"{number}: Received before payment"
+            amounts[entity_id, UPCOMING_BLOCK, label, None, ""] += change
+
+    result: dict[str, dict[str, list[StockRow]]] = {
+        str(entity.pk): {INVENTORY_BLOCK: [], UPCOMING_BLOCK: []} for entity in entities
+    }
+    for (entity_id, block, label, timestamp, _), amount in amounts.items():
+        if amount:
+            result[entity_id][block].append(
+                {"timestamp": timestamp, "label": label, "amount": amount}
+            )
+    for blocks in result.values():
+        for rows in blocks.values():
+            rows.sort(key=lambda row: (row["timestamp"] or end, row["label"], row["amount"]))
+    return result
 
 
 def financial_position_stock(
@@ -164,7 +257,6 @@ def financial_position_stock(
     cutoff = min(period_bounds(company, period)[1], now)
     rows = StockValueEntry.objects.filter(company=company, owner__in=entities)
     # owner_period, not occurred_at: rows written after a close move on, so a closed month holds.
-    until_period = rows.filter(owner_period__lte=period)
     starting = Q(cause=StockValueEntry.Cause.STARTING_BALANCE)
     totals = {
         str(row["owner_id"]): row
@@ -174,26 +266,6 @@ def financial_position_stock(
             starting_period=Max("owner_period", filter=starting),
             starting_at=Max("occurred_at", filter=starting),
         )
-        .order_by()
-    }
-    paid = {
-        (str(row["purchase_order__buying_entity_id"]), str(row["purchase_order_id"])): row["total"]
-        for row in PurchaseOrderUpcomingEntry.objects.filter(
-            company=company,
-            purchase_order__company=company,
-            purchase_order__buying_entity__in=entities,
-            occurred_at__lte=cutoff,
-        )
-        .exclude(kind=PurchaseOrderUpcomingEntry.Kind.GOODS_SPREAD)
-        .values("purchase_order__buying_entity_id", "purchase_order_id")
-        .annotate(total=Sum("amount"))
-        .order_by()
-    }
-    received = {
-        (str(row["owner_id"]), str(row["purchase_order_detail__purchase_order_id"])): row["total"]
-        for row in until_period.filter(purchase_order_detail__isnull=False)
-        .values("owner_id", "purchase_order_detail__purchase_order_id")
-        .annotate(total=Sum("received_cost"))
         .order_by()
     }
     # Payments with a finance action are already in the entries; the others are only here.
@@ -218,6 +290,10 @@ def financial_position_stock(
         )
         .order_by()
     }
+    received: set[tuple[str, str]] = set()
+    balances = _order_balances(
+        company, entities, cutoff, rows.filter(owner_period__lte=period), received
+    )
     for entity_id, stock in result.items():
         total = totals.get(entity_id)
         if total and total["starting_at"]:
@@ -227,8 +303,8 @@ def financial_position_stock(
         stock["inventory"] = (total and total["inventory"]) or Decimal("0")
         stock["upcoming_inventory"] = sum(
             (
-                max(Decimal("0"), amount - received.get(key, Decimal("0")))
-                for key, amount in paid.items()
+                max(Decimal("0"), balance)
+                for key, balance in balances.items()
                 if key[0] == entity_id
             ),
             Decimal("0"),
@@ -236,9 +312,11 @@ def financial_position_stock(
         # Per order, so an overpaid order never offsets another order's debt.
         stock["supplier_payable"] = sum(
             (
-                max(Decimal("0"), received[key] - paid.get(key, Decimal("0")) - plain)
-                for key, plain in plain_paid.items()
-                if key[0] == entity_id and key in received
+                max(Decimal("0"), -balance - plain_paid[(owner, order)])
+                for (owner, order, _), balance in balances.items()
+                if owner == entity_id
+                and (owner, order) in plain_paid
+                and (owner, order) in received
             ),
             Decimal("0"),
         )

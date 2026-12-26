@@ -2,8 +2,6 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from django.utils import timezone
-
 from apps.finance.financial_position_sales import financial_position_sales
 from apps.finance.financial_position_selectors import (
     financial_position_adjustments,
@@ -31,7 +29,7 @@ from apps.finance.services.intercompany_service import (
     IntercompanyPosition,
     intercompany_positions,
 )
-from apps.finance.services.period_service import period_bounds, period_for
+from apps.finance.services.period_service import period_bounds
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
 
@@ -75,6 +73,7 @@ def consolidated_position(
         (line["entities"] for line in live_pnl["lines"] if line["key"] == "net_profit"), []
     )
     stocks = financial_position_stock(company, entities, params["period"])
+    stock_rows = financial_position_stock_rows(company, live, params["period"], stocks)
     positions = intercompany_positions(
         company,
         params["period"],
@@ -107,6 +106,7 @@ def consolidated_position(
                 ),
                 "intercompany": positions.get(str(entity.pk), IntercompanyPosition()),
                 "stock": stocks[str(entity.pk)],
+                "stock_rows": stock_rows.get(str(entity.pk)),
             },
         )
         for entity in entities
@@ -407,7 +407,6 @@ def financial_position_report(
         )
     )
     cash, cash_rows = financial_position_cash(company, entity, previous, start, end)
-    current = params["period"] == period_for(company, timezone.now())
     stock = (
         _context["stock"]
         if _context is not None
@@ -421,8 +420,12 @@ def financial_position_report(
         if _context is not None
         else financial_position_adjustments(company, entities, start, end)
     )
-    stock_rows = financial_position_stock_rows(
-        company, entity, start, end, include_receipts=current
+    stock_rows = (
+        _context["stock_rows"]
+        if _context is not None
+        else financial_position_stock_rows(
+            company, entities, params["period"], {str(entity.pk): stock}
+        )[str(entity.pk)]
     )
     position: IntercompanyPosition = (
         _context["intercompany"]
@@ -433,18 +436,6 @@ def financial_position_report(
             {str(entity.pk): balance_baseline.period if balance_baseline else ""},
         )[str(entity.pk)]
     )
-    for amount in (position.payable, -position.receivable):
-        if amount:
-            stock_rows["Inventory"].append(
-                {"timestamp": end, "label": "Stock transfer", "amount": amount}
-            )
-    for block, stock_block_rows in stock_rows.items():
-        stock_block_rows.extend(
-            {"timestamp": row["timestamp"], "label": row["label"], "amount": row["amount"]}
-            for row in adjustments
-            if row["block"] == block
-        )
-        stock_block_rows.sort(key=lambda row: (row["timestamp"] or end, row["label"]))
     adjustment = sum((row["amount"] for row in adjustments), Decimal("0"))
     net_profit = (
         Decimal(_context["net_profit"])

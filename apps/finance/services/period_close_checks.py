@@ -18,9 +18,9 @@ from apps.finance.selectors import _money_sum, _signed
 from apps.finance.services.openings_service import require_openings
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.finance.services.shopee_saldo_upload_service import saldo_prefills
-from apps.inventory.models import StockMovement
+from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
 from apps.marketplace.models import BusinessEntity, MarketplaceConnection
-from apps.sales.models import SalesOrder
+from apps.sales.models import SalesOrder, SalesOrderItem
 from core.models import Company
 
 
@@ -200,9 +200,7 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
             Q(status=AccountsReceivable.SettlementStatus.PENDING)
             | Q(settlement_date__gt=cutoff.date())
         )
-        .filter(
-            Q(sales_order__cancelled_date__isnull=True) | Q(sales_order__cancelled_date__gt=cutoff)
-        )
+        .filter(_order_not_cancelled_by(cutoff))
         .select_related("sales_order__sales_channel__shopee_shop")
         .prefetch_related("sales_order__items__product_variant__product")
     )
@@ -212,15 +210,9 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
             continue
         if order.sales_channel.shopee_shop is not None:
             continue
-        warnings.append(
-            {
-                "code": "stale_receivable",
-                "order": str(order.pk),
-                "order_number": order.marketplace_order_number or order.order_number,
-                "confirmed_at": order.confirmed_date.isoformat(),
-                "products": [item.product_variant.product.name for item in order.items.all()],
-            }
-        )
+        products = [item.product_variant.product.name for item in order.items.all()]
+        warnings.append(_order_warning("stale_receivable", order, order.confirmed_date, products))
+    warnings.extend(_stock_received_after_sale(company, entity, start, cutoff))
     running = dict(prior)
     for row in sorted(rows, key=lambda item: (item.occurred_at, item.cdate, item.pk)):
         account_id = str(row.cash_account.pk)
@@ -244,3 +236,72 @@ def check_period_close(company: Company, entity: BusinessEntity, period: str) ->
             )
         running[account_id] = after
     return {"blockers": blockers, "warnings": warnings, "accounts": accounts, "empty": empty}
+
+
+def _order_not_cancelled_by(cutoff: datetime) -> Q:
+    return Q(sales_order__cancelled_date__isnull=True) | Q(sales_order__cancelled_date__gt=cutoff)
+
+
+def _order_warning(
+    code: str, order: SalesOrder, confirmed_at: datetime, products: list[str]
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "order": str(order.pk),
+        "order_number": order.marketplace_order_number or order.order_number,
+        "confirmed_at": confirmed_at.isoformat(),
+        "products": products,
+    }
+
+
+def _stock_received_after_sale(
+    company: Company, entity: BusinessEntity, start: datetime, cutoff: datetime
+) -> list[dict[str, Any]]:
+    """Orders of the month that used a layer received after the sale's date."""
+    items = list(
+        SalesOrderItem.objects.filter(
+            company=company,
+            business_entity=entity,
+            sales_order__confirmed_date__gt=start,
+            sales_order__confirmed_date__lte=cutoff,
+        )
+        .filter(_order_not_cancelled_by(cutoff))
+        .select_related("sales_order", "product_variant__product")
+        .order_by("sales_order__confirmed_date", "sales_order_id", "pk")
+    )
+    # The sale rows, not the COGS details: a later cancel or return deletes those.
+    used = list(
+        StockValueEntry.objects.filter(
+            company=company,
+            cause=StockValueEntry.Cause.SALE,
+            source_id__in=[str(item.pk) for item in items],
+        ).values_list("source_id", "layer_id")
+    )
+    received = {
+        str(layer_id): day
+        for layer_id, day in ProductCogs.objects.filter(
+            company=company, pk__in={layer_id for _, layer_id in used}
+        ).values_list("pk", "transaction_date")
+    }
+    layers: dict[str, list[str]] = {}
+    for item_id, layer_id in used:
+        layers.setdefault(item_id, []).append(layer_id)
+    found: dict[str, dict[str, Any]] = {}
+    for item in items:
+        order = item.sales_order
+        if order.confirmed_date is None:
+            continue
+        sold_on = order.confirmed_date.astimezone(COMPANY_TZ).date()
+        if not any(
+            layer_id in received and received[layer_id] > sold_on
+            for layer_id in layers.get(str(item.pk), [])
+        ):
+            continue
+        warning = found.setdefault(
+            str(order.pk),
+            _order_warning("stock_received_after_sale", order, order.confirmed_date, []),
+        )
+        name = item.product_variant.product.name
+        if name not in warning["products"]:
+            warning["products"].append(name)
+    return list(found.values())
