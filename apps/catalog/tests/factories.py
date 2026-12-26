@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 import factory
 
 from apps.catalog.models import (
@@ -9,8 +12,10 @@ from apps.catalog.models import (
     ProductVariantMarketplace,
 )
 from apps.catalog.services.product_service import ProductService
+from apps.finance.services.period_service import lock_company_entities
 from apps.marketplace.models import BusinessEntity
 from core.factories import CompanyFactory
+from core.models import Company
 
 
 class CategoryFactory(factory.django.DjangoModelFactory):
@@ -88,3 +93,25 @@ def create_mirror_of(product: Product, entity: BusinessEntity) -> Product:
     return ProductService().create_mirror(
         str(product.id), entity.id, str(getattr(product, "company_id"))
     )
+
+
+def move_product(product: Product, entity_id: object) -> None:
+    """The entity change the product form makes; on an entity with a mirror it swaps."""
+    ProductService().update_product(
+        str(product.pk), str(getattr(product, "company_id")), {"business_entity_id": entity_id}
+    )
+
+
+def before_entity_lock(action: Callable[[], object]) -> Callable[..., list[Any]]:
+    """A side_effect for a patched `lock_company_entities`: runs `action` once, as a change
+    that lands while the caller waits for the lock."""
+    done = False
+
+    def lock(company: Company, *entity_ids: Any) -> list[Any]:
+        nonlocal done
+        if not done:
+            done = True  # first: the action may take this lock too
+            action()
+        return lock_company_entities(company, *entity_ids)
+
+    return lock
