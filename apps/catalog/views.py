@@ -542,7 +542,12 @@ class ProductVariantStockViewSet(viewsets.ReadOnlyModelViewSet):
             return ProductVariant.objects.none()
         qs = (
             ProductVariant.objects.filter(is_active=True, company=self.request.user.profile.company)
-            .select_related("product", "product__category", "mirror_of")
+            .select_related(
+                "product",
+                "product__category",
+                "product__mirror_of__business_entity",
+                "mirror_of",
+            )
             .prefetch_related("product__product_suppliers", "product__photos")
         )
         search = self.request.query_params.get("search")

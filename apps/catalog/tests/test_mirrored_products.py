@@ -509,6 +509,21 @@ class MirrorStockReadTest(MirroredProductTestCase):
                 self.assertEqual(stock[str(self.copy.id)], (10, 7))
                 self.assertEqual(stock[str(self.variant.id)], (10, 7))
 
+    def test_stock_list_says_which_rows_belong_to_a_mirror(self) -> None:
+        data = self.client.get("/product-variants/").data
+        rows = data["results"] if isinstance(data, dict) else data
+        links = {row["id"]: row["mirror_of"] for row in rows}
+
+        self.assertEqual(
+            links[str(self.copy.id)],
+            {
+                "id": str(self.product.id),
+                "business_entity": str(self.owner.id),
+                "business_entity_name": self.owner.name,
+            },
+        )
+        self.assertIsNone(links[str(self.variant.id)])
+
     def test_valuation_is_the_same_before_and_after_mirroring(self) -> None:
         ProductCogsFactory(
             company=self.company, product_variant=self.variant, warehouse=self.warehouse
@@ -744,11 +759,11 @@ class MirrorEntityRulesTest(MirroredProductTestCase):
 
 
 class MirrorStockListQueryTest(MirroredProductTestCase):
-    def _list(self) -> tuple[int, int]:
+    def _list(self) -> tuple[int, int, int]:
         with CaptureQueriesContext(connection) as queries:
             data = self.client.get("/product-variants/", {"warehouse": str(self.warehouse.id)}).data
         rows = data["results"] if isinstance(data, dict) else data
-        return len(rows), len(queries)
+        return len(rows), sum(row["mirror_of"] is not None for row in rows), len(queries)
 
     def test_stock_list_of_mirror_rows_takes_no_more_queries_than_ordinary_rows(self) -> None:
         for variant in [self.variant, *ProductVariantFactory.create_batch(2, product=self.product)]:
@@ -760,5 +775,5 @@ class MirrorStockListQueryTest(MirroredProductTestCase):
         # Leaves only the mirror's rows in the list.
         ProductVariant.objects.filter(product=self.product).update(is_active=False)
 
-        self.assertEqual(ordinary[0], 3)
-        self.assertEqual(self._list(), ordinary)
+        self.assertEqual(ordinary[:2], (3, 0))
+        self.assertEqual(self._list(), (3, 3, ordinary[2]))
