@@ -29,6 +29,7 @@ from django_ulid.models import ULIDField
 logger = logging.getLogger(__name__)
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import refuse_mirror_variants
 from apps.finance.models import PeriodClose
 from apps.finance.services.period_service import (
     COMPANY_TZ,
@@ -682,9 +683,11 @@ class InventoryService:
     @staticmethod
     def with_stock_cost(variants: QuerySet[ProductVariant]) -> QuerySet[ProductVariant]:
         """Annotate what stock_cost() needs, so a list of variants costs one query."""
+        # A mirror variant holds no stock of its own: read its source's.
+        stock_pk = Coalesce(OuterRef("mirror_of_id"), OuterRef("pk"), output_field=ULIDField())
         layers = (
             ProductCogs.objects.filter(
-                product_variant_id=OuterRef("pk"),
+                product_variant_id=stock_pk,
                 company_id=OuterRef("company_id"),
                 warehouse__company_id=OuterRef("company_id"),
                 is_active=True,
@@ -694,7 +697,7 @@ class InventoryService:
             .values("product_variant_id")
         )
         stocks = (
-            ProductVariantWarehouse.objects.filter(product_variant_id=OuterRef("pk"))
+            ProductVariantWarehouse.objects.filter(product_variant_id=stock_pk)
             .order_by()
             .values("product_variant_id")
         )
@@ -721,7 +724,8 @@ class InventoryService:
             unit = (total / layer_qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             return unit, total
         stock_qty: int = getattr(variant, "stock_qty") or 0
-        return variant.current_cogs, variant.current_cogs * stock_qty
+        current_cogs = variant.stock_variant.current_cogs
+        return current_cogs, current_cogs * stock_qty
 
     def _create_missing_stock_records(
         self, updates: list[dict], *, company_id: str, warehouse_id: str
@@ -784,6 +788,7 @@ class InventoryService:
         ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
+        refuse_mirror_variants(company_id, [v for v in variant_ids if v])
         now = timezone.now()
         today = timezone.localdate(now, timezone=COMPANY_TZ)
         moments = [action_time(u.get("occurred_at"), now) for u in updates]
@@ -1889,6 +1894,9 @@ class InventoryService:
         variant_map, ambiguous = variants_by_sku(
             company_id, skus, business_entity_id=business_entity_id, active_only=True
         )
+        # A mirror holds no stock: its codes are reported, and no stock row is made.
+        mirrored = {sku for sku, v in variant_map.items() if getattr(v, "mirror_of_id")}
+        variant_map = {sku: v for sku, v in variant_map.items() if sku not in mirrored}
 
         variant_ids = [v.id for v in variant_map.values()]
         pvws_qs = ProductVariantWarehouse.objects.select_for_update().filter(
@@ -1921,6 +1929,8 @@ class InventoryService:
                     entry["reason"] = (
                         f"SKU code is in {MORE_THAN_ONE_ENTITY}; choose a sales channel"
                     )
+                elif sku in mirrored:
+                    entry["reason"] = "SKU code belongs to a mirrored product, which holds no stock"
                 not_found.append(entry)
                 continue
 

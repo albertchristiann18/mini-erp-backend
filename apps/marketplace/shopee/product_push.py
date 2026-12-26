@@ -39,7 +39,7 @@ class ShopeeProductPushService:
                 product_variant__product=product,
                 marketplace=marketplace,
                 is_active=True,
-            ).select_related("product_variant")
+            ).select_related("product_variant__mirror_of")
         )
         if not listings:
             return {
@@ -102,7 +102,7 @@ class ShopeeProductPushService:
                     **base_payload,
                     "has_model": False,
                     "original_price": round_money_to_int(listing.selling_price),
-                    "normal_stock": max(variant.total_available_qty, 0),
+                    "normal_stock": max(variant.stock_variant.total_available_qty, 0),
                 }
                 resp = client.add_item(payload)
                 item_id: int = resp["item_id"]
@@ -173,7 +173,9 @@ class ShopeeProductPushService:
                             "tier_index": tier_index,
                             "model_sku": listing.product_variant.sku_variant_code,
                             "original_price": round_money_to_int(listing.selling_price),
-                            "normal_stock": max(listing.product_variant.total_available_qty, 0),
+                            "normal_stock": max(
+                                listing.product_variant.stock_variant.total_available_qty, 0
+                            ),
                         }
                     )
 

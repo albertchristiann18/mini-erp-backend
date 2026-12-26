@@ -1,9 +1,10 @@
 import logging
-from collections import Counter
-from collections.abc import Iterator
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -156,7 +157,195 @@ def _check_codes_free(
         raise SkuClashError(f"SKU code '{taken}' is already used in this business entity")
 
 
+class MirrorRefusedError(ValueError):
+    """A rule of mirrored products refuses the change; `field` names the input at fault."""
+
+    def __init__(self, message: str, field: str = "error") -> None:
+        super().__init__(message)
+        self.field = field
+
+
+_SIZE_FIELDS = ("variant_options", "dim1_key", "dim2_key", "dim1_options", "dim2_options")
+_FOLLOWS_SOURCE = "Sizes and colours follow the source product"
+
+
+def _refuse_mirror_size_change(product: Product, changes: dict[str, Any]) -> None:
+    for name in _SIZE_FIELDS:
+        if name in changes and (changes[name] or None) != (getattr(product, name) or None):
+            raise MirrorRefusedError(_FOLLOWS_SOURCE)
+
+
+def _check_mirror_codes_free(new: list[ProductVariant]) -> None:
+    """Refuse a (business entity, code) pair wanted twice or already held by a variant."""
+    wanted = Counter(
+        (str(getattr(v.product, "business_entity_id")), v.sku_variant_code) for v in new
+    )
+    taken = next((code for (_, code), count in wanted.items() if count > 1), None)
+    if taken is None:
+        held = ProductVariant.objects.filter(
+            business_entity_id__in={entity for entity, _ in wanted},
+            sku_variant_code__in={code for _, code in wanted},
+        ).values_list("business_entity_id", "sku_variant_code")
+        taken = next((code for entity, code in held if (str(entity), code) in wanted), None)
+    if taken is not None:
+        raise SkuClashError(f"SKU code '{taken}' is already used in this business entity")
+
+
+def sync_mirror_variants(sources: Iterable[Product]) -> list[ProductVariant]:
+    """Give every mirror its source's sizes and colours; returns the variants created.
+    The caller holds the source products' row locks."""
+    by_id = {str(source.pk): source for source in sources}
+    mirrors = list(
+        Product.objects.select_for_update().filter(mirror_of__in=list(by_id)).order_by("pk")
+    )
+    if not mirrors:
+        return []
+    # Re-read: the database may have filled codes the source rows were saved without.
+    source_variants: defaultdict[str, list[ProductVariant]] = defaultdict(list)
+    for original in ProductVariant.objects.filter(product__in=list(by_id)).order_by("pk"):
+        source_variants[str(getattr(original, "product_id"))].append(original)
+    existing = {
+        (getattr(v, "product_id"), getattr(v, "mirror_of_id")): v
+        for v in ProductVariant.objects.filter(product__in=mirrors, mirror_of__isnull=False)
+    }
+    now = timezone.now()
+    created: list[ProductVariant] = []
+    changed: list[ProductVariant] = []
+    for mirror in mirrors:
+        source_id = str(getattr(mirror, "mirror_of_id"))
+        source = by_id[source_id]
+        for original in source_variants[source_id]:
+            variant = existing.get((mirror.pk, original.pk))
+            if variant is None:
+                created.append(
+                    ProductVariant(
+                        product=mirror,
+                        company_id=getattr(source, "company_id"),
+                        mirror_of=original,
+                        name=original.name,
+                        variant_values=original.variant_values,
+                        sku_variant_code=original.sku_variant_code,
+                        base_price=original.base_price,
+                        is_active=original.is_active,
+                    )
+                )
+            elif (variant.name, variant.variant_values, variant.is_active) != (
+                original.name,
+                original.variant_values,
+                original.is_active,
+            ):
+                variant.name = original.name
+                variant.variant_values = original.variant_values
+                variant.is_active = original.is_active
+                variant.udate = now  # bulk_update skips auto_now
+                changed.append(variant)
+        for name in _SIZE_FIELDS:
+            setattr(mirror, name, getattr(source, name))
+        mirror.udate = now
+    if created:
+        _check_mirror_codes_free(created)
+    Product.objects.bulk_update(mirrors, [*_SIZE_FIELDS, "udate"])
+    ProductVariant.objects.bulk_create(created)
+    ProductVariant.objects.bulk_update(changed, ["name", "variant_values", "is_active", "udate"])
+    return created
+
+
+def _copy_file(source: FieldFile, target: FieldFile) -> bool:
+    """A real copy, for files that are deleted along with the row that replaces them.
+    False when the source file is missing from storage."""
+    try:
+        content = source.open("rb")
+    except FileNotFoundError:
+        return False
+    with content:
+        target.save(f"{uuid4().hex}{Path(source.name or '').suffix}", content, save=False)
+    return True
+
+
 class ProductService:
+    @_sku_clash_as_error()
+    @transaction.atomic
+    def create_mirror(self, source_id: str, business_entity_id: str, company_id: str) -> Product:
+        """Create another business entity's mirrored copy of a product."""
+        source = Product.objects.select_for_update().get(id=source_id, company_id=company_id)
+        entity_id = getattr(source, "business_entity_id")
+        if entity_id is None:
+            raise MirrorRefusedError("Give the product a business entity before mirroring it")
+        if getattr(source, "mirror_of_id") is not None:
+            raise MirrorRefusedError("A mirrored product cannot be mirrored")
+        if business_entity_id == entity_id:
+            raise MirrorRefusedError("The product already belongs to this business entity")
+        if source.mirrors.filter(business_entity_id=business_entity_id).exists():
+            raise MirrorRefusedError("This business entity already has a mirror of the product")
+        _check_codes_free(
+            Product.objects.all(), "sku_code", [source.sku_code], company_id, business_entity_id
+        )
+
+        mirror = Product.objects.create(
+            mirror_of=source,
+            business_entity_id=business_entity_id,
+            company_id=company_id,
+            category_id=getattr(source, "category_id"),
+            name=source.name,
+            description=source.description,
+            sku_code=source.sku_code,
+            specifications=source.specifications,
+            shipping_config=source.shipping_config,
+            product_photo=source.product_photo.name,
+            weight=source.weight,
+            length=source.length,
+            width=source.width,
+            height=source.height,
+            **{name: getattr(source, name) for name in _SIZE_FIELDS},
+        )
+        variants = sync_mirror_variants([source])
+        # sync covers every mirror of the source; older mirrors have all variants already
+        copied = []
+        for variant in variants:
+            copied_from = cast(ProductVariant, variant.mirror_of)
+            if not copied_from.photo:
+                continue
+            if _copy_file(copied_from.photo, variant.photo):
+                copied.append(variant)
+            else:
+                logger.warning(
+                    "Mirror made without a missing photo: variant %s of product %s",
+                    copied_from.pk,
+                    source.pk,
+                )
+        ProductVariant.objects.bulk_update(copied, ["photo"])
+
+        dimension_images = []
+        for original in source.dimension_images.filter(company_id=company_id):
+            image = ProductDimensionImage(
+                product=mirror,
+                company_id=company_id,
+                dim_key=original.dim_key,
+                dim_value=original.dim_value,
+            )
+            if original.photo and not _copy_file(original.photo, image.photo):
+                logger.warning(
+                    "Mirror made without a missing photo: dimension image %s of product %s",
+                    original.pk,
+                    source.pk,
+                )
+            dimension_images.append(image)
+        ProductDimensionImage.objects.bulk_create(dimension_images)
+        # Gallery files are shared: nothing deletes them.
+        ProductPhoto.objects.bulk_create(
+            [
+                ProductPhoto(
+                    product=mirror,
+                    company_id=company_id,
+                    image=photo.image.name,
+                    order=photo.order,
+                    is_primary=photo.is_primary,
+                )
+                for photo in source.photos.filter(company_id=company_id)
+            ]
+        )
+        return mirror
+
     @transaction.atomic
     def delete_photo(self, product: Product, photo: ProductPhoto) -> None:
         photo.delete()
@@ -308,8 +497,6 @@ class ProductService:
         variants: list[dict],
     ) -> dict[str, Any]:
         product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
-        product.variant_options = variant_options
-        product.save(update_fields=["variant_options", "udate"])
 
         typed = [v for v in variants if v.get("sku_variant_code")]
         _check_codes_free(
@@ -321,6 +508,10 @@ class ProductService:
             company_id,
             getattr(product, "business_entity_id"),
         )
+        if getattr(product, "mirror_of_id") is not None:
+            return self._save_mirror_variants(product, variant_options, variants)
+        product.variant_options = variant_options
+        product.save(update_fields=["variant_options", "udate"])
 
         incoming_ids: set[str] = set()
         created_count = 0
@@ -391,12 +582,47 @@ class ProductService:
             else:
                 kept_with_stock.append(str(v.id))
 
+        sync_mirror_variants([product])
+
         return {
             "product_id": str(product.id),
             "created": created_count,
             "updated": updated_count,
             "deactivated": deactivated,
             "kept_with_stock": kept_with_stock,
+        }
+
+    def _save_mirror_variants(
+        self, product: Product, variant_options: dict[str, list[str]], variants: list[dict]
+    ) -> dict[str, Any]:
+        """A mirror's variants take a new price or SKU code and nothing else."""
+        # A list (catalog import, Shopee push) cannot be sent here; nothing writes it below.
+        if not (isinstance(product.variant_options, list) and product.variant_options):
+            _refuse_mirror_size_change(product, {"variant_options": variant_options})
+        current = {str(v.id): v for v in product.variants.select_for_update()}
+        submitted = {(data.get("id") or "").strip(): data for data in variants}
+        active_ids = {key for key, v in current.items() if v.is_active}
+        if not active_ids <= submitted.keys() <= current.keys() or any(
+            data.get("variant_values", {}) != current[key].variant_values
+            for key, data in submitted.items()
+        ):
+            raise MirrorRefusedError(_FOLLOWS_SOURCE)
+
+        now = timezone.now()
+        for key, data in submitted.items():
+            variant = current[key]
+            variant.base_price = data.get("base_price", 0)
+            variant.sku_variant_code = data.get("sku_variant_code") or variant.sku_variant_code
+            variant.udate = now  # bulk_update skips auto_now
+        ProductVariant.objects.bulk_update(
+            [current[key] for key in submitted], ["base_price", "sku_variant_code", "udate"]
+        )
+        return {
+            "product_id": str(product.id),
+            "created": 0,
+            "updated": len(submitted),
+            "deactivated": [],
+            "kept_with_stock": [],
         }
 
     def _trigger_shopee_product_update(self, product_id: str) -> None:
@@ -441,9 +667,14 @@ class ProductService:
             )
         else:
             product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
+        is_mirror = getattr(product, "mirror_of_id") is not None
+        if is_mirror:
+            _refuse_mirror_size_change(product, fields)
         for name, value in fields.items():
             setattr(product, name, value)
         product.save()
+        if not is_mirror and fields.keys() & set(_SIZE_FIELDS):
+            sync_mirror_variants([product])
         return product
 
     @_sku_clash_as_error()
@@ -466,6 +697,21 @@ class ProductService:
         old_entity_id = getattr(product, "business_entity_id")
         new_entity_id = business_entity.id if business_entity else None
         if new_entity_id != old_entity_id:
+            if getattr(product, "mirror_of_id") is not None:
+                raise MirrorRefusedError(
+                    "A mirrored product's business entity cannot be changed", "business_entity"
+                )
+            clashing_mirrors = (
+                product.mirrors.all()
+                if business_entity is None
+                else product.mirrors.filter(business_entity=business_entity)
+            )
+            if clashing_mirrors.exists():
+                raise MirrorRefusedError(
+                    "Cannot clear the business entity of a mirrored product, "
+                    "or move it to an entity that mirrors it",
+                    "business_entity",
+                )
             if business_entity is None and self._has_stock_or_open_orders(product):
                 raise EntityClearRefusedError(
                     "Cannot clear the business entity while the product has stock "

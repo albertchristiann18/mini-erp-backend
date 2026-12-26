@@ -10,6 +10,7 @@ from django.utils import timezone
 from django_ulid.models import ULIDField
 
 from apps.catalog.models import ProductVariant
+from apps.catalog.selectors import check_purchase_variants
 from apps.finance.models import PaymentRecord, PurchaseOrderFinanceAction
 from apps.finance.services.period_service import (
     COMPANY_TZ,
@@ -175,6 +176,11 @@ class PurchaseOrderService:
             raise ValidationError({"warehouse_id": "Warehouse does not belong to this company."})
         self._validate_order_variants(company, details_data)
         buying_entity = self.resolve_buying_entity(company, data.pop("buying_entity_id", None))
+        check_purchase_variants(
+            company.pk,
+            [d["product_variant_id"] for d in details_data if d.get("product_variant_id")],
+            buying_entity.pk if buying_entity else None,
+        )
 
         data.setdefault("status", PurchaseOrder.POStatus.DRAFT)
         po = PurchaseOrder.objects.create(
@@ -680,6 +686,10 @@ class PurchaseOrderService:
                     )
 
         existing_details_map = {str(d.id): d for d in po.order_details.all()}
+        old_buyer_id = getattr(po, "buying_entity_id")
+        old_line_variants = {
+            key: getattr(d, "product_variant_id") for key, d in existing_details_map.items()
+        }
         if old_status != PurchaseOrder.POStatus.DRAFT:
             for item in order_details:
                 detail = existing_details_map.get(str(item.get("id")))
@@ -1004,6 +1014,21 @@ class PurchaseOrderService:
 
         self._recalculate_forecast_cbm(po)
         self._recalculate_po_totals(po)
+
+        # Lines already on the order keep working; new, changed or re-bought ones are checked.
+        buyer_id = getattr(po, "buying_entity_id")
+        check_purchase_variants(
+            getattr(po, "company_id"),
+            [
+                variant_id
+                for detail_id, variant_id in PurchaseOrderDetail.objects.filter(
+                    purchase_order=po, product_variant__isnull=False
+                ).values_list("id", "product_variant_id")
+                if str(buyer_id) != str(old_buyer_id)
+                or str(old_line_variants.get(str(detail_id))) != str(variant_id)
+            ],
+            buyer_id,
+        )
 
         return po
 
