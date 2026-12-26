@@ -788,13 +788,14 @@ class InventoryService:
         ):
             raise ValidationError("All items in a batch adjustment must target the same warehouse.")
         variant_ids = [u.get("variant_id") for u in updates]
-        refuse_mirror_variants(company_id, [v for v in variant_ids if v])
         now = timezone.now()
         today = timezone.localdate(now, timezone=COMPANY_TZ)
         moments = [action_time(u.get("occurred_at"), now) for u in updates]
         company = Company.objects.get(pk=company_id)
         # Before any stock lock: sales lock entities, then stock.
         entity_ids = {str(pk) for pk in lock_company_entities(company)}
+        # After the lock: a role swap holds it while turning a source into a mirror.
+        refuse_mirror_variants(company_id, [v for v in variant_ids if v])
 
         if costed:
             self._create_missing_stock_records(
@@ -1891,6 +1892,8 @@ class InventoryService:
             }
 
         skus = [r["sku"] for r in rows]
+        # Before the mirror state is read: a role swap holds this lock while moving the stock.
+        lock_company_entities(Company.objects.get(pk=company_id))
         variant_map, ambiguous = variants_by_sku(
             company_id, skus, business_entity_id=business_entity_id, active_only=True
         )
