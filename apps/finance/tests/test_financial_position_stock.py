@@ -3,11 +3,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.db import connection
+from django.db.models import F
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.finance.financial_position_report import financial_position_report
 from apps.finance.financial_position_stock import (
     financial_position_stock,
     financial_position_stock_rows,
@@ -18,6 +20,11 @@ from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
 from apps.finance.tests.test_financial_position import UpcomingFactory
 from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
 from apps.inventory.services.inventory_service import InventoryService
+from apps.inventory.services.stock_value_service import (
+    LayerValue,
+    stock_change,
+    write_stock_values,
+)
 from apps.inventory.tests.factories import (
     ProductCogsFactory,
     StockMovementFactory,
@@ -31,10 +38,23 @@ from apps.inventory.tests.test_stock_value import (
 )
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrder
-from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, PurchaseOrderFactory
-from apps.sales.services.sales_service import SalesOrderService
-from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
+from apps.purchasing.services.po_import_service import PurchaseOrderImportService
+from apps.purchasing.tests.factories import (
+    PurchaseOrderDetailFactory,
+    PurchaseOrderFactory,
+    SupplierFactory,
+)
+from apps.sales.models import SalesReturn
+from apps.sales.services.sales_service import SalesOrderService, SalesReturnService
+from apps.sales.tests.factories import (
+    SalesOrderFactory,
+    SalesOrderItemFactory,
+    SalesReturnFactory,
+    SalesReturnItemFactory,
+)
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
+from core.models import generate_ulid
+from core.parsers.import_purchase_orders_parser import ParsedPoSheet, PoLineRow
 
 
 class FinancialPositionStockTest(TestCase):
@@ -60,20 +80,18 @@ class FinancialPositionStockTest(TestCase):
             kind=PurchaseOrderUpcomingEntry.Kind.GOODS_PAYMENT,
             amount=Decimal("500"),
         )
-        ProductCogsFactory(
-            company=company,
-            buying_entity=entity,
+        current = period_for(company, now)
+        StockValueEntryFactory(
+            owner=entity,
             purchase_order_detail=detail,
-            original_cost=Decimal("30"),
-            transaction_date=date.today(),
+            cause=StockValueEntry.Cause.RECEIPT,
+            remaining_cost=Decimal("30"),
+            received_cost=Decimal("30"),
+            occurred_at=now,
+            owner_period=current,
         )
-        rows = financial_position_stock_rows(
-            company,
-            entity,
-            now - timedelta(days=1),
-            timezone.now() + timedelta(seconds=1),
-            include_receipts=True,
-        )
+        stocks = financial_position_stock(company, [entity], current)
+        rows = financial_position_stock_rows(company, [entity], current, stocks)[str(entity.pk)]
         self.assertCountEqual(
             [row["amount"] for row in rows["Upcoming Inventory"]], [Decimal("100"), Decimal("-30")]
         )
@@ -88,19 +106,25 @@ class FinancialPositionStockTest(TestCase):
             occurred_at=datetime(2026, 9, 10, tzinfo=UTC),
             valuation_by_entity=[{"entity_id": str(entity.id), "amount": "-12.50"}],
         )
-        StockMovement.objects.filter(pk=movement.pk).update(cdate=datetime(2026, 8, 10, tzinfo=UTC))
-        august, september, october = (datetime(2026, month, 1, tzinfo=UTC) for month in (8, 9, 10))
-        rows = financial_position_stock_rows(
-            company, entity, september, october, include_receipts=True
+        StockValueEntryFactory(
+            owner=entity,
+            source_id=str(movement.pk),
+            cause=StockValueEntry.Cause.ADJUSTMENT,
+            remaining_cost=Decimal("-12.50"),
+            received_cost=Decimal("0"),
+            occurred_at=movement.occurred_at,
+            owner_period="2026-09",
         )
+
+        def inventory_rows(period: str) -> list[tuple[str, datetime | None]]:
+            stocks = financial_position_stock(company, [entity], period)
+            rows = financial_position_stock_rows(company, [entity], period, stocks)
+            return [(row["label"], row["timestamp"]) for row in rows[str(entity.pk)]["Inventory"]]
+
         self.assertEqual(
-            [(row["label"], row["timestamp"]) for row in rows["Inventory"]],
-            [("Endorse", datetime(2026, 9, 10, tzinfo=UTC))],
+            inventory_rows("2026-09"), [("Endorse", datetime(2026, 9, 10, tzinfo=UTC))]
         )
-        rows = financial_position_stock_rows(
-            company, entity, august, september, include_receipts=True
-        )
-        self.assertEqual(rows["Inventory"], [])
+        self.assertEqual(inventory_rows("2026-08"), [])
 
     def test_owned_stock_uses_exact_and_legacy_costs(self):
         company = CompanyFactory()
@@ -201,6 +225,8 @@ class MonthEndStockTestCase(StockValueTestCase):
             ordered_qty=detail_qty,
             received_qty=detail_qty,
         )
+        # A database trigger sets the order number on insert.
+        po.refresh_from_db()
         return po
 
     def receive(self, po: Any, day: date, qty: int, previous: int = 0) -> None:
@@ -230,12 +256,12 @@ class MonthEndStockTestCase(StockValueTestCase):
             amount=Decimal(amount),
         )
 
-    def sell(self, qty: int, occurred_at: datetime) -> Any:
+    def sell(self, qty: int, occurred_at: datetime, seller: Any = None) -> Any:
         order = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
         SalesOrderItemFactory(
             sales_order=order,
             product_variant=self.variant,
-            business_entity=self.entity,
+            business_entity=seller or self.entity,
             quantity=qty,
         )
         SalesOrderService().confirm_order(order, occurred_at)
@@ -277,6 +303,62 @@ class MonthEndStockTestCase(StockValueTestCase):
         PeriodCloseFactory(company=self.company, business_entity=self.entity, period=period)
         return CashAccountFactory(company=self.company, business_entity=self.entity)
 
+    def return_one(self, order: Any, occurred_at: datetime) -> None:
+        sales_return = SalesReturnFactory(
+            sales_order=order, status=SalesReturn.ReturnStatus.APPROVED
+        )
+        SalesReturnItemFactory(sales_return=sales_return, sales_order_item=order.items.get())
+        SalesReturnService().receive_return(sales_return, occurred_at)
+
+    def settle_freight(self, po: Any, amount: str, occurred_at: datetime) -> None:
+        InventoryService().update_cogs_on_po(
+            po,
+            PurchaseOrder.POStatus.COMPLETED,
+            [],
+            freight_bill=Decimal(amount),
+            value_fee_bills=(Decimal("0"), Decimal("0")),
+            closing_at=occurred_at,
+        )
+
+    def blocks(self, period: str, scope: str = "") -> dict[str, list[tuple[str, Decimal]]]:
+        """(label, amount) rows of the two stock ledger blocks."""
+        return {
+            block["block"]: [
+                (row["label"], Decimal(row["amount"])) for row in block["in"] + block["out"]
+            ]
+            for block in self.position(period, scope)["ledger_blocks"]
+            if block["block"] in ("Inventory", "Upcoming Inventory")
+        }
+
+    def assert_blocks_tie(
+        self, period: str, entity: Any = None, scope: str = "", starting_month: bool = False
+    ) -> None:
+        """Last month's line + the rows = this month's line, on the exact report."""
+        previous = period_for(self.company, period_bounds(self.company, period)[0])
+        scope = scope or f"entity:{(entity or self.entity).pk}"
+        before, after = (
+            financial_position_report(self.company, {"scope": scope, "period": month}, exact=True)
+            for month in (previous, period)
+        )
+        for key, title in (
+            ("inventory", "Inventory"),
+            ("upcoming_inventory", "Upcoming Inventory"),
+        ):
+            opening, closing = (
+                next(line["amount"] for line in report["assets"] if line["key"] == key)
+                for report in (before, after)
+            )
+            block = next(row for row in after["ledger_blocks"] if row["block"] == title)
+            total = sum(
+                (Decimal(row["amount"]) for row in block["in"] + block["out"]), Decimal("0")
+            )
+            if starting_month:
+                self.assertIsNone(opening, (period, title))
+                opening = "0"
+            else:
+                self.assertIsNotNone(opening, (period, title))
+            self.assertEqual(Decimal(opening) + total, Decimal(closing), (period, title))
+
 
 class MonthEndStockAPITest(MonthEndStockTestCase):
     def test_past_month_stock_is_unchanged_by_later_sales_corrections_and_settlements(
@@ -304,6 +386,9 @@ class MonthEndStockAPITest(MonthEndStockTestCase):
         )
 
         self.assertEqual(self.figures("2026-03")[:2], ("800", "700"))
+        self.assert_blocks_tie("2026-03")
+        self.assert_blocks_tie("2026-04")
+        self.assert_blocks_tie(period_for(self.company, timezone.now()))
         causes = set(StockValueEntry.objects.values_list("cause", flat=True))
         self.assertLessEqual(
             {
@@ -359,6 +444,7 @@ class MonthEndStockAPITest(MonthEndStockTestCase):
             self.figures(period_for(self.company, timezone.now()))[:2],
             (rounded(live), rounded(max(Decimal("0"), Decimal("1500") - received))),
         )
+        self.assert_blocks_tie(period_for(self.company, timezone.now()))
 
     def test_stock_counts_in_its_owner_period_not_the_month_it_occurred(self) -> None:
         po = self.order()
@@ -409,6 +495,7 @@ class MonthEndStockAPITest(MonthEndStockTestCase):
 
         self.assertEqual(self.figures("2026-03"), before)
         self.assertIsNone(self.position("2026-03")["stock_available_from"])
+        self.assert_blocks_tie("2026-03")
 
     def test_backdated_adjustment_and_endorsement_leave_difference_unchanged(self) -> None:
         current = period_for(self.company, timezone.now())
@@ -451,6 +538,8 @@ class MonthEndStockAPITest(MonthEndStockTestCase):
                 changed = self.figures(previous)
                 self.assertEqual(changed[0], inventory)
                 self.assertEqual(changed[3], month[3])
+                self.assert_blocks_tie(previous)
+                self.assert_blocks_tie(current)
                 self.close(previous, account)
                 self.assertEqual(self.figures(current)[3], running[3])
                 self.reopen(previous)
@@ -584,3 +673,419 @@ class StockAvailabilityAPITest(MonthEndStockTestCase):
             return sum(table in query["sql"] for query in captured.captured_queries)
 
         self.assertEqual(stock_queries("company"), stock_queries(f"entity:{self.early.pk}"))
+
+
+class StockLedgerBlocksAPITest(MonthEndStockTestCase):
+    maxDiff = None
+
+    def assert_rows(self, period: str, block: str, expected: list[tuple[str, str]]) -> None:
+        self.assertCountEqual(
+            self.blocks(period)[block], [(label, Decimal(amount)) for label, amount in expected]
+        )
+
+    def test_every_cause_has_its_row_and_both_blocks_tie(self) -> None:
+        po = self.order()
+        number = po.purchase_order_number
+        self.receive(po, date(2026, 4, 1), 10)
+        self.pay(po, "1500", APRIL)
+        InventoryService().update_cogs_on_po(
+            po,
+            PurchaseOrder.POStatus.DELIVERED,
+            [
+                {
+                    "product_variant_id": str(self.variant.pk),
+                    "purchase_order_detail": po.order_details.get(),
+                    "unit_price_base": Decimal("100.00"),
+                    "received_date": date(2026, 4, 1),
+                    "received_qty": 8,
+                    "updated_qty": 10,
+                }
+            ],
+            freight_bill=Decimal("0"),
+            value_fee_bills=(Decimal("0"), Decimal("0")),
+            closing_at=APRIL,
+        )
+        order = self.sell(3, APRIL)
+        SalesOrderService().cancel_order(self.sell(2, APRIL), APRIL)
+        self.return_one(order, APRIL)
+        base = {
+            "variant_id": str(self.variant.pk),
+            "warehouse_id": str(self.warehouse.pk),
+            "occurred_at": APRIL,
+        }
+        # A manual add is dated before the existing layers, so it comes after the reductions.
+        for update in (
+            {"type": "min", "qty": 1, "reason": StockMovement.AdjustmentReason.ADJUSTMENT},
+            {"type": "min", "qty": 1, "reason": StockMovement.AdjustmentReason.ENDORSE},
+            {"type": "add", "qty": 2, "unit_cost": Decimal("50.00")},
+        ):
+            InventoryService().adjust_stock_batch(
+                [{**base, **update}], company_id=str(self.company.pk), costed=True
+            )
+        InventoryService().settle_po_goods_cost(
+            po, {str(po.order_details.get().pk): Decimal("500.00")}, APRIL
+        )
+        self.settle_freight(po, "40.00", APRIL)
+        # After every reduction, so the FIFO costs above do not move.
+        write_stock_values(
+            self.company,
+            StockValueEntry.Cause.OPENING_STOCK,
+            [stock_change(self.layer(original_qty=2, remaining_qty=2), LayerValue(), APRIL)],
+        )
+        self.import_over(self.paid_and_received_order())
+
+        # 1000 - 200 - 300 + 100 + 100 - 100 - 100 - 300 + 40 = 240, then + 200 opening stock
+        # and + 200 - 200 for the replaced order.
+        self.assertEqual(self.figures("2026-04")[:2], ("440", "960"))
+        self.assert_rows(
+            "2026-04",
+            "Inventory",
+            [
+                (f"{number}: Receipt", "1000"),
+                (f"{number}: Receipt correction", "-200"),
+                (f"Sales COGS {order.sales_channel.pk}", "-200"),
+                ("Adjustment", "100"),
+                ("Adjustment", "-100"),
+                ("Endorse", "-100"),
+                (f"{number}: Goods spread into inventory", "-300"),
+                (f"{number}: Freight settlement", "40"),
+                ("Opening stock", "200"),
+                # The import cut the replaced order's link, so its receipt has no number.
+                ("Receipt", "200"),
+                ("Import reversal", "-200"),
+            ],
+        )
+        self.assert_rows(
+            "2026-04",
+            "Upcoming Inventory",
+            [
+                (f"{number}: Goods payment", "1500"),
+                (f"{number}: Receipt", "-1000"),
+                (f"{number}: Receipt correction", "200"),
+                (f"{number}: Goods spread into inventory", "300"),
+                (f"{number}: Freight settlement", "-40"),
+            ],
+        )
+        self.assert_blocks_tie("2026-04")
+
+    def paid_and_received_order(self) -> Any:
+        po = self.order(2)
+        # Received before orders recorded freight: the import refuses to replace any other.
+        layer = self.layer(
+            reference_number=po.purchase_order_number,
+            purchase_order_detail=po.order_details.get(),
+            transaction_date=date(2026, 4, 2),
+            original_qty=2,
+            remaining_qty=2,
+        )
+        write_stock_values(
+            self.company,
+            StockValueEntry.Cause.RECEIPT,
+            [stock_change(layer, LayerValue(), APRIL)],
+        )
+        self.pay(po, "300", APRIL)
+        return po
+
+    def import_over(self, po: Any) -> None:
+        """Replace `po` through the purchase order import, which reuses its number."""
+        year, sequence = (int(part) for part in po.purchase_order_number.split("-")[1:])
+        sheet = ParsedPoSheet(
+            sheet_name="PO Recap",
+            po_date=date(year, 4, 2),
+            exchange_rate=100,
+            rows=[PoLineRow(self.variant.sku_variant_code, 2, Decimal("1"), 0)],
+        )
+        PurchaseOrderImportService().import_purchase_orders(
+            company=self.company,
+            warehouse=self.warehouse,
+            supplier=SupplierFactory(company=self.company),
+            parsed_sheets=[sheet],
+            variant_map={self.variant.sku_variant_code: str(self.variant.pk)},
+            po_year_counter={year: sequence - 1},
+        )
+
+    def test_upcoming_ties_for_a_received_cost_below_zero_without_money(self) -> None:
+        po = self.order()
+        for cause, amount, occurred_at, period in (
+            (StockValueEntry.Cause.RECEIPT_CORRECTION, "-50", MARCH, "2026-03"),
+            (StockValueEntry.Cause.RECEIPT, "100", APRIL, "2026-04"),
+        ):
+            StockValueEntryFactory(
+                owner=self.entity,
+                purchase_order_detail=po.order_details.get(),
+                cause=cause,
+                remaining_cost=Decimal(amount),
+                received_cost=Decimal(amount),
+                occurred_at=occurred_at,
+                owner_period=period,
+            )
+        number = po.purchase_order_number
+
+        self.assertEqual(self.figures("2026-03")[1], "50")
+        self.assert_rows("2026-03", "Upcoming Inventory", [(f"{number}: Receipt correction", "50")])
+        self.assertEqual(self.figures("2026-04")[1], "0")
+        self.assert_rows(
+            "2026-04",
+            "Upcoming Inventory",
+            [(f"{number}: Receipt", "-100"), (f"{number}: Received before payment", "50")],
+        )
+        self.assert_blocks_tie("2026-03")
+        self.assert_blocks_tie("2026-04")
+
+    def test_company_blocks_tie_with_a_closed_and_a_live_entity(self) -> None:
+        self.march_flows()
+        account = self.opening("2026-02")
+        closed = self.entity
+        live = BusinessEntityFactory(company=self.company, brand=closed.brand)
+        # `order()` buys for `self.entity`.
+        self.entity = live
+        # After march_flows, so its sale cannot take this older layer.
+        earlier = self.order()
+        self.receive(earlier, date(2026, 2, 10), 3)
+        self.pay(earlier, "700", datetime(2026, 2, 10, 12, tzinfo=UTC))
+        po = self.order()
+        self.receive(po, date(2026, 3, 8), 10)
+        self.pay(po, "1300", MARCH)
+        self.entity = closed
+        self.close("2026-03", account)
+
+        # February is the live entity alone: 300 stock, 700 - 300 = 400 upcoming.
+        self.assertEqual(self.figures("2026-02", "company")[:2], ("300", "400"))
+        # March adds closed 800 and 700, live 1000 and 1300 - 1000 = 300.
+        self.assertEqual(self.figures("2026-03", "company")[:2], ("2100", "1400"))
+        self.assertIn(
+            (f"{po.purchase_order_number}: Receipt", Decimal("1000")),
+            self.blocks("2026-03", "company")["Inventory"],
+        )
+        self.assert_blocks_tie("2026-03", scope="company")
+
+    def test_upcoming_block_ties_whatever_order_goods_and_money_arrive(self) -> None:
+        paid_first, received_first, never_paid = self.order(), self.order(), self.order()
+        self.pay(paid_first, "1500", MARCH)
+        self.receive(paid_first, date(2026, 3, 12), 10)
+        self.receive(received_first, date(2026, 3, 13), 10)
+        self.receive(never_paid, date(2026, 3, 14), 10)
+        self.pay(received_first, "1000", APRIL)
+
+        self.assertEqual(self.figures("2026-03")[1], "500")
+        self.assert_rows(
+            "2026-03",
+            "Upcoming Inventory",
+            [
+                (f"{paid_first.purchase_order_number}: Goods payment", "1500"),
+                (f"{paid_first.purchase_order_number}: Receipt", "-1000"),
+                (f"{received_first.purchase_order_number}: Receipt", "-1000"),
+                (f"{received_first.purchase_order_number}: Received before payment", "1000"),
+                (f"{never_paid.purchase_order_number}: Receipt", "-1000"),
+                (f"{never_paid.purchase_order_number}: Received before payment", "1000"),
+            ],
+        )
+        self.assertEqual(self.figures("2026-04")[1], "500")
+        self.assert_rows(
+            "2026-04",
+            "Upcoming Inventory",
+            [
+                (f"{received_first.purchase_order_number}: Goods payment", "1000"),
+                (f"{received_first.purchase_order_number}: Received before payment", "-1000"),
+            ],
+        )
+        self.assert_blocks_tie("2026-03")
+        self.assert_blocks_tie("2026-04")
+
+    def test_starting_month_holds_everything_before_in_one_row(self) -> None:
+        paid, unpaid = self.order(), self.order()
+        self.pay(paid, "500", MARCH)
+        for po, remaining, received in ((paid, "300", "400"), (unpaid, "200", "200")):
+            StockValueEntryFactory(
+                owner=self.entity,
+                purchase_order_detail=po.order_details.get(),
+                remaining_cost=Decimal(remaining),
+                received_cost=Decimal(received),
+                occurred_at=APRIL,
+                owner_period="2026-04",
+            )
+        self.pay(paid, "50", APRIL)
+        earlier = self.order()
+        StockValueEntryFactory(
+            owner=self.entity,
+            purchase_order_detail=earlier.order_details.get(),
+            cause=StockValueEntry.Cause.RECEIPT,
+            occurred_at=MARCH,
+            owner_period="2026-03",
+        )
+
+        self.assertEqual(self.figures("2026-04")[:2], ("600", "150"))
+        self.assert_rows("2026-04", "Inventory", [("Starting balance", "600")])
+        # 500 paid before - 700 received = -200; the two unpaid orders add back 200 and 100.
+        self.assert_rows(
+            "2026-04",
+            "Upcoming Inventory",
+            [
+                ("Starting balance", "-200"),
+                (f"{paid.purchase_order_number}: Goods payment", "50"),
+                (f"{unpaid.purchase_order_number}: Received before payment", "200"),
+                (f"{earlier.purchase_order_number}: Received before payment", "100"),
+            ],
+        )
+        self.assert_rows(
+            "2026-03",
+            "Upcoming Inventory",
+            [
+                (f"{paid.purchase_order_number}: Goods payment", "500"),
+                (f"{earlier.purchase_order_number}: Receipt", "-100"),
+            ],
+        )
+        self.assert_blocks_tie("2026-04", starting_month=True)
+
+    def test_sale_of_another_entitys_stock_lowers_the_owners_block_not_the_sellers(
+        self,
+    ) -> None:
+        seller = BusinessEntityFactory(company=self.company)
+        po = self.order()
+        self.receive(po, date(2026, 3, 5), 10)
+        self.pay(po, "1000", MARCH)
+        self.sell(4, MARCH, seller=seller)
+
+        self.assert_rows(
+            "2026-03",
+            "Inventory",
+            [(f"{po.purchase_order_number}: Receipt", "1000"), ("Stock transfer", "-400")],
+        )
+        self.assertEqual(self.blocks("2026-03", f"entity:{seller.pk}")["Inventory"], [])
+        self.assert_blocks_tie("2026-03")
+        self.assert_blocks_tie("2026-03", seller)
+
+    def test_closing_freezes_the_receipt_rows(self) -> None:
+        received = self.march_flows()
+        account = self.opening("2026-02")
+
+        def ledger() -> Any:
+            return self.client.get(
+                "/finance/reports/financial-position/",
+                {"scope": f"entity:{self.entity.pk}", "period": "2026-03"},
+            ).json()["ledger_blocks"]
+
+        before = ledger()
+        self.close("2026-03", account)
+
+        self.assertEqual(ledger(), before)
+        self.assertIn(
+            (f"{received.purchase_order_number}: Receipt", Decimal("1000")),
+            self.blocks("2026-03")["Inventory"],
+        )
+        self.assert_blocks_tie("2026-03")
+
+        def live_rows() -> Any:
+            stocks = financial_position_stock(self.company, [self.entity], "2026-03")
+            return financial_position_stock_rows(self.company, [self.entity], "2026-03", stocks)
+
+        live = live_rows()
+        self.assertTrue(
+            StockValueEntry.objects.filter(owner=self.entity, owner_period="2026-03").update(
+                remaining_cost=F("remaining_cost") + 7
+            )
+        )
+        self.assertTrue(
+            PurchaseOrderUpcomingEntry.objects.filter(
+                purchase_order__buying_entity=self.entity, occurred_at=MARCH
+            ).update(amount=F("amount") + 7)
+        )
+
+        self.assertNotEqual(live_rows(), live)
+        self.assertEqual(ledger(), before)
+
+    def test_rows_of_a_deleted_item_movement_or_order_stay_with_a_plain_label(self) -> None:
+        for cause, amount in (
+            (StockValueEntry.Cause.RECEIPT, "100"),
+            (StockValueEntry.Cause.SALE, "-30"),
+            (StockValueEntry.Cause.ADJUSTMENT, "-5"),
+        ):
+            StockValueEntryFactory(
+                owner=self.entity,
+                source_id=generate_ulid(),
+                cause=cause,
+                remaining_cost=Decimal(amount),
+                received_cost=Decimal("0"),
+                occurred_at=MARCH,
+                owner_period="2026-03",
+            )
+
+        self.assert_rows(
+            "2026-03",
+            "Inventory",
+            [("Receipt", "100"), ("Sales COGS", "-30"), ("Adjustment", "-5")],
+        )
+        self.assert_blocks_tie("2026-03")
+
+    def test_two_months_with_a_cancel_and_a_freight_settlement_close_in_order(self) -> None:
+        march, april, may = MARCH, APRIL, datetime(2026, 5, 10, 12, tzinfo=UTC)
+        first, second, unreceived = self.order(), self.order(), self.order()
+        one, two, three = (po.purchase_order_number for po in (first, second, unreceived))
+        # Purchases for both months are entered first, then the dated sales.
+        self.pay(first, "1500", march)
+        self.receive(first, date(2026, 3, 5), 10)
+        self.receive(second, date(2026, 3, 7), 10)
+        self.pay(second, "1000", april)
+        self.pay(unreceived, "300", april)
+        march_sale = self.sell(4, march)
+        self.sell(8, april)
+        SalesOrderService().cancel_order(self.sell(3, april), april)
+        self.settle_freight(second, "80.00", april)
+        sales = f"Sales COGS {march_sale.sales_channel.pk}"
+
+        def exact_inventory(period: str) -> Decimal:
+            params = {"scope": f"entity:{self.entity.pk}", "period": period}
+            report = financial_position_report(self.company, params, exact=True)
+            return Decimal(
+                next(row["amount"] for row in report["assets"] if row["key"] == "inventory")
+            )
+
+        def assert_months() -> None:
+            # March: 1000 + 1000 received - 400 sold = 1600.
+            self.assertEqual(exact_inventory("2026-03"), Decimal("1600.00"))
+            # April: 1600 - 800 sold - 300 sold + 300 cancelled + 80 freight = 880.
+            self.assertEqual(exact_inventory("2026-04"), Decimal("880.00"))
+            # Upcoming: 1500 - 1000 = 500; April adds only the unreceived 300.
+            self.assertEqual(self.figures("2026-03")[1], "500")
+            self.assertEqual(self.figures("2026-04")[1], "800")
+            self.assert_rows(
+                "2026-03",
+                "Inventory",
+                [(f"{one}: Receipt", "1000"), (f"{two}: Receipt", "1000"), (sales, "-400")],
+            )
+            self.assert_rows(
+                "2026-04", "Inventory", [(sales, "-800"), (f"{two}: Freight settlement", "80")]
+            )
+            self.assert_rows(
+                "2026-04",
+                "Upcoming Inventory",
+                [
+                    (f"{two}: Goods payment", "1000"),
+                    (f"{three}: Goods payment", "300"),
+                    (f"{two}: Freight settlement", "-80"),
+                    (f"{two}: Received before payment", "-920"),
+                ],
+            )
+            self.assert_blocks_tie("2026-03")
+            self.assert_blocks_tie("2026-04")
+
+        def activity_after_the_cutoff() -> None:
+            self.sell(1, may)
+            self.pay(self.order(), "50", may)
+
+        assert_months()
+        open_april = self.figures("2026-04")
+        activity_after_the_cutoff()
+        self.assertEqual(self.figures("2026-04"), open_april)
+
+        account = self.opening("2026-02")
+        self.close("2026-03", account)
+        self.close("2026-04", account)
+        assert_months()
+
+        def months() -> list[Any]:
+            return [(self.figures(m), self.blocks(m)) for m in ("2026-03", "2026-04")]
+
+        closed = months()
+        activity_after_the_cutoff()
+        self.assertEqual(months(), closed)

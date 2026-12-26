@@ -18,8 +18,8 @@ from apps.finance.tests.factories import (
     PeriodCloseFactory,
     RecapTransactionFactory,
 )
-from apps.inventory.models import StockMovement
-from apps.inventory.tests.factories import StockMovementFactory
+from apps.inventory.models import StockMovement, StockValueEntry
+from apps.inventory.tests.factories import StockMovementFactory, StockValueEntryFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrderFreightAdjustment
 from apps.purchasing.tests.factories import PurchaseOrderFactory
@@ -206,6 +206,15 @@ class FinancialPositionEndpointTest(APITestCase):
             valuation_by_entity=[{"entity_id": str(self.entity.id), "amount": "0.50"}],
         )
         StockMovement.objects.filter(pk=movement.pk).update(occurred_at=end)
+        StockValueEntryFactory(
+            owner=self.entity,
+            source_id=str(movement.pk),
+            cause=StockValueEntry.Cause.ADJUSTMENT,
+            remaining_cost=Decimal("0.50"),
+            received_cost=Decimal("0"),
+            occurred_at=end,
+            owner_period="2020-09",
+        )
         response = self.client.get(
             "/finance/reports/financial-position/",
             {"scope": f"entity:{self.entity.id}", "period": "2020-09"},
