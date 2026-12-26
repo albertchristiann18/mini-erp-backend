@@ -5,7 +5,7 @@ from typing import TypedDict
 from django.db.models import Max, Q, Sum
 from django.utils import timezone
 
-from apps.finance.models import PurchaseOrderUpcomingEntry
+from apps.finance.models import AccountsPayable, PurchaseOrderUpcomingEntry
 from apps.finance.report_selectors import sales_postings
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
 from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
@@ -22,6 +22,8 @@ class StockRow(TypedDict):
 class EntityStock(TypedDict):
     inventory: Decimal | None
     upcoming_inventory: Decimal | None
+    # Owed for goods received and not fully paid.
+    supplier_payable: Decimal | None
     # WIB date of the entity's starting balance, also when this month has values.
     available_from: str | None
 
@@ -146,14 +148,20 @@ def financial_position_stock_rows(
 def financial_position_stock(
     company: Company, entities: list[BusinessEntity], period: str
 ) -> dict[str, EntityStock]:
-    """Month-end stock per entity, keyed by entity id, from the stock value rows."""
+    """Month-end stock and supplier debt per entity, keyed by entity id."""
     result: dict[str, EntityStock] = {
-        str(entity.pk): {"inventory": None, "upcoming_inventory": None, "available_from": None}
+        str(entity.pk): {
+            "inventory": None,
+            "upcoming_inventory": None,
+            "supplier_payable": None,
+            "available_from": None,
+        }
         for entity in entities
     }
     now = timezone.now()
     if period > period_for(company, now):
         return result
+    cutoff = min(period_bounds(company, period)[1], now)
     rows = StockValueEntry.objects.filter(company=company, owner__in=entities)
     # owner_period, not occurred_at: rows written after a close move on, so a closed month holds.
     until_period = rows.filter(owner_period__lte=period)
@@ -174,24 +182,42 @@ def financial_position_stock(
             company=company,
             purchase_order__company=company,
             purchase_order__buying_entity__in=entities,
-            occurred_at__lte=min(period_bounds(company, period)[1], now),
+            occurred_at__lte=cutoff,
         )
         .exclude(kind=PurchaseOrderUpcomingEntry.Kind.GOODS_SPREAD)
         .values("purchase_order__buying_entity_id", "purchase_order_id")
         .annotate(total=Sum("amount"))
         .order_by()
     }
-    for row in (
-        until_period.filter(
-            purchase_order_detail__purchase_order_id__in=[order for _, order in paid]
-        )
+    received = {
+        (str(row["owner_id"]), str(row["purchase_order_detail__purchase_order_id"])): row["total"]
+        for row in until_period.filter(purchase_order_detail__isnull=False)
         .values("owner_id", "purchase_order_detail__purchase_order_id")
         .annotate(total=Sum("received_cost"))
         .order_by()
-    ):
-        key = (str(row["owner_id"]), str(row["purchase_order_detail__purchase_order_id"]))
-        if key in paid:
-            paid[key] -= row["total"]
+    }
+    # Payments with a finance action are already in the entries; the others are only here.
+    plain_paid = {
+        (str(row["purchase_order__buying_entity_id"]), str(row["purchase_order_id"])): row["total"]
+        for row in AccountsPayable.objects.filter(
+            company=company,
+            purchase_order__company=company,
+            purchase_order__buying_entity__in=entities,
+        )
+        .values("purchase_order__buying_entity_id", "purchase_order_id")
+        .annotate(
+            total=Sum(
+                "payments__amount",
+                filter=Q(
+                    payments__company=company,
+                    payments__finance_action__isnull=True,
+                    payments__payment_date__lte=cutoff.astimezone(COMPANY_TZ).date(),
+                ),
+                default=Decimal("0"),
+            )
+        )
+        .order_by()
+    }
     for entity_id, stock in result.items():
         total = totals.get(entity_id)
         if total and total["starting_at"]:
@@ -200,7 +226,20 @@ def financial_position_stock(
                 continue
         stock["inventory"] = (total and total["inventory"]) or Decimal("0")
         stock["upcoming_inventory"] = sum(
-            (max(Decimal("0"), amount) for key, amount in paid.items() if key[0] == entity_id),
+            (
+                max(Decimal("0"), amount - received.get(key, Decimal("0")))
+                for key, amount in paid.items()
+                if key[0] == entity_id
+            ),
+            Decimal("0"),
+        )
+        # Per order, so an overpaid order never offsets another order's debt.
+        stock["supplier_payable"] = sum(
+            (
+                max(Decimal("0"), received[key] - paid.get(key, Decimal("0")) - plain)
+                for key, plain in plain_paid.items()
+                if key[0] == entity_id and key in received
+            ),
             Decimal("0"),
         )
     return result

@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+import factory
 from django.db import connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
@@ -12,9 +13,19 @@ from apps.finance.financial_position_stock import (
     financial_position_stock,
     financial_position_stock_rows,
 )
-from apps.finance.models import PeriodClose, PurchaseOrderUpcomingEntry
+from apps.finance.models import (
+    PeriodClose,
+    PurchaseOrderFinanceAction,
+    PurchaseOrderUpcomingEntry,
+)
+from apps.finance.selectors import resolve_scope
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
-from apps.finance.tests.factories import CashAccountFactory, PeriodCloseFactory
+from apps.finance.tests.factories import (
+    AccountsPayableFactory,
+    CashAccountFactory,
+    PaymentRecordFactory,
+    PeriodCloseFactory,
+)
 from apps.finance.tests.test_financial_position import UpcomingFactory
 from apps.inventory.models import ProductCogs, StockMovement, StockValueEntry
 from apps.inventory.services.inventory_service import InventoryService
@@ -35,6 +46,11 @@ from apps.purchasing.tests.factories import PurchaseOrderDetailFactory, Purchase
 from apps.sales.services.sales_service import SalesOrderService
 from apps.sales.tests.factories import SalesOrderFactory, SalesOrderItemFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
+
+
+class FinanceActionFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = PurchaseOrderFinanceAction
 
 
 class FinancialPositionStockTest(TestCase):
@@ -572,9 +588,9 @@ class StockAvailabilityAPITest(MonthEndStockTestCase):
             po = PurchaseOrderFactory(company=self.company, buying_entity=entity)
             self.pay(po, "10", MARCH)
 
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             financial_position_stock(self.company, [self.early], "2026-05")
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             financial_position_stock(self.company, [self.entity, self.early, self.late], "2026-05")
 
         def stock_queries(scope: str) -> int:
@@ -584,3 +600,183 @@ class StockAvailabilityAPITest(MonthEndStockTestCase):
             return sum(table in query["sql"] for query in captured.captured_queries)
 
         self.assertEqual(stock_queries("company"), stock_queries(f"entity:{self.early.pk}"))
+
+
+class SupplierPayableTest(MonthEndStockTestCase):
+    def billed(self, po: Any = None) -> Any:
+        po = po or self.order()
+        AccountsPayableFactory(company=po.company, purchase_order=po)
+        return po
+
+    def arrive(self, po: Any, cost: str, occurred_at: datetime = MARCH) -> None:
+        StockValueEntryFactory(
+            owner=po.buying_entity,
+            purchase_order_detail=po.order_details.get(),
+            cause=StockValueEntry.Cause.RECEIPT,
+            remaining_cost=Decimal(cost),
+            received_cost=Decimal(cost),
+            occurred_at=occurred_at,
+            owner_period=period_for(po.company, occurred_at),
+        )
+
+    def plain_pay(self, po: Any, amount: str, day: date = date(2026, 3, 10)) -> Any:
+        return PaymentRecordFactory(
+            accounts_payable=po.payable, amount=Decimal(amount), payment_date=day
+        )
+
+    def stock(self, period: str = "2026-03") -> tuple[Decimal | None, Decimal | None]:
+        """Supplier Payable and Upcoming Inventory of `self.entity`."""
+        figures = financial_position_stock(self.company, [self.entity], period)[str(self.entity.pk)]
+        return figures["supplier_payable"], figures["upcoming_inventory"]
+
+    def test_received_unpaid_order_owes_its_full_value(self) -> None:
+        po = self.billed()
+        self.arrive(po, "400")
+
+        self.assertEqual(self.stock(), (Decimal("400"), Decimal("0")))
+
+    def test_part_paid_order_with_nothing_received_owes_nothing(self) -> None:
+        po = self.billed()
+        self.pay(po, "100", MARCH)
+        self.plain_pay(po, "50")
+
+        self.assertEqual(self.stock(), (Decimal("0"), Decimal("100")))
+
+    def test_payment_with_a_finance_action_is_counted_once(self) -> None:
+        po = self.billed()
+        self.arrive(po, "400")
+        action = FinanceActionFactory(
+            company=self.company,
+            purchase_order=po,
+            kind=PurchaseOrderFinanceAction.Kind.GOODS_PAYMENT,
+            request_id="supplier-payable",
+            payload_hash="0" * 64,
+            occurred_at=MARCH,
+            amount=Decimal("150"),
+            payment=self.plain_pay(po, "150"),
+        )
+        UpcomingFactory(
+            company=self.company,
+            purchase_order=po,
+            action=action,
+            occurred_at=MARCH,
+            kind=PurchaseOrderUpcomingEntry.Kind.GOODS_PAYMENT,
+            amount=Decimal("150"),
+        )
+
+        self.assertEqual(self.stock()[0], Decimal("250"))
+
+    def test_order_fully_paid_without_a_finance_action_owes_nothing(self) -> None:
+        po = self.billed()
+        self.arrive(po, "400")
+        self.plain_pay(po, "150")
+        self.plain_pay(po, "250")
+
+        self.assertEqual(self.stock()[0], Decimal("0"))
+
+    def test_short_receipt_loss_offsets_the_payment_for_missing_goods(self) -> None:
+        po = self.billed()
+        self.arrive(po, "400")
+        self.plain_pay(po, "500")
+        UpcomingFactory(
+            company=self.company,
+            purchase_order=po,
+            occurred_at=MARCH,
+            kind=PurchaseOrderUpcomingEntry.Kind.SHORT_RECEIPT_LOSS,
+            amount=Decimal("-100"),
+        )
+
+        self.assertEqual(self.stock()[0], Decimal("0"))
+
+    def test_overpaid_order_does_not_reduce_another_orders_debt(self) -> None:
+        overpaid, unpaid = self.billed(), self.billed()
+        self.arrive(overpaid, "100")
+        self.plain_pay(overpaid, "900")
+        self.arrive(unpaid, "400")
+
+        self.assertEqual(self.stock()[0], Decimal("400"))
+
+    def test_received_order_without_a_bill_owes_nothing(self) -> None:
+        self.arrive(self.order(), "400")
+
+        self.assertEqual(self.stock()[0], Decimal("0"))
+
+    def test_other_entities_and_companies_are_not_counted(self) -> None:
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        for entity in (other, BusinessEntityFactory()):
+            po = PurchaseOrderFactory(company=entity.company, buying_entity=entity)
+            PurchaseOrderDetailFactory(company=entity.company, purchase_order=po)
+            self.arrive(self.billed(po), "400")
+
+        self.assertEqual(self.stock()[0], Decimal("0"))
+
+    def test_receipt_and_payment_after_the_cutoff_wait_for_their_period(self) -> None:
+        paid_later, received_later = self.billed(), self.billed()
+        self.arrive(paid_later, "400")
+        self.plain_pay(paid_later, "400", date(2026, 4, 10))
+        self.arrive(received_later, "70", APRIL)
+
+        self.assertEqual(self.stock("2026-03")[0], Decimal("400"))
+        self.assertEqual(self.stock("2026-04")[0], Decimal("70"))
+
+    def test_report_adds_the_debt_to_liabilities_and_stays_balanced(self) -> None:
+        self.arrive(self.billed(), "400")
+        other = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        po = PurchaseOrderFactory(company=self.company, buying_entity=other)
+        PurchaseOrderDetailFactory(company=self.company, purchase_order=po)
+        self.arrive(self.billed(po), "60")
+
+        for scope, debt in ((f"entity:{self.entity.pk}", "400"), ("company", "460")):
+            with self.subTest(scope=scope):
+                report = self.position("2026-03", scope)
+                liabilities = report["liabilities_equity"]
+                self.assertEqual(
+                    [row["key"] for row in liabilities[:2]], ["other_payable", "supplier_payable"]
+                )
+                self.assertEqual(liabilities[1]["label"], "Supplier Payable")
+                self.assertEqual(liabilities[1]["amount"], debt)
+                amounts = {row["key"]: row["amount"] for row in liabilities}
+                # The received goods are the only asset and the debt the only liability.
+                self.assertEqual(amounts["total"], debt)
+                self.assertEqual(amounts["difference"], "0")
+
+    def test_period_without_stock_values_has_no_debt_total_or_difference(self) -> None:
+        future = period_for(self.company, timezone.now() + timedelta(days=62))
+
+        report = self.position(future)
+
+        amounts = {row["key"]: row["amount"] for row in report["liabilities_equity"]}
+        self.assertEqual(
+            (amounts["supplier_payable"], amounts["total"], amounts["difference"]),
+            (None, None, None),
+        )
+
+    def test_company_scope_keeps_line_order_when_a_frozen_month_predates_the_line(self) -> None:
+        BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        # Freeze whichever entity the report reads first.
+        first = list(resolve_scope(self.company, "company"))[0]
+        report = self.client.get(
+            "/finance/reports/financial-position/",
+            {"scope": f"entity:{first.pk}", "period": "2026-03"},
+        ).json()
+        frozen = {
+            key: report[key]
+            for key in ("assets", "liabilities_equity", "re_statement", "ledger_blocks")
+        }
+        frozen["liabilities_equity"] = [
+            row for row in frozen["liabilities_equity"] if row["key"] != "supplier_payable"
+        ]
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=first,
+            period="2026-03",
+            is_opening=False,
+            snapshot={"financial_position": frozen},
+        )
+
+        liabilities = self.position("2026-03", "company")["liabilities_equity"]
+
+        self.assertEqual(
+            [row["key"] for row in liabilities[:2]], ["other_payable", "supplier_payable"]
+        )
+        self.assertIsNone(liabilities[1]["amount"])

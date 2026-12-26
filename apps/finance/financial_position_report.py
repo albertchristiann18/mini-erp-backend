@@ -137,7 +137,11 @@ def consolidated_position(
     result = period_header(company, params["scope"], params["period"], entities)
     for section in ("assets", "liabilities_equity"):
         result[section] = []
-        lines = {line["key"]: line for report in reports for line in report.get(section, [])}
+        # Key order comes from the longest report: an older frozen one can lack a newer line.
+        longest = max((report.get(section, []) for report in reports), key=len, default=[])
+        lines = {line["key"]: line for line in longest} | {
+            line["key"]: line for report in reports for line in report.get(section, [])
+        }
         for line in lines.values():
             matching = [
                 next(
@@ -411,6 +415,7 @@ def financial_position_report(
     )
     inventory = stock["inventory"]
     upcoming_inventory = stock["upcoming_inventory"]
+    supplier_payable = stock["supplier_payable"]
     adjustments = (
         _context["adjustments"]
         if _context is not None
@@ -570,7 +575,10 @@ def financial_position_report(
         )
     )
     assets.append(line("total", "Total Assets", asset_total))
-    liabilities = [line("other_payable", "Other Payable", amounts["other_payable"])]
+    liabilities = [
+        line("other_payable", "Other Payable", amounts["other_payable"]),
+        line("supplier_payable", "Supplier Payable", supplier_payable),
+    ]
     for key, label in (("loans", "Loans"), ("capital", "Capital")):
         liabilities.append(
             line(
@@ -593,17 +601,24 @@ def financial_position_report(
                 for _, row in sorted(groups[key].items())
             ]
     liability_total = (
-        amounts["other_payable"]
-        + sum((r["amount"] for r in groups["loans"].values()), Decimal("0"))
-        + sum((r["amount"] for r in groups["capital"].values()), Decimal("0"))
-        + closing_re
+        None
+        if supplier_payable is None
+        else (
+            amounts["other_payable"]
+            + supplier_payable
+            + sum((r["amount"] for r in groups["loans"].values()), Decimal("0"))
+            + sum((r["amount"] for r in groups["capital"].values()), Decimal("0"))
+            + closing_re
+        )
     )
     liabilities.append(line("total", "Total Liabilities and Equity", liability_total))
     liabilities.append(
         line(
             "difference",
             "Difference",
-            None if asset_total is None else asset_total - liability_total,
+            None
+            if asset_total is None or liability_total is None
+            else asset_total - liability_total,
         )
     )
     blocks = []
