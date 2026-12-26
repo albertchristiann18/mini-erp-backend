@@ -9,6 +9,7 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.catalog.tests.factories import create_mirror_of
 from apps.finance.financial_position_report import financial_position_report
 from apps.finance.financial_position_stock import (
     financial_position_stock,
@@ -1089,3 +1090,26 @@ class StockLedgerBlocksAPITest(MonthEndStockTestCase):
         closed = months()
         activity_after_the_cutoff()
         self.assertEqual(months(), closed)
+
+
+class MirrorSaleLedgerTest(MonthEndStockTestCase):
+    def test_owners_block_shows_a_mirrors_sale_and_the_sellers_is_unchanged(self) -> None:
+        seller = BusinessEntityFactory(company=self.company, brand=self.entity.brand)
+        received = self.order()
+        self.receive(received, date(2026, 3, 5), 10)
+        copy = create_mirror_of(self.variant.product, seller).variants.get()
+        before = self.blocks("2026-03", f"entity:{seller.pk}")
+        order = SalesOrderFactory(company=self.company, warehouse=self.warehouse)
+        SalesOrderItemFactory(
+            sales_order=order, product_variant=copy, business_entity=seller, quantity=4
+        )
+
+        SalesOrderService().confirm_order(order, MARCH)
+
+        self.assertIn(("Stock transfer", Decimal("-400")), self.blocks("2026-03")["Inventory"])
+        self.assert_blocks_tie("2026-03")
+        self.assertEqual(self.blocks("2026-03", f"entity:{seller.pk}"), before)
+        layer = ProductCogs.objects.get(product_variant=self.variant)
+        rows = StockValueEntry.objects.filter(layer_id=str(layer.pk))
+        self.assertEqual(sum(row.remaining_cost for row in rows), layer.remaining_cost)
+        self.assertEqual(sum(row.quantity for row in rows), layer.remaining_qty)

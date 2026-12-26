@@ -217,6 +217,11 @@ class ProductVariant(DefaultModel):
         """The variant holding the stock: the source of a mirror variant, else itself."""
         return self.mirror_of or self
 
+    @property
+    def is_stopped_mirror(self) -> bool:
+        """A mirror switched off (its product is inactive): not sold, shops get 0."""
+        return getattr(self, "mirror_of_id") is not None and not self.product.is_active
+
     def __str__(self) -> str:
         return f"{self.sku_variant_code}-{self.name}"
 

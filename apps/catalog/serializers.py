@@ -277,6 +277,10 @@ class CreateMirrorSerializer(serializers.Serializer):
     business_entity = serializers.CharField()
 
 
+class UpdateMirrorSerializer(serializers.Serializer):
+    is_active = serializers.BooleanField()
+
+
 class OwnCompanyId:
     """Field default: the signed-in user's company id, never one sent by the client."""
 
@@ -353,6 +357,7 @@ class ProductVariantStockSerializer(serializers.ModelSerializer):
     physical_qty = serializers.SerializerMethodField()
     product_supplier_link = serializers.SerializerMethodField()
     product_photo_url = serializers.SerializerMethodField()
+    mirror_of = serializers.SerializerMethodField()
 
     class Meta:
         model = ProductVariant
@@ -373,7 +378,12 @@ class ProductVariantStockSerializer(serializers.ModelSerializer):
             "last_unit_price_foreign",
             "last_currency",
             "last_discounted_unit_price_foreign",
+            "mirror_of",
         ]
+
+    def get_mirror_of(self, obj: ProductVariant) -> dict[str, Any] | None:
+        source = obj.product.mirror_of
+        return _mirror_link(source) if source else None
 
     def get_product_supplier_link(self, obj: ProductVariant) -> str | None:
         req = self.context.get("request")

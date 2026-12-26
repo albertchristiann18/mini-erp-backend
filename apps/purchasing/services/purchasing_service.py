@@ -56,6 +56,12 @@ class PurchaseOrderService:
         if not connections.exists():
             return
 
+        # Mirrors sell from the received variants' stock, so their listings change too.
+        mirror_ids = ProductVariant.objects.filter(
+            company_id=company_id, mirror_of_id__in=variant_ids
+        ).values_list("id", flat=True)
+        variant_ids = [*variant_ids, *map(str, mirror_ids)]
+
         service = ShopeeStockSyncService()
         for connection in connections:
             if not connection.shopee_shop:
