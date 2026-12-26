@@ -1,7 +1,7 @@
 from decimal import Decimal
 from io import BytesIO
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -25,10 +25,17 @@ from apps.catalog.tests.factories import (
     ProductFactory,
     ProductPhotoFactory,
     ProductVariantFactory,
+    ProductVariantMarketplaceFactory,
     create_mirror_of,
 )
 from apps.inventory.tests.factories import ProductCogsFactory, ProductVariantWarehouseFactory
-from apps.marketplace.tests.factories import BusinessEntityFactory
+from apps.marketplace.shopee.exceptions import ShopeeAPIError
+from apps.marketplace.shopee.tests.factories import ShopeeShopFactory
+from apps.marketplace.tests.factories import (
+    BusinessEntityFactory,
+    MarketplaceConnectionFactory,
+    MarketplaceFactory,
+)
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory, WarehouseFactory
 from core.parsers.import_master_data_parser import MasterSkuRow, VariantRow
 from core.permissions import IsStaffOrReadOnly
@@ -523,6 +530,158 @@ class MirrorStockReadTest(MirroredProductTestCase):
             self.client.get("/product/")
 
         self.assertEqual(len(many), len(one))
+
+    def _stock_costs(self, product: Product) -> tuple[str, str]:
+        variant = self.client.get(f"/product/{product.id}/").data["variants"][0]
+        return variant["unit_stock_cost"], variant["stock_cost_total"]
+
+    def test_mirrors_stock_cost_comes_from_the_sources_fifo_layers(self) -> None:
+        # Partly consumed: valued at remaining_cost, not quantity x unit cost.
+        ProductCogsFactory(
+            company=self.company,
+            product_variant=self.variant,
+            warehouse=self.warehouse,
+            cogs_amount=Decimal("50"),
+            remaining_qty=4,
+            remaining_cost=Decimal("220.00"),
+        )
+
+        self.assertEqual(self._stock_costs(self.mirror), ("55.00", "220.00"))
+        self.assertEqual(self._stock_costs(self.product), ("55.00", "220.00"))
+
+    def test_mirrors_stock_cost_without_layers_uses_the_sources_current_cogs(self) -> None:
+        self.assertEqual(self._stock_costs(self.mirror), ("40.00", "400.00"))
+        self.assertEqual(self._stock_costs(self.product), ("40.00", "400.00"))
+
+
+class StopMirrorApiTest(MirroredProductTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.mirror = self._mirror()
+
+    def _patch(self, product: Product, data: dict) -> Response:
+        return self.client.patch(f"/product/{product.id}/mirror/", data, format="json")
+
+    def test_stops_and_resumes_selling_and_updates_the_shops(self) -> None:
+        for is_active in (False, True):
+            with self.subTest(is_active=is_active):
+                with patch.object(ProductService, "_trigger_shopee_product_update") as push:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        response = self._patch(self.mirror, {"is_active": is_active})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["mirror_of"]["id"], str(self.product.id))
+                push.assert_called_once_with(str(self.mirror.id))
+                detail = self.client.get(f"/product/{self.product.id}/").data
+                self.assertEqual(detail["mirrors"][0]["is_active"], is_active)
+                self.product.refresh_from_db()
+                self.assertTrue(self.product.is_active)
+
+    def _list_mirror_on_shopee(self) -> None:
+        warehouse = WarehouseFactory(company=self.company, is_marketplace_visible=True)
+        ProductVariantWarehouseFactory(
+            product_variant=self.variant, warehouse=warehouse, physical_qty=12
+        )
+        shop = ShopeeShopFactory(company=self.company, marketplace=MarketplaceFactory())
+        MarketplaceConnectionFactory(company=self.company, shopee_shop=shop)
+        ProductVariantMarketplaceFactory(
+            product_variant=self.mirror.variants.get(),
+            marketplace=shop.marketplace,
+            company=self.company,
+            shopee_item_id=1,
+            shopee_model_id=2,
+        )
+
+    @patch("apps.marketplace.shopee.product_push.ShopeeClient")
+    @patch("apps.marketplace.shopee.stock_sync.ShopeeClient")
+    def test_stop_sends_zero_and_resume_sends_the_sources_stock(
+        self, client: MagicMock, _push_client: MagicMock
+    ) -> None:
+        self._list_mirror_on_shopee()
+        client.return_value.update_stock.return_value = {}
+
+        for is_active, quantity in ((False, 0), (True, 12)):
+            with self.subTest(is_active=is_active):
+                client.return_value.update_stock.reset_mock()
+                with self.captureOnCommitCallbacks(execute=True):
+                    self._patch(self.mirror, {"is_active": is_active})
+
+                client.return_value.update_stock.assert_called_once_with(
+                    1, [{"model_id": 2, "normal_stock": quantity}]
+                )
+
+    @patch("apps.marketplace.shopee.product_push.ShopeeClient")
+    @patch("apps.marketplace.shopee.stock_sync.ShopeeClient")
+    def test_the_ordinary_edit_sends_stock_only_when_selling_changes(
+        self, client: MagicMock, _push_client: MagicMock
+    ) -> None:
+        self._list_mirror_on_shopee()
+        client.return_value.update_stock.return_value = {}
+        url = f"/product/{self.mirror.id}/"
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.patch(url, {"is_active": False}, format="json")
+
+        client.return_value.update_stock.assert_called_once_with(
+            1, [{"model_id": 2, "normal_stock": 0}]
+        )
+
+        client.return_value.update_stock.reset_mock()
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.patch(
+                url, {"description": "New", "is_active": False}, format="json"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        client.return_value.update_stock.assert_not_called()
+
+    @patch("apps.marketplace.shopee.product_push.ShopeeClient")
+    @patch("apps.marketplace.shopee.stock_sync.ShopeeClient")
+    def test_a_shop_failure_does_not_fail_the_stop(
+        self, client: MagicMock, _push_client: MagicMock
+    ) -> None:
+        self._list_mirror_on_shopee()
+        client.return_value.update_stock.side_effect = ShopeeAPIError(500, "API_ERROR", "down")
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self._patch(self.mirror, {"is_active": False})
+
+        client.return_value.update_stock.assert_called_once()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.mirror.refresh_from_db()
+        self.assertFalse(self.mirror.is_active)
+
+    def test_refuses_a_product_that_is_not_a_mirror(self) -> None:
+        response = self._patch(self.product, {"is_active": False})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.product.refresh_from_db()
+        self.assertTrue(self.product.is_active)
+
+    def test_requires_is_active(self) -> None:
+        response = self._patch(self.mirror, {})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("is_active", response.data)
+
+    def test_another_companys_user_gets_404(self) -> None:
+        profile = UserProfileFactory(company=CompanyFactory(), user=UserFactory(is_staff=True))
+        self.client.force_authenticate(user=profile.user)
+
+        response = self._patch(self.mirror, {"is_active": False})
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_non_staff_cannot_stop_a_mirror(self) -> None:
+        profile = UserProfileFactory(company=self.company)
+        self.client.force_authenticate(user=profile.user)
+
+        with patch.object(IsStaffOrReadOnly, "has_permission", _real_staff_permission):
+            response = self._patch(self.mirror, {"is_active": False})
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.mirror.refresh_from_db()
+        self.assertTrue(self.mirror.is_active)
 
 
 class MirrorEntityRulesTest(MirroredProductTestCase):

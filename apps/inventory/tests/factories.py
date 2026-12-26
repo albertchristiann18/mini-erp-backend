@@ -1,15 +1,21 @@
 from decimal import Decimal
+from typing import cast
 
 import factory
 
-from apps.catalog.tests.factories import ProductVariantFactory
+from apps.catalog.models import Product
+from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory, create_mirror_of
 from apps.inventory.models import (
     ProductCogs,
     ProductVariantWarehouse,
     StockMovement,
     StockValueEntry,
+    Warehouse,
 )
+from apps.marketplace.models import BusinessEntity
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from core.factories import CompanyFactory, WarehouseFactory
+from core.models import Company
 from core.utils import generate_ulid
 
 
@@ -74,3 +80,32 @@ class StockValueEntryFactory(factory.django.DjangoModelFactory):
     remaining_cost = Decimal("100.00")
     received_cost = Decimal("100.00")
     cause = StockValueEntry.Cause.STARTING_BALANCE
+
+
+def create_mirrored_stock(
+    company: Company, warehouse: Warehouse, seller: BusinessEntity
+) -> tuple[ProductVariantWarehouse, Product]:
+    """Another entity's SHIRT-S with 5 units and one cost layer, mirrored to the seller."""
+    owner = BusinessEntityFactory(company=company)  # type: ignore[no-untyped-call]
+    product = cast(
+        Product,
+        ProductFactory(company=company, category__company=company, business_entity=owner),  # type: ignore[no-untyped-call]
+    )
+    variant = ProductVariantFactory(  # type: ignore[no-untyped-call]
+        product=product, sku_variant_code="SHIRT-S", total_available_qty=5
+    )
+    stock = cast(
+        ProductVariantWarehouse,
+        ProductVariantWarehouseFactory(  # type: ignore[no-untyped-call]
+            product_variant=variant, warehouse=warehouse, physical_qty=5
+        ),
+    )
+    ProductCogsFactory(  # type: ignore[no-untyped-call]
+        company=company,
+        product_variant=variant,
+        warehouse=warehouse,
+        buying_entity=owner,
+        original_qty=5,
+        remaining_qty=5,
+    )
+    return stock, create_mirror_of(product, seller)

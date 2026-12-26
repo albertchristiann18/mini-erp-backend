@@ -277,6 +277,10 @@ class CreateMirrorSerializer(serializers.Serializer):
     business_entity = serializers.CharField()
 
 
+class UpdateMirrorSerializer(serializers.Serializer):
+    is_active = serializers.BooleanField()
+
+
 class OwnCompanyId:
     """Field default: the signed-in user's company id, never one sent by the client."""
 
