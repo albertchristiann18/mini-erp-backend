@@ -6,7 +6,7 @@ from typing import TypedDict
 from django.db.models import Max, Q, QuerySet, Sum
 from django.utils import timezone
 
-from apps.finance.models import PurchaseOrderUpcomingEntry
+from apps.finance.models import AccountsPayable, PurchaseOrderUpcomingEntry
 from apps.finance.services.period_service import COMPANY_TZ, period_bounds, period_for
 from apps.inventory.models import StockMovement, StockValueEntry
 from apps.marketplace.models import BusinessEntity
@@ -27,6 +27,8 @@ class StockRow(TypedDict):
 class EntityStock(TypedDict):
     inventory: Decimal | None
     upcoming_inventory: Decimal | None
+    # Owed for goods received and not fully paid.
+    supplier_payable: Decimal | None
     # WIB date of the entity's starting balance, also when this month has values.
     available_from: str | None
 
@@ -48,10 +50,12 @@ def _order_balances(
     entities: list[BusinessEntity],
     until: datetime,
     values: QuerySet[StockValueEntry],
+    received: set[tuple[str, str]] | None = None,
 ) -> defaultdict[tuple[str, str, str], Decimal]:
     """Money up to `until` less received cost in `values`, per (entity, order id, order number).
 
     Upcoming Inventory is these balances with each one floored at zero.
+    `received`, when given, collects the (entity, order id) pairs that have received goods.
     """
     balances: defaultdict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     for row in (
@@ -86,6 +90,8 @@ def _order_balances(
             row["purchase_order_detail__purchase_order__purchase_order_number"],
         )
         balances[key] -= row["total"]
+        if received is not None:
+            received.add(key[:2])
     return balances
 
 
@@ -235,14 +241,20 @@ def financial_position_stock_rows(
 def financial_position_stock(
     company: Company, entities: list[BusinessEntity], period: str
 ) -> dict[str, EntityStock]:
-    """Month-end stock per entity, keyed by entity id, from the stock value rows."""
+    """Month-end stock and supplier debt per entity, keyed by entity id."""
     result: dict[str, EntityStock] = {
-        str(entity.pk): {"inventory": None, "upcoming_inventory": None, "available_from": None}
+        str(entity.pk): {
+            "inventory": None,
+            "upcoming_inventory": None,
+            "supplier_payable": None,
+            "available_from": None,
+        }
         for entity in entities
     }
     now = timezone.now()
     if period > period_for(company, now):
         return result
+    cutoff = min(period_bounds(company, period)[1], now)
     rows = StockValueEntry.objects.filter(company=company, owner__in=entities)
     # owner_period, not occurred_at: rows written after a close move on, so a closed month holds.
     starting = Q(cause=StockValueEntry.Cause.STARTING_BALANCE)
@@ -256,11 +268,31 @@ def financial_position_stock(
         )
         .order_by()
     }
+    # Payments with a finance action are already in the entries; the others are only here.
+    plain_paid = {
+        (str(row["purchase_order__buying_entity_id"]), str(row["purchase_order_id"])): row["total"]
+        for row in AccountsPayable.objects.filter(
+            company=company,
+            purchase_order__company=company,
+            purchase_order__buying_entity__in=entities,
+        )
+        .values("purchase_order__buying_entity_id", "purchase_order_id")
+        .annotate(
+            total=Sum(
+                "payments__amount",
+                filter=Q(
+                    payments__company=company,
+                    payments__finance_action__isnull=True,
+                    payments__payment_date__lte=cutoff.astimezone(COMPANY_TZ).date(),
+                ),
+                default=Decimal("0"),
+            )
+        )
+        .order_by()
+    }
+    received: set[tuple[str, str]] = set()
     balances = _order_balances(
-        company,
-        entities,
-        min(period_bounds(company, period)[1], now),
-        rows.filter(owner_period__lte=period),
+        company, entities, cutoff, rows.filter(owner_period__lte=period), received
     )
     for entity_id, stock in result.items():
         total = totals.get(entity_id)
@@ -274,6 +306,17 @@ def financial_position_stock(
                 max(Decimal("0"), balance)
                 for key, balance in balances.items()
                 if key[0] == entity_id
+            ),
+            Decimal("0"),
+        )
+        # Per order, so an overpaid order never offsets another order's debt.
+        stock["supplier_payable"] = sum(
+            (
+                max(Decimal("0"), -balance - plain_paid[(owner, order)])
+                for (owner, order, _), balance in balances.items()
+                if owner == entity_id
+                and (owner, order) in plain_paid
+                and (owner, order) in received
             ),
             Decimal("0"),
         )
