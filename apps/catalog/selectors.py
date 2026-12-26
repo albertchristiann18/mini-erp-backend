@@ -2,6 +2,9 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
 
+from django.core.exceptions import ValidationError
+from django.db.models import QuerySet
+
 from apps.catalog.models import Product, ProductVariant
 
 T = TypeVar("T", Product, ProductVariant)
@@ -18,13 +21,15 @@ def variants_by_sku(
     active_only: bool = False,
 ) -> tuple[dict[str, ProductVariant], set[str]]:
     """Variants by SKU code, plus the codes held more than once (left out of the map).
-    Without `business_entity_id` the whole company is searched.
+    Without `business_entity_id` the whole company is searched, mirrored products left out.
     `active_only` leaves inactive matches out, but they still count towards ambiguity."""
     variants = ProductVariant.objects.filter(
         company_id=company_id, sku_variant_code__in=skus
     ).select_related("product")
     if business_entity_id:
         variants = variants.filter(product__business_entity_id=business_entity_id)
+    else:
+        variants = variants.filter(mirror_of__isnull=True)
     matches, ambiguous = _split_ambiguous(
         variants,
         lambda v: v.sku_variant_code,
@@ -39,13 +44,62 @@ def variants_by_sku(
 def products_by_sku(
     company_id: object, skus: Iterable[str], *, preferred_entity_id: object = None
 ) -> tuple[dict[str, Product], set[str]]:
-    """Products by SKU code across the company, plus the codes held more than once."""
+    """Products by SKU code across the company, plus the codes held more than once.
+    Mirrored products are left out."""
     return _split_ambiguous(
-        Product.objects.filter(company_id=company_id, sku_code__in=skus),
+        Product.objects.filter(company_id=company_id, sku_code__in=skus, mirror_of__isnull=True),
         lambda p: p.sku_code,
         lambda p: getattr(p, "business_entity_id"),
         preferred_entity_id,
     )
+
+
+def mirror_sku_codes(company_id: object, skus: Iterable[str]) -> set[str]:
+    """The codes among `skus` held by a mirrored product's variant."""
+    return set(
+        ProductVariant.objects.filter(
+            company_id=company_id, sku_variant_code__in=skus, mirror_of__isnull=False
+        ).values_list("sku_variant_code", flat=True)
+    )
+
+
+def mirror_variants(company_id: object, variant_ids: Iterable[object]) -> QuerySet[ProductVariant]:
+    """The mirrored variants among `variant_ids`."""
+    return ProductVariant.objects.filter(
+        company_id=company_id, pk__in=variant_ids, mirror_of__isnull=False
+    )
+
+
+def refuse_mirror_variants(company_id: object, variant_ids: Iterable[object]) -> None:
+    """A mirrored product holds no stock: stock changes, purchases and sales are refused."""
+    code = (
+        mirror_variants(company_id, variant_ids).values_list("sku_variant_code", flat=True).first()
+    )
+    if code is not None:
+        raise ValidationError(
+            f"'{code}' belongs to a mirrored product, which takes no stock changes, "
+            "purchases or sales. Use the source product."
+        )
+
+
+def check_purchase_variants(
+    company_id: object, variant_ids: Iterable[object], buying_entity_id: object
+) -> None:
+    """Purchase lines take no mirror, and a mirrored source is bought by its own entity only."""
+    ids = list(variant_ids)
+    refuse_mirror_variants(company_id, ids)
+    code = (
+        ProductVariant.objects.filter(
+            company_id=company_id, pk__in=ids, product__mirrors__isnull=False
+        )
+        .exclude(product__business_entity_id=buying_entity_id)
+        .values_list("sku_variant_code", flat=True)
+        .first()
+    )
+    if code is not None:
+        raise ValidationError(
+            f"'{code}' has mirrored products: only its own business entity can buy it."
+        )
 
 
 def _split_ambiguous(

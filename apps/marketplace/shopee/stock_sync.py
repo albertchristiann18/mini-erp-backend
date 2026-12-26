@@ -25,7 +25,7 @@ class ShopeeStockSyncService:
         from apps.catalog.models import ProductVariant, ProductVariantMarketplace
 
         try:
-            variant = ProductVariant.objects.select_related("company").get(
+            variant = ProductVariant.objects.select_related("company", "mirror_of").get(
                 id=variant_id,
             )
             if variant.is_fake:
@@ -41,7 +41,7 @@ class ShopeeStockSyncService:
             if not listing.shopee_item_id or not listing.shopee_model_id:
                 return False
 
-            qty = self._get_available_qty(variant_id)
+            qty = self._get_available_qty(str(variant.stock_variant.pk))
 
             client = ShopeeClient(shop)
             payload = self._build_stock_payload(
@@ -102,7 +102,7 @@ class ShopeeStockSyncService:
             is_active=True,
             shopee_item_id__isnull=False,
             shopee_model_id__isnull=False,
-        ).select_related("product_variant")
+        ).select_related("product_variant__mirror_of")
 
         by_item: dict[int, list[dict]] = defaultdict(list)
         for listing in listings:
@@ -111,7 +111,7 @@ class ShopeeStockSyncService:
                 continue
             item_id: int = listing.shopee_item_id  # type: ignore[assignment]
             model_id: int = listing.shopee_model_id  # type: ignore[assignment]
-            qty = self._get_available_qty(str(variant.id))
+            qty = self._get_available_qty(str(variant.stock_variant.pk))
             by_item[item_id].append(
                 {
                     "model_id": model_id,
@@ -219,14 +219,14 @@ class ShopeeStockSyncService:
                 is_active=True,
                 shopee_item_id__isnull=False,
                 shopee_model_id__isnull=False,
-            ).select_related("product_variant")
+            ).select_related("product_variant__mirror_of")
 
             by_item: dict[int, list[dict]] = defaultdict(list)
             for listing in listings:
                 variant = listing.product_variant
                 if variant.is_fake:
                     continue
-                qty = self._get_available_qty(str(variant.id))
+                qty = self._get_available_qty(str(variant.stock_variant.pk))
                 item_id: int = listing.shopee_item_id  # type: ignore[assignment]
                 by_item[item_id].append(
                     {

@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException
 
 from apps.catalog.models import Product, ProductVariant
+from apps.catalog.selectors import mirror_variants, refuse_mirror_variants
 from apps.finance.services.period_service import (
     action_time,
     assert_period_open,
@@ -197,6 +198,14 @@ class SalesOrderService:
         warehouse_id = data.pop("warehouse_id")
         company_id = data.pop("company_id")
 
+        # A marketplace sync sends a later status directly; a mirror's order stays pending.
+        unsold = (None, SalesOrder.OrderStatus.PENDING, SalesOrder.OrderStatus.CANCELLED)
+        if (
+            data.get("status") not in unsold
+            and mirror_variants(company_id, [i["product_variant_id"] for i in items_data]).exists()
+        ):
+            data["status"] = SalesOrder.OrderStatus.PENDING
+
         so = SalesOrder.objects.create(
             warehouse_id=warehouse_id,
             company_id=company_id,
@@ -344,6 +353,7 @@ class SalesOrderService:
 
         # Collect variant IDs for stock check
         variant_ids = [item.product_variant.pk for item in items]
+        refuse_mirror_variants(getattr(so, "company_id"), variant_ids)
 
         # Lock and check stock
         pvw_map = {
