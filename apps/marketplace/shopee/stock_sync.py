@@ -1,12 +1,15 @@
 import logging
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from django.utils import timezone
 
 from apps.marketplace.shopee.client import ShopeeClient
 from apps.marketplace.shopee.exceptions import ShopeeAPIError
 from apps.marketplace.shopee.models import ShopeeShop, ShopeeStockSyncLog, ShopeeSyncLog
+
+if TYPE_CHECKING:
+    from apps.catalog.models import ProductVariant
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +28,7 @@ class ShopeeStockSyncService:
         from apps.catalog.models import ProductVariant, ProductVariantMarketplace
 
         try:
-            variant = ProductVariant.objects.select_related("company", "mirror_of").get(
+            variant = ProductVariant.objects.select_related("company", "mirror_of", "product").get(
                 id=variant_id,
             )
             if variant.is_fake:
@@ -41,7 +44,7 @@ class ShopeeStockSyncService:
             if not listing.shopee_item_id or not listing.shopee_model_id:
                 return False
 
-            qty = self._get_available_qty(str(variant.stock_variant.pk))
+            qty = self._shop_qty(variant)
 
             client = ShopeeClient(shop)
             payload = self._build_stock_payload(
@@ -102,7 +105,7 @@ class ShopeeStockSyncService:
             is_active=True,
             shopee_item_id__isnull=False,
             shopee_model_id__isnull=False,
-        ).select_related("product_variant__mirror_of")
+        ).select_related("product_variant__mirror_of", "product_variant__product")
 
         by_item: dict[int, list[dict]] = defaultdict(list)
         for listing in listings:
@@ -111,7 +114,7 @@ class ShopeeStockSyncService:
                 continue
             item_id: int = listing.shopee_item_id  # type: ignore[assignment]
             model_id: int = listing.shopee_model_id  # type: ignore[assignment]
-            qty = self._get_available_qty(str(variant.stock_variant.pk))
+            qty = self._shop_qty(variant)
             by_item[item_id].append(
                 {
                     "model_id": model_id,
@@ -219,14 +222,14 @@ class ShopeeStockSyncService:
                 is_active=True,
                 shopee_item_id__isnull=False,
                 shopee_model_id__isnull=False,
-            ).select_related("product_variant__mirror_of")
+            ).select_related("product_variant__mirror_of", "product_variant__product")
 
             by_item: dict[int, list[dict]] = defaultdict(list)
             for listing in listings:
                 variant = listing.product_variant
                 if variant.is_fake:
                     continue
-                qty = self._get_available_qty(str(variant.stock_variant.pk))
+                qty = self._shop_qty(variant)
                 item_id: int = listing.shopee_item_id  # type: ignore[assignment]
                 by_item[item_id].append(
                     {
@@ -297,6 +300,11 @@ class ShopeeStockSyncService:
                 "failed": len(variant_ids),
                 "failed_variant_ids": variant_ids,
             }
+
+    def _shop_qty(self, variant: "ProductVariant") -> int:
+        if variant.is_stopped_mirror:
+            return 0
+        return self._get_available_qty(str(variant.stock_variant.pk))
 
     def _get_available_qty(self, variant_id: str) -> int:
         from apps.inventory.models import ProductVariantWarehouse

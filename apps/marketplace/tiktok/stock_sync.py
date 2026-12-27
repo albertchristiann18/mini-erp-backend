@@ -29,7 +29,7 @@ class TikTokStockSyncer:
 
         variants = ProductVariant.objects.filter(
             product__business_entity_id=getattr(channel, "business_entity_id")
-        )
+        ).select_related("product")
         if variant_ids:
             variants = variants.filter(id__in=variant_ids)
         # A mirrored variant has no stock row of its own: read its source's.
@@ -44,14 +44,15 @@ class TikTokStockSyncer:
         count = 0
         for variant, stock_id in stock_ids.items():
             sku = variant.sku_variant_code
-            if not sku or str(stock_id) not in quantities:
+            stopped = variant.is_stopped_mirror
+            if not sku or not (stopped or str(stock_id) in quantities):
                 continue
             try:
                 self.client.post(
                     "/api/products/stocks/update",
                     data={
                         "sku": sku,
-                        "available_stock": quantities[str(stock_id)],
+                        "available_stock": 0 if stopped else quantities[str(stock_id)],
                     },
                 )
                 count += 1

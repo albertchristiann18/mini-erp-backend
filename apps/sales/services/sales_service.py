@@ -1,3 +1,5 @@
+import logging
+from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
@@ -11,8 +13,9 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException
 
 from apps.catalog.models import Product, ProductVariant
-from apps.catalog.selectors import mirror_variants, refuse_mirror_variants
+from apps.catalog.selectors import mirror_variants
 from apps.finance.services.period_service import (
+    PeriodClosed,
     action_time,
     assert_period_open,
     assert_periods_open,
@@ -29,6 +32,8 @@ from apps.sales.models import (
 )
 from apps.sales.services.cogs_consumption import CogsConsumptionService
 from core.models import Company
+
+logger = logging.getLogger(__name__)
 
 
 def business_entity_ids_by_variant(
@@ -198,12 +203,15 @@ class SalesOrderService:
         warehouse_id = data.pop("warehouse_id")
         company_id = data.pop("company_id")
 
-        # A marketplace sync sends a later status directly; a mirror's order stays pending.
+        # A marketplace sync sends a later status directly. A mirror's order starts pending and
+        # is confirmed below, so that it takes the source's stock.
+        sent_status = data.get("status")
         unsold = (None, SalesOrder.OrderStatus.PENDING, SalesOrder.OrderStatus.CANCELLED)
-        if (
-            data.get("status") not in unsold
+        held = (
+            sent_status not in unsold
             and mirror_variants(company_id, [i["product_variant_id"] for i in items_data]).exists()
-        ):
+        )
+        if held:
             data["status"] = SalesOrder.OrderStatus.PENDING
 
         so = SalesOrder.objects.create(
@@ -211,6 +219,9 @@ class SalesOrderService:
             company_id=company_id,
             **data,
         )
+        if held:
+            # Before the items: they reference the entities that the confirm locks.
+            lock_company_entities(so.company)
 
         if items_data:
             entity_ids = business_entity_ids_by_variant(
@@ -248,7 +259,22 @@ class SalesOrderService:
             SalesOrderItem.objects.bulk_create(order_items, batch_size=100)
 
         self._recalculate_totals(so)
+        if held and sent_status != SalesOrder.OrderStatus.RETURNED:
+            return self._confirm_synced_order(so, str(sent_status))
         return so
+
+    def _confirm_synced_order(self, so: SalesOrder, sent_status: str) -> SalesOrder:
+        """Take the stock and give the order the shop's status; a refused one stays pending."""
+        try:
+            # Atomic, so a refusal rolls back to here and the caller's transaction goes on.
+            confirmed = self.confirm_order_at(so, so.confirmed_date)
+        except (ValidationError, PeriodClosed) as e:
+            logger.warning(f"Could not confirm order {so.pk}, left pending: {e}")
+            return so
+        if sent_status != SalesOrder.OrderStatus.CONFIRMED:
+            confirmed.status = sent_status
+            confirmed.save(update_fields=["status", "udate"])
+        return confirmed
 
     @transaction.atomic
     def update_sales_order(self, so: SalesOrder, data: dict) -> SalesOrder:
@@ -347,34 +373,42 @@ class SalesOrderService:
         so.refresh_from_db()
         self._validate_transition(so.status, SalesOrder.OrderStatus.CONFIRMED)
 
-        items = list(so.items.select_related("product_variant").all())
+        items = list(
+            so.items.select_related("product_variant__product", "product_variant__mirror_of").all()
+        )
         if not items:
             raise ValidationError({"items": "Cannot confirm an order with no items."})
 
-        # Collect variant IDs for stock check
-        variant_ids = [item.product_variant.pk for item in items]
-        refuse_mirror_variants(getattr(so, "company_id"), variant_ids)
+        # A mirror and its source share one stock row, so quantities are checked together.
+        required: Counter[str] = Counter()
+        for item in items:
+            if item.product_variant.is_stopped_mirror:
+                raise ValidationError(
+                    f"Selling '{item.product_variant.sku_variant_code}' is stopped: "
+                    "it is a stopped mirrored product."
+                )
+            required[str(item.product_variant.stock_variant.pk)] += item.quantity
 
         # Lock and check stock
         pvw_map = {
-            str(pvw.product_variant.pk): pvw
-            for pvw in ProductVariantWarehouse.objects.select_for_update().filter(
-                warehouse_id=so.warehouse.pk,
-                product_variant_id__in=variant_ids,
-            )
+            str(getattr(pvw, "product_variant_id")): pvw
+            for pvw in ProductVariantWarehouse.objects.select_for_update()
+            .filter(warehouse_id=so.warehouse.pk, product_variant_id__in=list(required))
+            .order_by("pk")
         }
 
         for item in items:
-            pvw = pvw_map.get(str(item.product_variant.pk))
+            stock_id = str(item.product_variant.stock_variant.pk)
+            pvw = pvw_map.get(stock_id)
             if not pvw:
                 raise ValidationError(
                     f"No stock record found for variant {item.product_variant.pk} "
                     f"in warehouse {so.warehouse.pk}."
                 )
-            if pvw.available_qty < item.quantity:
+            if pvw.available_qty < required[stock_id]:
                 raise ValidationError(
                     f"Insufficient stock for variant {item.product_variant.name}. "
-                    f"Available: {pvw.available_qty}, Required: {item.quantity}."
+                    f"Available: {pvw.available_qty}, Required: {required[stock_id]}."
                 )
 
         cogs_service = CogsConsumptionService()
@@ -385,18 +419,19 @@ class SalesOrderService:
             cogs_service.consume_fifo(item, so.warehouse.pk, occurred_at)
 
             # Deduct stock
-            pvw = pvw_map[str(item.product_variant.pk)]
+            stock_id = item.product_variant.stock_variant.pk
+            pvw = pvw_map[str(stock_id)]
             pvw.physical_qty -= item.quantity
             pvw.save(update_fields=["physical_qty", "udate"])
 
             # Update variant total
-            variant = ProductVariant.objects.select_for_update().get(id=item.product_variant.pk)
+            variant = ProductVariant.objects.select_for_update().get(id=stock_id)
             variant.total_available_qty -= item.quantity
             variant.save(update_fields=["total_available_qty", "udate"])
 
             # Create stock movement
             StockMovement.objects.create(
-                product_variant_id=item.product_variant.pk,
+                product_variant_id=stock_id,
                 warehouse_id=so.warehouse.pk,
                 company_id=so.company.pk,
                 quantity=item.quantity,
@@ -426,7 +461,7 @@ class SalesOrderService:
         self._validate_transition(so.status, SalesOrder.OrderStatus.CANCELLED)
 
         if so.status == SalesOrder.OrderStatus.CONFIRMED:
-            items = list(so.items.select_related("product_variant").all())
+            items = list(so.items.select_related("product_variant__mirror_of").all())
             cogs_service = CogsConsumptionService()
 
             if so.confirmed_date and any(item.business_entity for item in items):
@@ -452,21 +487,22 @@ class SalesOrderService:
                 cogs_service.reverse_fifo(item, occurred_at)
 
                 # Restore stock in warehouse
+                stock_id = item.product_variant.stock_variant.pk
                 pvw = ProductVariantWarehouse.objects.select_for_update().get(
                     warehouse_id=so.warehouse.pk,
-                    product_variant_id=item.product_variant.pk,
+                    product_variant_id=stock_id,
                 )
                 pvw.physical_qty += item.quantity
                 pvw.save(update_fields=["physical_qty", "udate"])
 
                 # Restore variant total
-                variant = ProductVariant.objects.select_for_update().get(id=item.product_variant.pk)
+                variant = ProductVariant.objects.select_for_update().get(id=stock_id)
                 variant.total_available_qty += item.quantity
                 variant.save(update_fields=["total_available_qty", "udate"])
 
                 # Create return stock movement
                 StockMovement.objects.create(
-                    product_variant_id=item.product_variant.pk,
+                    product_variant_id=stock_id,
                     warehouse_id=so.warehouse.pk,
                     company_id=so.company.pk,
                     quantity=item.quantity,
@@ -634,7 +670,7 @@ class SalesReturnService:
                 "sales_order_item__company",
                 "sales_order_item__sales_order",
                 "sales_order_item__business_entity",
-                "product_variant",
+                "product_variant__mirror_of",
             ).all()
         )
 
@@ -692,23 +728,22 @@ class SalesReturnService:
             return_item.save(update_fields=["reversed_cogs_total", "udate"])
 
             # Restore warehouse stock
+            stock_id = return_item.product_variant.stock_variant.pk
             pvw = ProductVariantWarehouse.objects.select_for_update().get(
                 warehouse_id=so.warehouse.pk,
-                product_variant_id=return_item.product_variant.pk,
+                product_variant_id=stock_id,
             )
             pvw.physical_qty += return_item.quantity
             pvw.save(update_fields=["physical_qty", "udate"])
 
             # Restore variant total
-            variant = ProductVariant.objects.select_for_update().get(
-                id=return_item.product_variant.pk
-            )
+            variant = ProductVariant.objects.select_for_update().get(id=stock_id)
             variant.total_available_qty += return_item.quantity
             variant.save(update_fields=["total_available_qty", "udate"])
 
             # Create stock movement
             StockMovement.objects.create(
-                product_variant_id=return_item.product_variant.pk,
+                product_variant_id=stock_id,
                 warehouse_id=so.warehouse.pk,
                 company_id=so.company.pk,
                 quantity=return_item.quantity,

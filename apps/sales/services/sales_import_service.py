@@ -61,7 +61,8 @@ def build_sales_variant_map(
     mirrored |= mirror_sku_codes(company.pk, skus - matches.keys())
     if mirrored:
         raise ValidationError(
-            f"SKU codes of mirrored products cannot be sold: {', '.join(sorted(mirrored)[:10])}."
+            "SKU codes of mirrored products cannot be imported by this command: "
+            f"{', '.join(sorted(mirrored)[:10])}."
         )
     elsewhere, ambiguous = variants_by_sku(company.pk, skus - matches.keys())
     refused = sorted(elsewhere.keys() | ambiguous)

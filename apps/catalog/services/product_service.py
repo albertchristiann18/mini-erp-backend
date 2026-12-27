@@ -625,6 +625,25 @@ class ProductService:
             "kept_with_stock": [],
         }
 
+    @transaction.atomic
+    def set_mirror_active(self, product_id: str, company_id: str, is_active: bool) -> None:
+        """Stop or resume selling a mirrored product."""
+        product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
+        if getattr(product, "mirror_of_id") is None:
+            raise MirrorRefusedError("Only a mirrored product can be stopped or resumed")
+        product.is_active = is_active
+        product.save(update_fields=["is_active", "udate"])
+        self._push_mirror_stock(product, company_id)
+
+    def _push_mirror_stock(self, product: Product, company_id: str) -> None:
+        from apps.purchasing.services.purchasing_service import PurchaseOrderService
+
+        # The product update sends no stock: push 0 when stopped, the source's figure when resumed.
+        variant_ids = [str(pk) for pk in product.variants.values_list("id", flat=True)]
+        transaction.on_commit(
+            lambda: PurchaseOrderService()._trigger_shopee_sync_batch(variant_ids, company_id)
+        )
+
     def _trigger_shopee_product_update(self, product_id: str) -> None:
         from apps.catalog.models import Product
         from apps.marketplace.models import MarketplaceConnection
@@ -670,9 +689,12 @@ class ProductService:
         is_mirror = getattr(product, "mirror_of_id") is not None
         if is_mirror:
             _refuse_mirror_size_change(product, fields)
+        was_active = product.is_active
         for name, value in fields.items():
             setattr(product, name, value)
         product.save()
+        if is_mirror and product.is_active != was_active:
+            self._push_mirror_stock(product, company_id)
         if not is_mirror and fields.keys() & set(_SIZE_FIELDS):
             sync_mirror_variants([product])
         return product

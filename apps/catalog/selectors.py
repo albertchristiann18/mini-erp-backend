@@ -71,14 +71,14 @@ def mirror_variants(company_id: object, variant_ids: Iterable[object]) -> QueryS
 
 
 def refuse_mirror_variants(company_id: object, variant_ids: Iterable[object]) -> None:
-    """A mirrored product holds no stock: stock changes, purchases and sales are refused."""
+    """A mirrored product holds no stock: stock changes and purchases are refused."""
     code = (
         mirror_variants(company_id, variant_ids).values_list("sku_variant_code", flat=True).first()
     )
     if code is not None:
         raise ValidationError(
-            f"'{code}' belongs to a mirrored product, which takes no stock changes, "
-            "purchases or sales. Use the source product."
+            f"'{code}' belongs to a mirrored product, which takes no stock changes "
+            "or purchases. Use the source product."
         )
 
 

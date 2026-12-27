@@ -35,6 +35,7 @@ from apps.catalog.serializers import (
     ProductSerializer,
     ProductVariantStockSerializer,
     ReorderPhotosSerializer,
+    UpdateMirrorSerializer,
     UpdatePriceItemSerializer,
     UpdateVariantPriceSerializer,
 )
@@ -156,6 +157,20 @@ class ProductViewSet(viewsets.ModelViewSet):
             )
         data = self.get_serializer(self.get_queryset().get(pk=mirror.pk)).data
         return Response(data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["patch"], url_path="mirror")
+    def mirror(self, request: Request, pk: str | None = None) -> Response:
+        product = self.get_object()
+        serializer = UpdateMirrorSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        service = product_service.ProductService()
+        product_id = str(product.id)
+        with _refusal_as_400():
+            service.set_mirror_active(
+                product_id, str(product.company_id), serializer.validated_data["is_active"]
+            )
+        transaction.on_commit(lambda: service._trigger_shopee_product_update(product_id))
+        return Response(self.get_serializer(self.get_object()).data)
 
     def get_serializer_class(self) -> Type[Serializer]:
         if self.action == "create":
@@ -527,7 +542,12 @@ class ProductVariantStockViewSet(viewsets.ReadOnlyModelViewSet):
             return ProductVariant.objects.none()
         qs = (
             ProductVariant.objects.filter(is_active=True, company=self.request.user.profile.company)
-            .select_related("product", "product__category", "mirror_of")
+            .select_related(
+                "product",
+                "product__category",
+                "product__mirror_of__business_entity",
+                "mirror_of",
+            )
             .prefetch_related("product__product_suppliers", "product__photos")
         )
         search = self.request.query_params.get("search")

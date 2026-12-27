@@ -34,7 +34,7 @@ class CogsConsumptionService:
         if SalesOrderCogsDetail.objects.filter(sales_order_item=sales_order_item).exists():
             return list(SalesOrderCogsDetail.objects.filter(sales_order_item=sales_order_item))
 
-        variant_id = sales_order_item.product_variant.pk
+        variant_id = sales_order_item.product_variant.stock_variant.pk
         qty_needed = sales_order_item.quantity
 
         cogs_layers = list(
