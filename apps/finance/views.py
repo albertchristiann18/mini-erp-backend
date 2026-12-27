@@ -268,7 +268,7 @@ class AccountsPayableViewSet(viewsets.ModelViewSet):
             return AccountsPayable.objects.none()
         return AccountsPayable.objects.filter(
             company=self.request.user.profile.company
-        ).select_related("purchase_order")
+        ).select_related("purchase_order__buying_entity")
 
     @action(detail=True, methods=["get"], url_path=r"payments/(?P<payment_id>[^/.]+)/proof-file")
     def download_proof_file(
