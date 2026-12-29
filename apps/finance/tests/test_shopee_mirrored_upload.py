@@ -1,30 +1,18 @@
-from io import BytesIO
-
-from django.core.files.uploadedfile import SimpleUploadedFile
-from openpyxl import Workbook
 from rest_framework.response import Response
 from rest_framework.test import APITestCase
 
 from apps.catalog.models import Product
 from apps.finance.tests.factories import PeriodCloseFactory
+from apps.finance.tests.shopee_order_workbook import (
+    HEADERS,
+    orders_workbook,
+    post_orders,
+)
 from apps.inventory.models import ProductVariantWarehouse
 from apps.inventory.tests.factories import create_mirrored_stock
 from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder
 from core.factories import UserProfileFactory, WarehouseFactory
-
-HEADERS = [
-    "No. Pesanan",
-    "Status Pesanan",
-    "Waktu Pesanan Dibuat",
-    "Waktu Pembayaran Dilakukan",
-    "Waktu Pesanan Selesai",
-    "SKU Induk",
-    "Nomor Referensi SKU",
-    "Jumlah",
-    "Subtotal Pesanan",
-    "Harga Setelah Diskon",
-]
 
 
 class ShopeeMirroredUploadTest(APITestCase):
@@ -45,23 +33,8 @@ class ShopeeMirroredUploadTest(APITestCase):
         self.client.force_authenticate(user=self.admin.user)
 
     def _upload(self, state: str, paid: str, number: str = "SYN-1") -> Response:
-        workbook = Workbook()
-        sheet = workbook.active
-        assert sheet is not None
-        sheet.append(HEADERS)
-        sheet.append(
-            [number, state, "2026-04-02 10:00", paid, "", "", "SHIRT-S", "1", "10.000", "10.000"]
-        )
-        data = BytesIO()
-        workbook.save(data)
-        return self.client.post(
-            "/finance/uploads/shopee/pesanan/",
-            {
-                "channel": str(self.channel.id),
-                "file": SimpleUploadedFile("orders.xlsx", data.getvalue()),
-            },
-            format="multipart",
-        )
+        row = [number, state, "2026-04-02 10:00", paid, "", "", "SHIRT-S", "1", "10.000", "10.000"]
+        return post_orders(self.client, str(self.channel.id), orders_workbook(HEADERS, row))
 
     def _physical_qty(self) -> int:
         return ProductVariantWarehouse.objects.get(pk=self.stock.pk).physical_qty
@@ -80,13 +53,14 @@ class ShopeeMirroredUploadTest(APITestCase):
         )
         self.assertEqual(self._physical_qty(), 3)
 
-    def test_paying_an_order_on_a_stopped_mirror_refuses_the_file(self) -> None:
+    def test_paying_an_order_on_a_stopped_mirror_skips_the_order(self) -> None:
         self._upload("Belum Bayar", "-")
         Product.objects.filter(pk=self.mirror.pk).update(is_active=False)
 
         response = self._upload("Selesai", "2026-04-02 11:00")
 
-        self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn("stopped", str(response.data["file"]))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["skipped"][0]["order_number"], "SYN-1")
+        self.assertIn("stopped", response.data["skipped"][0]["reason"])
         self.assertEqual(SalesOrder.objects.get().status, SalesOrder.OrderStatus.PENDING)
         self.assertEqual(self._physical_qty(), 5)

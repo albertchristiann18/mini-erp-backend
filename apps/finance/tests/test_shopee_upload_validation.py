@@ -1,28 +1,17 @@
-from io import BytesIO
-
-from django.core.files.uploadedfile import SimpleUploadedFile
-from openpyxl import Workbook
+from rest_framework.response import Response
 from rest_framework.test import APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.finance.models import AccountsReceivable
 from apps.finance.tests.factories import PeriodCloseFactory
+from apps.finance.tests.shopee_order_workbook import (
+    HEADERS,
+    orders_workbook,
+    post_orders,
+)
 from apps.marketplace.tests.factories import MarketplaceConnectionFactory
 from apps.sales.models import SalesOrder
 from core.factories import UserProfileFactory, WarehouseFactory
-
-HEADERS = [
-    "No. Pesanan",
-    "Status Pesanan",
-    "Waktu Pesanan Dibuat",
-    "Waktu Pembayaran Dilakukan",
-    "Waktu Pesanan Selesai",
-    "SKU Induk",
-    "Nomor Referensi SKU",
-    "Jumlah",
-    "Subtotal Pesanan",
-    "Harga Setelah Diskon",
-]
 
 
 class ShopeeUploadValidationTest(APITestCase):
@@ -40,24 +29,8 @@ class ShopeeUploadValidationTest(APITestCase):
         self.variant = ProductVariantFactory(product=product, company=self.admin.company)
         self.client.force_authenticate(user=self.admin.user)
 
-    def workbook(self, headers: list, row: list | None = None) -> bytes:
-        workbook = Workbook()
-        sheet = workbook.active
-        assert sheet is not None
-        sheet.append(headers)
-        if row:
-            sheet.append(row)
-        data = BytesIO()
-        workbook.save(data)
-        return data.getvalue()
-
-    def upload(self, content: bytes) -> int:
-        response = self.client.post(
-            "/finance/uploads/shopee/pesanan/",
-            {"channel": str(self.channel.id), "file": SimpleUploadedFile("orders.xlsx", content)},
-            format="multipart",
-        )
-        return response.status_code
+    def upload(self, content: bytes) -> Response:
+        return post_orders(self.client, str(self.channel.id), content)
 
     def test_rejects_corrupt_and_invalid_headers(self) -> None:
         PeriodCloseFactory(
@@ -67,24 +40,24 @@ class ShopeeUploadValidationTest(APITestCase):
         )
         for content in (
             b"not a zip",
-            self.workbook(HEADERS[:-1]),
-            self.workbook(HEADERS + [HEADERS[0]]),
+            orders_workbook(HEADERS[:-1]),
+            orders_workbook(HEADERS + [HEADERS[0]]),
         ):
             with self.subTest(content=content[:10]):
-                self.assertEqual(self.upload(content), 400)
+                self.assertEqual(self.upload(content).status_code, 400)
 
     def test_requires_active_warehouse_and_openings(self) -> None:
-        self.assertEqual(self.upload(b"bad"), 409)
+        self.assertEqual(self.upload(b"bad").status_code, 409)
         self.channel.default_warehouse = None
         self.channel.save(update_fields=["default_warehouse"])
-        self.assertEqual(self.upload(b"bad"), 400)
+        self.assertEqual(self.upload(b"bad").status_code, 400)
         self.channel.default_warehouse = self.warehouse
         self.channel.save(update_fields=["default_warehouse"])
         self.warehouse.is_active = False
         self.warehouse.save(update_fields=["is_active"])
-        self.assertEqual(self.upload(b"bad"), 400)
+        self.assertEqual(self.upload(b"bad").status_code, 400)
 
-    def test_rejects_closed_period_without_booking(self) -> None:
+    def test_a_closed_month_skips_the_order_without_booking(self) -> None:
         PeriodCloseFactory(
             company=self.admin.company,
             business_entity=self.channel.business_entity,
@@ -108,7 +81,12 @@ class ShopeeUploadValidationTest(APITestCase):
             "100",
             "100",
         ]
-        self.assertEqual(self.upload(self.workbook(HEADERS, row)), 409)
+        response = self.upload(orders_workbook(HEADERS, row))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data["skipped"],
+            [{"order_number": "SYNTHETIC", "reason": "The month is closed."}],
+        )
         self.assertEqual(SalesOrder.objects.count(), 0)
         self.assertEqual(AccountsReceivable.objects.count(), 0)
 
@@ -139,5 +117,7 @@ class ShopeeUploadValidationTest(APITestCase):
                     subtotal,
                     price,
                 ]
-                self.assertEqual(self.upload(self.workbook(HEADERS, row)), 400)
+                response = self.upload(orders_workbook(HEADERS, row))
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.data["skipped"][0]["order_number"], "SYNTHETIC")
         self.assertEqual(SalesOrder.objects.count(), 0)

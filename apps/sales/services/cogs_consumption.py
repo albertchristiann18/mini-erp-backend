@@ -51,7 +51,8 @@ class CogsConsumptionService:
         total_available = sum(layer.remaining_qty for layer in cogs_layers)
         if total_available < qty_needed:
             raise ValidationError(
-                f"Insufficient COGS layers for variant {variant_id}. "
+                "Insufficient COGS layers for variant "
+                f"{sales_order_item.product_variant.sku_variant_code}. "
                 f"Need {qty_needed}, available {total_available}."
             )
 

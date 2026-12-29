@@ -39,6 +39,9 @@ from apps.sales.services.sales_service import SalesOrderService, SalesReturnServ
 from core.models import Company
 from core.parsers.shopee_order_export import money, order_time, read_orders
 
+UPLOAD_PARTIAL = "PARTIAL"  # an order was skipped or held
+UPLOAD_COMPLETE = "COMPLETE"
+
 
 @transaction.atomic
 def upload_orders(company: Company, channel: str, file: UploadedFile) -> dict:
@@ -70,26 +73,6 @@ def upload_orders(company: Company, channel: str, file: UploadedFile) -> dict:
         number = row["No. Pesanan"]
         if not isinstance(number, str) or not number.strip() or len(number) > 255:
             raise ValidationError({"file": "Invalid order number."})
-        status = row["Status Pesanan"]
-        if status not in (
-            "Selesai",
-            "Dikirim",
-            "Sedang Dikirim",
-            "Perlu Dikirim",
-            "Telah Dikirim",
-            "Pesanan diterima",
-            "Batal",
-            "Belum Bayar",
-        ) and not (isinstance(status, str) and status.casefold().startswith("pesanan diterima")):
-            raise ValidationError({"file": "Unsupported order status."})
-        if row.get("Status Pembatalan/ Pengembalian") not in (
-            None,
-            "",
-            "Tidak ada",
-            "Batal",
-            "Permintaan Disetujui",
-        ):
-            raise ValidationError({"file": "Unsupported return status."})
         groups[number.strip()].append(row)
     if not groups:
         raise ValidationError({"file": "The workbook has no orders."})
@@ -117,7 +100,6 @@ def _apply_orders(
     resolutions: dict[str, str] | None = None,
     locked_holds: list[HeldShopeeOrder] | None = None,
 ) -> dict[str, Any]:
-    created = updated = held_count = 0
     request_time = timezone.now()
     candidate_ids = set(
         SalesOrderItem.objects.filter(
@@ -154,10 +136,9 @@ def _apply_orders(
     for rows in groups.values():
         for row in rows:
             sku = row["Nomor Referensi SKU"] or row["SKU Induk"]
-            if not isinstance(sku, str) or not sku.strip() or len(sku.strip()) > 255:
-                raise ValidationError({"file": "Invalid SKU or quantity."})
-            row["Nomor Referensi SKU"] = sku.strip()
-    warnings = []
+            # A blank SKU stays as it is, so the order is refused, not given the parent SKU.
+            if isinstance(sku, str) and sku.strip():
+                row["Nomor Referensi SKU"] = sku.strip()
     service = SalesOrderService()
     existing_orders = {
         (order.sales_channel.pk, order.marketplace_order_number): order
@@ -274,11 +255,55 @@ def _apply_orders(
     cancelled_orders = []
     confirmed_orders = []
     zeroed_receivables = []
-    new_returns = []
-    for key, rows in groups.items():
+
+    def apply_order(key: tuple[Any, str], rows: list[dict[str, Any]]) -> tuple[int, int]:
         channel_id, number = key
         sales_channel, warehouse = channels[channel_id]
         entity = sales_channel.business_entity
+        existing = existing_orders.get(key)
+        booked_items = list(existing.items.all()) if existing else []
+        if existing and any(
+            item.company != company
+            or item.product_variant.company != company
+            or item.product_variant.product.company != company
+            for item in booked_items
+        ):
+            raise ValidationError({"file": "An existing order has invalid company ownership."})
+        if existing:
+            entity_ids = {
+                item.business_entity.pk if item.business_entity else None for item in booked_items
+            }
+            if len(entity_ids) != 1 or None in entity_ids or not entity_ids.issubset(entities):
+                raise ValidationError({"file": "An existing order has an invalid business entity."})
+            event_entity_id = next(iter(entity_ids))
+        else:
+            event_entity_id = entity.pk
+        if event_entity_id not in openings:
+            raise OpeningsConflict(OPENINGS_REQUIRED)
+        opening_end = openings[event_entity_id]
+        for row in rows:
+            status = row["Status Pesanan"]
+            if status not in (
+                "Selesai",
+                "Dikirim",
+                "Sedang Dikirim",
+                "Perlu Dikirim",
+                "Telah Dikirim",
+                "Pesanan diterima",
+                "Batal",
+                "Belum Bayar",
+            ) and not (
+                isinstance(status, str) and status.casefold().startswith("pesanan diterima")
+            ):
+                raise ValidationError({"file": "Unsupported order status."})
+            if row.get("Status Pembatalan/ Pengembalian") not in (
+                None,
+                "",
+                "Tidak ada",
+                "Batal",
+                "Permintaan Disetujui",
+            ):
+                raise ValidationError({"file": "Unsupported return status."})
         first = rows[0]
         cancelled = first["Status Pesanan"] == "Batal"
         pending = first["Status Pesanan"] == "Belum Bayar"
@@ -356,7 +381,6 @@ def _apply_orders(
             if sku in lines and lines[sku][1] != price:
                 raise ValidationError({"file": "Duplicate SKU prices differ."})
             lines[sku] = (lines.get(sku, (0, price))[0] + quantity, price)
-        existing = existing_orders.get(key)
         hold = holds.get(key)
         event_times = {}
         for event, active in (
@@ -379,26 +403,6 @@ def _apply_orders(
             overrides.update(hold.resolved_variants)
         if resolutions:
             overrides.update({sku: variant for sku, variant in resolutions.items() if sku in lines})
-        booked_items = list(existing.items.all()) if existing else []
-        if existing and any(
-            item.company != company
-            or item.product_variant.company != company
-            or item.product_variant.product.company != company
-            for item in booked_items
-        ):
-            raise ValidationError({"file": "An existing order has invalid company ownership."})
-        if existing:
-            entity_ids = {
-                item.business_entity.pk if item.business_entity else None for item in booked_items
-            }
-            if len(entity_ids) != 1 or None in entity_ids or not entity_ids.issubset(entities):
-                raise ValidationError({"file": "An existing order has an invalid business entity."})
-            event_entity_id = next(iter(entity_ids))
-        else:
-            event_entity_id = entity.pk
-        if event_entity_id not in openings:
-            raise OpeningsConflict(OPENINGS_REQUIRED)
-        opening_end = openings[event_entity_id]
         variants = (
             {
                 item.product_variant.sku_variant_code: item.product_variant
@@ -475,8 +479,7 @@ def _apply_orders(
                     resolved_variants=overrides,
                 )
             )
-            held_count += 1
-            continue
+            return 0, 0
         canonical = {}
         for sku, (quantity, price) in lines.items():
             variant_id = str(variants[sku].pk)
@@ -486,6 +489,7 @@ def _apply_orders(
             if canonical[variant_id][0] > 2147483647:
                 raise ValidationError({"file": "Invalid SKU or quantity."})
         if existing:
+            changed = 0
             old_metadata = (
                 existing.shopee_paid_date,
                 existing.shopee_sku_overrides,
@@ -527,7 +531,7 @@ def _apply_orders(
                         raise ValidationError({"file": error.messages}) from error
                 existing.confirmed_date = paid
                 confirmed_orders.append(existing)
-                updated += 1
+                changed = 1
             if cancelled and existing.status != SalesOrder.OrderStatus.CANCELLED:
                 if existing.shopee_fulfilled or fulfilled:
                     raise ValidationError({"file": "This order requires refund handling."})
@@ -549,9 +553,6 @@ def _apply_orders(
                         raise ValidationError({"file": "This order requires refund handling."})
                     check_period(event_entity_id, moment)
                     snapshot = snapshots[existing.pk]
-                    warnings = [
-                        "Some cancellations were recorded using the upload time because the Shopee export did not include a cancellation date."
-                    ]
                     receivable.expected_amount = 0
                     zeroed_receivables.append(receivable)
                 try:
@@ -561,7 +562,7 @@ def _apply_orders(
                 existing.cancellation_cogs = snapshot
                 existing.cancelled_date = moment
                 cancelled_orders.append(existing)
-                updated += 1
+                changed = 1
             if (fulfilled and not existing.shopee_fulfilled) or (
                 completion and not existing.shopee_completed_date
             ):
@@ -591,7 +592,7 @@ def _apply_orders(
                 metadata_orders.append(existing)
             if hold:
                 removed_holds.append(hold.pk)
-            continue
+            return 0, changed
         opening_end = openings[entity.pk]
         if paid and paid > opening_end and not cancelled:
             check_period(entity.pk, paid)
@@ -637,35 +638,56 @@ def _apply_orders(
         if not cancelled and any(
             row.get("Status Pembatalan/ Pengembalian") == "Permintaan Disetujui" for row in rows
         ):
-            new_returns.append(
-                (order, rows, variants, event_times.get("refund", request_time), entity.pk)
-            )
-        created += 1
-    clear_skipped_sync_orders(
-        company,
-        "SHOPEE",
-        {number for _, number in groups}
-        - {hold.marketplace_order_number for hold in pending_holds},
-    )
-    if confirmed_orders:
-        SalesOrder.objects.bulk_update(confirmed_orders, ["confirmed_date"])
-    if new_returns:
-        items_by_order = defaultdict(dict)
-        for item in SalesOrderItem.objects.filter(
-            sales_order__in=[entry[0] for entry in new_returns]
-        ).select_related("sales_order", "product_variant"):
-            items_by_order[item.sales_order.pk][str(item.product_variant.pk)] = item
-        for order, rows, variants, moment, entity_id in new_returns:
             _apply_return(
                 order,
                 rows,
                 variants,
-                items_by_order[order.pk],
+                {
+                    str(item.product_variant.pk): item
+                    for item in SalesOrderItem.objects.filter(sales_order=order).select_related(
+                        "sales_order", "product_variant"
+                    )
+                },
                 {},
                 False,
-                moment,
-                partial(check_period, entity_id),
+                event_times.get("refund", request_time),
+                partial(check_period, entity.pk),
             )
+        return 1, 0
+
+    created = updated = 0
+    recorded = []
+    skipped = []
+    batches: tuple[list[Any], ...] = (
+        pending_holds,
+        removed_holds,
+        metadata_orders,
+        cancelled_orders,
+        confirmed_orders,
+        zeroed_receivables,
+    )
+    for key, rows in groups.items():
+        sizes = [len(batch) for batch in batches]
+        try:
+            with transaction.atomic():
+                new, changed = apply_order(key, rows)
+        except (ValidationError, PeriodClosed) as error:
+            skipped.append({"order_number": key[1], "reason": _reason(error)})
+            for batch, size in zip(batches, sizes):
+                del batch[size:]
+            continue
+        recorded.append(key)
+        created += new
+        updated += changed
+    clear_skipped_sync_orders(
+        company,
+        "SHOPEE",
+        {number for _, number in groups}
+        - {hold.marketplace_order_number for hold in pending_holds}
+        - {entry["order_number"] for entry in skipped},
+    )
+    if confirmed_orders:
+        SalesOrder.objects.bulk_update(confirmed_orders, ["confirmed_date"])
     if cancelled_orders:
         SalesOrder.objects.bulk_update(cancelled_orders, ["cancelled_date", "cancellation_cogs"])
     if zeroed_receivables:
@@ -689,16 +711,25 @@ def _apply_orders(
         )
     if removed_holds:
         HeldShopeeOrder.objects.filter(company=company, pk__in=removed_holds).delete()
-    result: dict = {"created": created, "updated": updated, "held": held_count, "mismatches": 0}
-    if warnings:
-        result["warnings"] = warnings
+    result: dict = {
+        "status": UPLOAD_PARTIAL if skipped or pending_holds else UPLOAD_COMPLETE,
+        "created": created,
+        "updated": updated,
+        "held": len(pending_holds),
+        "mismatches": 0,
+        "skipped": skipped,
+    }
+    if zeroed_receivables:
+        result["warnings"] = [
+            "Some cancellations were recorded using the upload time because the Shopee export did not include a cancellation date."
+        ]
     from apps.finance.services.shopee_income_upload_service import retry_unknown_income_holds
 
     retry_keys = set(
         ShopeeIncomeEntry.objects.filter(
             company=company,
             channel_id__in=channels,
-            order_number__in=[number for _, number in groups],
+            order_number__in=[number for _, number in recorded],
             applied=False,
             hold_details__contains=[{"type": "unknown_order"}],
         ).values_list("channel_id", "order_number")
@@ -706,7 +737,7 @@ def _apply_orders(
     for channel_id in channels:
         numbers = [
             number
-            for group_channel, number in groups
+            for group_channel, number in recorded
             if group_channel == channel_id and (channel_id, number) in retry_keys
         ]
         if numbers:
@@ -714,6 +745,20 @@ def _apply_orders(
                 partial(retry_unknown_income_holds, company, str(channel_id), numbers), robust=True
             )
     return result
+
+
+def _reason(error: ValidationError | PeriodClosed) -> str:
+    if isinstance(error, PeriodClosed):
+        return "The month is closed."
+
+    def messages(detail: Any) -> list[str]:
+        if isinstance(detail, dict):
+            detail = list(detail.values())
+        if isinstance(detail, list):
+            return [message for item in detail for message in messages(item)]
+        return [str(detail)]
+
+    return " ".join(messages(error.detail))
 
 
 def _returned_quantity(row: dict[str, Any]) -> int:
@@ -937,7 +982,7 @@ def fix_held_orders(company: Company, sku: str, product: str) -> dict[str, Any]:
     if not selected_holds:
         if invalid_booked:
             raise ValidationError({"product": "Product variant is not on the booked order."})
-        return {"created": 0}
+        return {"created": 0, "skipped": []}
     result = _apply_orders(
         company,
         {(hold.channel.pk, hold.marketplace_order_number): hold.payload for hold in selected_holds},
@@ -945,7 +990,7 @@ def fix_held_orders(company: Company, sku: str, product: str) -> dict[str, Any]:
         {sku: str(variant.pk)},
         selected_holds,
     )
-    response: dict[str, Any] = {"created": result["created"]}
+    response: dict[str, Any] = {"created": result["created"], "skipped": result["skipped"]}
     if "warnings" in result:
         response["warnings"] = result["warnings"]
     return response

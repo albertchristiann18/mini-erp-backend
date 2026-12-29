@@ -404,6 +404,7 @@ class HeldShopeeOrdersTest(APITestCase):
             format="multipart",
         )
         self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        self.assertEqual(response.data["skipped"], [])
         self.assertEqual(SalesOrder.objects.count(), 2)
         self.assertEqual(AccountsReceivable.objects.count(), 2)
         response = self.client.get("/finance/held-orders/")
@@ -454,7 +455,11 @@ class HeldShopeeOrdersTest(APITestCase):
             },
             format="multipart",
         )
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data["skipped"],
+            [{"order_number": "INVALID-RETURN", "reason": "Invalid returned quantity."}],
+        )
         self.assertEqual(self.client.get("/finance/held-orders/").data["count"], 1)
         wrong_variant = ProductVariantFactory(product=product, company=admin.company)
         response = self.client.post(
@@ -485,6 +490,7 @@ class HeldShopeeOrdersTest(APITestCase):
         self.assertEqual(response.data["created"], 0)
         self.assertEqual(response.data["updated"], 0)
         self.assertEqual(response.data["held"], 0)
+        self.assertEqual(response.data["skipped"], [])
         stock.refresh_from_db()
         self.assertEqual(stock.physical_qty, booked_stock)
         self.assertEqual(
@@ -553,6 +559,9 @@ class HeldShopeeOrdersTest(APITestCase):
             },
             format="multipart",
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("Order total exceeds the allowed amount.", str(response.data))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data["skipped"],
+            [{"order_number": "TOO-LARGE", "reason": "Order total exceeds the allowed amount."}],
+        )
         self.assertEqual(self.client.get("/finance/held-orders/").data["count"], 0)

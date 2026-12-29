@@ -88,6 +88,7 @@ class ShopeeOrderUploadTest(APITestCase):
                     format="multipart",
                 )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
         order = SalesOrder.objects.get()
         self.assertEqual(order.shopee_paid_date, datetime(2026, 4, 2, 4, tzinfo=timezone.utc))
         self.assertEqual(order.cancelled_date, moment)
@@ -164,6 +165,7 @@ class ShopeeOrderUploadTest(APITestCase):
                     format="multipart",
                 )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
             self.assertEqual(SalesOrder.objects.get().status, expected)
             if expected == SalesOrder.OrderStatus.PENDING:
                 PeriodCloseFactory(
@@ -243,6 +245,7 @@ class ShopeeOrderUploadTest(APITestCase):
             format="multipart",
         )
         self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        self.assertEqual(response.data["skipped"], [])
         order = SalesOrder.objects.get()
         self.assertEqual(order.status, SalesOrder.OrderStatus.PENDING)
         self.assertEqual(AccountsReceivable.objects.count(), 0)
@@ -262,8 +265,16 @@ class ShopeeOrderUploadTest(APITestCase):
             {"channel": str(channel.id), "file": upload(True)},
             format="multipart",
         )
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["code"], "period_closed")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data["skipped"],
+            [{"order_number": "SYNTHETIC-PENDING", "reason": "The month is closed."}],
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, SalesOrder.OrderStatus.PENDING)
+        self.assertEqual(AccountsReceivable.objects.count(), 0)
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 10)
         historical_close.delete()
         for _ in range(2):
             response = self.client.post(
@@ -272,6 +283,7 @@ class ShopeeOrderUploadTest(APITestCase):
                 format="multipart",
             )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
         order.refresh_from_db()
         self.assertEqual(order.status, SalesOrder.OrderStatus.CONFIRMED)
         self.assertEqual(order.warehouse, warehouse)
@@ -357,6 +369,7 @@ class ShopeeOrderUploadTest(APITestCase):
                     format="multipart",
                 )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
         returned_order = SalesReturn.objects.get()
         self.assertEqual(returned_order.refund_date, moment)
         self.assertEqual(returned_order.items.get().quantity, 1)
@@ -372,9 +385,13 @@ class ShopeeOrderUploadTest(APITestCase):
             {"channel": str(channel.id), "file": upload(False, "Batal")},
             format="multipart",
         )
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["skipped"][0]["order_number"], "SYNTHETIC-RETURN")
         stock.refresh_from_db()
         self.assertEqual(stock.physical_qty, 8)
+        self.assertEqual(SalesOrder.objects.get().status, order.status)
+        self.assertEqual(AccountsReceivable.objects.get().expected_amount, Decimal("119000"))
+        self.assertEqual(SalesReturn.objects.count(), 1)
 
     def test_foreign_channel_is_not_found(self) -> None:
         admin = UserProfileFactory(role="admin")
@@ -495,6 +512,7 @@ class ShopeeOrderUploadTest(APITestCase):
                 format="multipart",
             )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
         self.assertEqual(SalesOrder.objects.count(), 1)
         self.assertEqual(AccountsReceivable.objects.get().expected_amount, Decimal("139000"))
         stock.refresh_from_db()
@@ -510,6 +528,7 @@ class ShopeeOrderUploadTest(APITestCase):
                     format="multipart",
                 )
             self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["skipped"], [])
             if moment == cancelled_at:
                 self.assertEqual(
                     response.data["warnings"],
