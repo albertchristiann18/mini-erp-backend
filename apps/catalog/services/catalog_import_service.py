@@ -50,6 +50,7 @@ class CatalogImportService:
         from apps.catalog.models import Category, Product, ProductVariant
         from apps.catalog.selectors import products_by_sku, variants_by_sku
         from apps.catalog.services.product_service import sync_mirror_variants
+        from apps.finance.services.period_service import lock_company_entities
         from apps.inventory.models import ProductVariantWarehouse, Warehouse
         from apps.purchasing.models import ProductSupplier, Supplier
 
@@ -176,6 +177,8 @@ class CatalogImportService:
 
         # Fetch all products (existing + new) for this company that match our sku_codes
         all_sku_codes = [r.sku_code for r in master_sku_rows]
+        # Before the lookups that place stock: a role swap holds this lock while moving it.
+        lock_company_entities(company)
         # A code held by more than one entity is left out: nothing is attached to a guess.
         products, ambiguous_products = products_by_sku(company.pk, all_sku_codes)
         sku_to_product_id = {sku: str(product.pk) for sku, product in products.items()}

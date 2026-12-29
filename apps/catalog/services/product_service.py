@@ -12,7 +12,7 @@ import ulid
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 from django.db import IntegrityError, transaction
-from django.db.models import QuerySet
+from django.db.models import OuterRef, QuerySet, Subquery
 from django.db.models.fields.files import FieldFile
 from django.utils import timezone
 from PIL import Image
@@ -29,6 +29,18 @@ logger = logging.getLogger(__name__)
 MAX_PRODUCT_PHOTOS = 9
 MAX_CATALOG_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_CATALOG_PHOTO_PIXELS = 25_000_000
+_STOCK_FIGURES = (
+    "total_incoming_qty",
+    "total_outgoing_qty",
+    "total_available_qty",
+    "current_cogs",
+)
+_PURCHASE_PRICE_FIELDS = (
+    "last_unit_price_foreign",
+    "last_currency",
+    "last_discounted_unit_price_foreign",
+    "price_updated_at",
+)
 CATALOG_PHOTO_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp"}
 
 
@@ -681,9 +693,11 @@ class ProductService:
     def update_product(self, product_id: str, company_id: str, changes: dict[str, Any]) -> Product:
         fields = dict(changes)
         if "business_entity_id" in fields:
-            product = self.move_to_business_entity(
-                product_id, fields.pop("business_entity_id"), company_id
-            )
+            entity_id = fields.pop("business_entity_id")
+            product = self.move_to_business_entity(product_id, entity_id, company_id)
+            # Only a swap leaves the entity as it was; the form's is_active would undo its stop.
+            if str(getattr(product, "business_entity_id")) != str(entity_id):
+                fields.pop("is_active", None)
         else:
             product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
         is_mirror = getattr(product, "mirror_of_id") is not None
@@ -705,7 +719,20 @@ class ProductService:
         self, product_id: str, business_entity_id: str | None, company_id: str
     ) -> Product:
         from apps.marketplace.models import BusinessEntity, ProductEntityConflict
+        from apps.purchasing.models import PurchaseOrderDetail
 
+        # Unlocked first look: the form always sends the entity, so only a swap takes these locks.
+        swap_expected = (
+            business_entity_id is not None
+            and Product.objects.filter(
+                mirror_of_id=product_id,
+                company_id=company_id,
+                business_entity_id=business_entity_id,
+            ).exists()
+        )
+        locked_order_ids = (
+            self._lock_orders_and_entities(product_id, company_id) if swap_expected else []
+        )
         try:
             product = Product.objects.select_for_update().get(id=product_id, company_id=company_id)
             business_entity = (
@@ -723,17 +750,27 @@ class ProductService:
                 raise MirrorRefusedError(
                     "A mirrored product's business entity cannot be changed", "business_entity"
                 )
-            clashing_mirrors = (
-                product.mirrors.all()
-                if business_entity is None
-                else product.mirrors.filter(business_entity=business_entity)
-            )
-            if clashing_mirrors.exists():
+            if business_entity is None and product.mirrors.exists():
                 raise MirrorRefusedError(
-                    "Cannot clear the business entity of a mirrored product, "
-                    "or move it to an entity that mirrors it",
-                    "business_entity",
+                    "Cannot clear the business entity of a mirrored product", "business_entity"
                 )
+            if (
+                business_entity is not None
+                and product.mirrors.filter(business_entity=business_entity).exists()
+            ):
+                if not swap_expected:
+                    raise MirrorRefusedError(
+                        "A mirror was just added for this business entity: save again",
+                        "business_entity",
+                    )
+                # An order not locked above may have gained a line while we waited.
+                lines = PurchaseOrderDetail.objects.filter(product_variant__product=product)
+                if lines.exclude(purchase_order__in=locked_order_ids).exists():
+                    raise MirrorRefusedError(
+                        "An order line was just added for this product: save again",
+                        "business_entity",
+                    )
+                return self._swap_with_mirror(product, business_entity.id, company_id)
             if business_entity is None and self._has_stock_or_open_orders(product):
                 raise EntityClearRefusedError(
                     "Cannot clear the business entity while the product has stock "
@@ -767,6 +804,112 @@ class ProductService:
                 new_entity_id,
             )
         return product
+
+    def _lock_orders_and_entities(self, product_id: str, company_id: str) -> list[Any]:
+        """A swap's first locks: the orders with a line on the source, then the entities.
+        Returns the locked order ids."""
+        from apps.finance.services.period_service import lock_company_entities
+        from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
+        from core.models import Company
+
+        lines = PurchaseOrderDetail.objects.filter(product_variant__product_id=product_id)
+        order_ids = list(
+            PurchaseOrder.objects.select_for_update()
+            .filter(company_id=company_id, pk__in=lines.values("purchase_order"))
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        lock_company_entities(Company.objects.get(pk=company_id))
+        return order_ids
+
+    def _swap_with_mirror(self, source: Product, entity_id: Any, company_id: str) -> Product:
+        """The mirror of `entity_id` becomes the source. Only links and stock rows change:
+        ownership is stored on the rows, and each side keeps its codes and listings."""
+        from apps.inventory.models import ProductCogs, ProductVariantWarehouse, StockMovement
+        from apps.purchasing.models import ProductSupplier, PurchaseOrderDetail
+
+        # Lock order matches order confirm: stock row, layer, variant.
+        mirrors = list(Product.objects.select_for_update().filter(mirror_of=source).order_by("pk"))
+        mirror = next(m for m in mirrors if getattr(m, "business_entity_id") == entity_id)
+        list(
+            ProductVariantWarehouse.objects.select_for_update(of=("self",))
+            .filter(product_variant__product=source)
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        list(
+            ProductCogs.objects.select_for_update(of=("self",))
+            .filter(product_variant__product=source)
+            .order_by("transaction_date", "cdate", "pk")
+            .values_list("pk", flat=True)
+        )
+        family = ProductVariant.objects.filter(product__in=[source, *mirrors]).order_by("pk")
+        list(family.select_for_update().values_list("pk", flat=True))
+        sync_mirror_variants([source])
+        variants = list(family.all())
+        # The mirror's variant for each source variant.
+        partners = {
+            getattr(v, "mirror_of_id"): v for v in variants if getattr(v, "product_id") == mirror.pk
+        }
+        source_variant_ids = list(partners)
+        now = timezone.now()
+
+        # While the mirror's links still say which variant replaces which.
+        partner_id = Subquery(
+            ProductVariant.objects.filter(
+                product=mirror, mirror_of=OuterRef("product_variant")
+            ).values("pk")
+        )
+        ProductVariantWarehouse.objects.filter(product_variant__in=source_variant_ids).update(
+            product_variant=partner_id, udate=now
+        )
+        ProductCogs.objects.filter(product_variant__in=source_variant_ids).update(
+            product_variant=partner_id, udate=now
+        )
+        StockMovement.objects.filter(product_variant__in=source_variant_ids).update(
+            product_variant=partner_id, udate=now
+        )
+        PurchaseOrderDetail.objects.filter(product_variant__in=source_variant_ids).update(
+            product_variant=partner_id, udate=now
+        )
+
+        for variant in variants:
+            if getattr(variant, "product_id") == source.pk:
+                partner = partners[variant.pk]
+                for name in _STOCK_FIGURES:
+                    setattr(partner, name, getattr(variant, name))
+                    setattr(variant, name, 0)
+                for name in _PURCHASE_PRICE_FIELDS:
+                    setattr(partner, name, getattr(variant, name))
+                    setattr(variant, name, None)
+                variant.mirror_of = partner
+            elif getattr(variant, "product_id") == mirror.pk:
+                variant.mirror_of = None
+            else:
+                variant.mirror_of = partners[getattr(variant, "mirror_of_id")]
+            variant.udate = now  # bulk_update skips auto_now
+        ProductVariant.objects.bulk_update(
+            variants, ["mirror_of", *_STOCK_FIGURES, *_PURCHASE_PRICE_FIELDS, "udate"]
+        )
+
+        # A stopped link stays stopped, on whichever side is not the buyer.
+        mirror.is_active, source.is_active = source.is_active, mirror.is_active
+        mirror.total_qty, mirror.total_cogs = source.total_qty, source.total_cogs
+        source.total_qty = source.total_cogs = 0
+        products = [source, *mirrors]
+        for product in products:
+            product.mirror_of = None if product.pk == mirror.pk else mirror
+            product.udate = now
+        Product.objects.bulk_update(
+            products, ["mirror_of", "is_active", "total_qty", "total_cogs", "udate"]
+        )
+
+        ProductSupplier.objects.filter(product=source).exclude(
+            supplier__in=ProductSupplier.objects.filter(product=mirror).values("supplier")
+        ).update(product=mirror, udate=now)
+        self._push_mirror_stock(mirror, company_id)
+        logger.info("Product %s swapped roles with its mirror %s", source.pk, mirror.pk)
+        return Product.objects.get(pk=source.pk)
 
     def _has_stock_or_open_orders(self, product: Product) -> bool:
         from apps.inventory.models import ProductCogs, ProductVariantWarehouse

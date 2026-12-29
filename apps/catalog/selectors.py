@@ -85,8 +85,17 @@ def refuse_mirror_variants(company_id: object, variant_ids: Iterable[object]) ->
 def check_purchase_variants(
     company_id: object, variant_ids: Iterable[object], buying_entity_id: object
 ) -> None:
-    """Purchase lines take no mirror, and a mirrored source is bought by its own entity only."""
+    """Purchase lines take no mirror, and a mirrored source is bought by its own entity only.
+    Locks the variants' products until the transaction ends."""
     ids = list(variant_ids)
+    # Waits out a role swap, so the mirror state read below is the settled one.
+    products = ProductVariant.objects.filter(company_id=company_id, pk__in=ids).values("product")
+    list(
+        Product.objects.select_for_update(no_key=True)
+        .filter(pk__in=products)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
     refuse_mirror_variants(company_id, ids)
     code = (
         ProductVariant.objects.filter(
