@@ -74,6 +74,12 @@ class AccountsPayableSerializer(serializers.ModelSerializer):
     po_number = serializers.CharField(source="purchase_order.purchase_order_number", read_only=True)
     purchase_order = serializers.CharField(source="purchase_order.id", read_only=True)
     supplier_name = serializers.CharField(source="purchase_order.supplier_name", read_only=True)
+    buying_entity_id = serializers.CharField(
+        source="purchase_order.buying_entity.id", read_only=True, allow_null=True
+    )
+    buying_entity_name = serializers.CharField(
+        source="purchase_order.buying_entity.name", read_only=True, allow_null=True
+    )
     remaining_amount = serializers.DecimalField(max_digits=18, decimal_places=2, read_only=True)
     payments = PaymentRecordSerializer(many=True, read_only=True)
 
@@ -84,6 +90,8 @@ class AccountsPayableSerializer(serializers.ModelSerializer):
             "purchase_order",
             "po_number",
             "supplier_name",
+            "buying_entity_id",
+            "buying_entity_name",
             "total_amount",
             "paid_amount",
             "remaining_amount",

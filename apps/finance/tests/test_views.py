@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
@@ -6,19 +6,32 @@ import fitz
 from django.contrib.auth.models import User
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.serializers import Serializer
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
-from apps.finance.models import AccountsPayable, AccountsReceivable, PaymentRecord
+from apps.finance.models import (
+    AccountsPayable,
+    AccountsReceivable,
+    PaymentRecord,
+    RecapTransaction,
+)
 from apps.finance.serializers import RecordPaymentSerializer, SettleReceivableSerializer
+from apps.finance.services.period_service import COMPANY_TZ
 from apps.finance.tests.factories import (
     AccountsPayableFactory,
     AccountsReceivableFactory,
+    CashAccountFactory,
     PaymentRecordFactory,
+    PeriodCloseFactory,
 )
 from apps.finance.views import AccountsPayableViewSet
+from apps.marketplace.models import BusinessEntity
+from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.tests.factories import PurchaseOrderFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 from core.models import UserProfile
@@ -61,6 +74,98 @@ class AccountsPayableAPITest(APITestCase):
         response = self.client.get("/accounts-payable/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIsNone(response.data["results"][0]["supplier_name"])
+
+    def test_list_shows_the_orders_buying_entity(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        AccountsPayableFactory(company=self.company, purchase_order__buying_entity=entity)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/accounts-payable/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.data["results"][0]
+        self.assertEqual(row["buying_entity_id"], str(entity.id))
+        self.assertEqual(row["buying_entity_name"], entity.name)
+        entity_lookups = [
+            query["sql"]
+            for query in queries.captured_queries
+            if f'FROM "{BusinessEntity._meta.db_table}"' in query["sql"]
+        ]
+        self.assertEqual(entity_lookups, [])
+
+    def test_order_without_buying_entity_gives_null_entity_fields(self) -> None:
+        AccountsPayableFactory(company=self.company, purchase_order__buying_entity=None)
+        response = self.client.get("/accounts-payable/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.data["results"][0]
+        self.assertIsNone(row["buying_entity_id"])
+        self.assertIsNone(row["buying_entity_name"])
+
+    def test_payment_from_the_bills_entity_account_posts_one_cash_out(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        payable = AccountsPayableFactory(
+            company=self.company,
+            purchase_order__company=self.company,
+            purchase_order__buying_entity=entity,
+        )
+        account = CashAccountFactory(company=self.company, business_entity=entity)
+        PeriodCloseFactory(company=self.company, business_entity=entity, period="2026-08")
+        url = f"/accounts-payable/{payable.id}/"
+
+        bill = self.client.get(url)
+        self.assertEqual(bill.data["buying_entity_id"], str(account.business_entity_id))
+        response = self.client.post(
+            f"{url}record-payment/",
+            {
+                "amount": "400000.00",
+                "payment_date": "2026-09-12",
+                "payment_method": "TRANSFER",
+                "cash_account_id": str(account.pk),
+                "occurred_at": "2026-09-12T12:00:00+07:00",
+                "request_id": "pay-from-entity-account",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(
+            list(account.recap_transactions.values_list("direction", "amount")),
+            [(RecapTransaction.Direction.OUT, Decimal("400000.00"))],
+        )
+        self.assertEqual(self.client.get(url).data["paid_amount"], "400000.00")
+
+    def test_future_payment_is_refused_and_a_corrected_retry_is_recorded(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        payable = AccountsPayableFactory(
+            company=self.company,
+            purchase_order__company=self.company,
+            purchase_order__buying_entity=entity,
+        )
+        account = CashAccountFactory(company=self.company, business_entity=entity)
+        url = f"/accounts-payable/{payable.id}/record-payment/"
+        future = (timezone.now() + timedelta(days=2)).astimezone(COMPANY_TZ)
+        body = {
+            "amount": "400000.00",
+            "payment_date": future.date().isoformat(),
+            "payment_method": "TRANSFER",
+            "cash_account_id": str(account.pk),
+            "occurred_at": future.isoformat(),
+            "request_id": "future-payment",
+        }
+
+        refused = self.client.post(url, body, format="json")
+
+        self.assertEqual(refused.status_code, status.HTTP_400_BAD_REQUEST, refused.data)
+        self.assertEqual(refused.data, {"error": "Date cannot be in the future."})
+        self.assertFalse(payable.payments.exists())
+        self.assertFalse(account.recap_transactions.exists())
+        self.assertFalse(payable.purchase_order.finance_actions.exists())
+
+        retried = self.client.post(
+            url,
+            {**body, "payment_date": "2026-09-12", "occurred_at": "2026-09-12T12:00:00+07:00"},
+            format="json",
+        )
+
+        self.assertEqual(retried.status_code, status.HTTP_201_CREATED, retried.data)
 
     def test_record_payment_partial(self):
         ap = AccountsPayableFactory(company=self.company, total_amount=1000000)
