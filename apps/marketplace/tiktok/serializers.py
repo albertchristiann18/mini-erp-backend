@@ -1,10 +1,19 @@
 from rest_framework import serializers
 
+from apps.inventory.models import Warehouse
 from apps.marketplace.tiktok.models import TikTokShop, TikTokSyncLog, TikTokWebhookLog
+from core.serializers import CompanyPrimaryKeyRelatedField
 
 
 class TikTokShopSerializer(serializers.ModelSerializer):
     is_token_expired = serializers.SerializerMethodField()
+    warehouse = CompanyPrimaryKeyRelatedField(
+        queryset=Warehouse.objects.all(),
+        pk_field=serializers.CharField(),
+        required=False,
+        allow_null=True,
+        error_messages={"does_not_exist": "Warehouse not found for your company"},
+    )
 
     class Meta:
         model = TikTokShop

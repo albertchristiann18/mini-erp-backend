@@ -15,6 +15,18 @@ def require_own(company: Company, queryset: QuerySet[Model], value: str, message
     return value
 
 
+class CompanyPrimaryKeyRelatedField(serializers.PrimaryKeyRelatedField):
+    """A related field that only accepts and lists the request user's company rows."""
+
+    def get_queryset(self) -> QuerySet[Model]:
+        queryset: QuerySet[Model] = super().get_queryset()
+        user = getattr(self.context.get("request"), "user", None)
+        profile = getattr(user, "profile", None)
+        if profile is None:
+            return queryset.none()
+        return queryset.filter(company=profile.company)
+
+
 class CompanySerializer(serializers.ModelSerializer):
     class Meta:
         model = Company

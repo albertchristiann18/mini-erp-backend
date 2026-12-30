@@ -75,7 +75,7 @@ class MarketplaceConnectionViewSet(viewsets.ModelViewSet):
         conn = self.get_object()
         conn.is_active = not conn.is_active
         conn.save()
-        return Response(MarketplaceConnectionSerializer(conn).data)
+        return Response(self.get_serializer(conn).data)
 
 
 class BrandViewSet(viewsets.ModelViewSet):

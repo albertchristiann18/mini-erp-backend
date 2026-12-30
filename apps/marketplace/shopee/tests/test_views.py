@@ -14,6 +14,7 @@ from apps.marketplace.shopee.tests.factories import (
     ShopeeSyncLogFactory,
     ShopeeWebhookLogFactory,
 )
+from apps.marketplace.tests.test_shop_warehouse_scope import ShopWarehouseScopeMixin
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 WEBHOOK_URL = "http://testserver/shopee/webhook/"
@@ -174,6 +175,12 @@ class ShopeeRefreshTokenTest(APITestCase):
         self.shop.refresh_from_db()
         self.assertEqual(self.shop.access_token, "new_access_token")
         self.assertEqual(self.shop.refresh_token, "new_refresh_token")
+
+
+class ShopeeShopWarehouseScopeTest(ShopWarehouseScopeMixin, APITestCase):
+    shops_url = "/shopee/shops/"
+    warehouse_field = "default_warehouse"
+    shop_factory = ShopeeShopFactory
 
 
 class ShopeeCompanyScopeTest(APITestCase):
