@@ -447,7 +447,7 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(ids(), {mine, refund})
         self.assertEqual(ids(channel=str(self.channel.id)), {mine})
         self.assertEqual(ids(channel=str(other_channel.id)), {refund})
-        self.assertEqual(ids(channel="SHOPEE"), set())
+        self.assertEqual(ids(channel="SHOPEE"), {mine, refund})
         self.assertEqual(ids(sku="evt-sku"), {mine})
         self.assertEqual(ids(date_from="2026-09-20", date_to="2026-09-20"), {refund})
         self.assertEqual(ids(date_to="2026-09-19"), {mine})
@@ -750,7 +750,7 @@ class CogsRegistersTest(APITestCase):
         self.assertEqual(response.data["results"][0]["channel"], str(self.channel.id))
         self.assertFalse(response.data["results"][0]["fifo_layers_complete"])
 
-    def test_platform_name_as_channel_is_empty_and_unknown_channel_is_not_found(self):
+    def test_platform_as_channel_lists_its_sales_and_unknown_channel_is_not_found(self):
         order = SalesOrderFactory(
             company=self.company,
             sales_channel=self.channel,
@@ -758,12 +758,109 @@ class CogsRegistersTest(APITestCase):
         )
         SalesOrderItemFactory(sales_order=order, business_entity=self.entity)
 
-        for platform in ("SHOPEE", "TIKTOK", "MANUAL"):
+        for platform, count in (("SHOPEE", 1), ("TIKTOK", 0), ("MANUAL", 0)):
             with self.subTest(platform=platform):
                 response = self.get_register("sales", channel=platform)
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.data["count"], 0)
+                self.assertEqual(response.data["count"], count)
         self.assertEqual(self.get_register("sales", channel="not-a-channel").status_code, 404)
+
+    def test_platform_filter_combines_all_its_channels_in_an_open_month(self):
+        def sale(company, entity, channel, confirmed, gross, cogs):
+            order = SalesOrderFactory(
+                company=company, sales_channel=channel, confirmed_date=confirmed
+            )
+            item = SalesOrderItemFactory(
+                sales_order=order,
+                business_entity=entity,
+                line_total=Decimal(gross),
+                actual_cogs_total=Decimal(cogs),
+            )
+            return order, item
+
+        expected = {}
+        for platform, sold, cancelled, totals in (
+            ("SHOPEE", ("1000", "400"), ("100", "30"), ("900", "370")),
+            ("TIKTOK", ("2000", "500"), ("200", "60"), ("1800", "440")),
+            ("MANUAL", ("4000", "700"), ("300", "90"), ("3700", "610")),
+        ):
+            active, switched_off = (
+                MarketplaceConnectionFactory(
+                    company=self.company,
+                    business_entity=self.entity,
+                    platform=platform,
+                    display_name=f"{platform} {is_active}",
+                    is_active=is_active,
+                )
+                for is_active in (True, False)
+            )
+            september = datetime(2026, 9, 10, 12, tzinfo=WIB)
+            _, item = sale(self.company, self.entity, active, september, *sold)
+            august = datetime(2026, 8, 10, 12, tzinfo=WIB)
+            order, old_item = sale(
+                self.company, self.entity, switched_off, august, cancelled[0], "0"
+            )
+            self.cancel(order, old_item, september, cancelled[1])
+            expected[platform] = ({str(item.id), f"{old_item.id}-cancellation"}, totals)
+        foreign = MarketplaceConnectionFactory()
+        sale(
+            foreign.company,
+            foreign.business_entity,
+            foreign,
+            datetime(2026, 9, 10, 12, tzinfo=WIB),
+            "8000",
+            "800",
+        )
+
+        for platform, (row_ids, totals) in expected.items():
+            with self.subTest(platform=platform):
+                summary, rows = self.all_rows(channel=platform)
+                self.assertEqual({row["id"] for row in rows}, row_ids)
+                self.assertEqual((summary["gross"], summary["cogs"]), totals)
+
+    def test_platform_filter_combines_all_its_channels_in_a_closed_month(self):
+        first, second = (
+            MarketplaceConnectionFactory(
+                company=self.company,
+                business_entity=self.entity,
+                platform="TIKTOK",
+                display_name=name,
+            )
+            for name in ("First", "Second")
+        )
+        sales = (
+            ("first", first, "100", "40"),
+            ("second", second, "200", "50"),
+            ("shopee", self.channel, "400", "70"),
+        )
+        PeriodCloseFactory(
+            company=self.company,
+            business_entity=self.entity,
+            period="2026-09",
+            is_opening=False,
+            snapshot={
+                "cogs_sales": {
+                    "summaries": {
+                        str(channel.pk): {"confirmed_gross": gross, "confirmed_cogs": cogs}
+                        for _, channel, gross, cogs in sales
+                    },
+                    "rows": [
+                        {
+                            "id": row_id,
+                            "channel": str(channel.pk),
+                            "confirmed": "2026-09-10T12:00:00+07:00",
+                            "sku": "SKU-A",
+                        }
+                        for row_id, channel, _, _ in sales
+                    ],
+                }
+            },
+        )
+
+        summary, rows = self.all_rows(channel="TIKTOK")
+
+        self.assertEqual({row["id"] for row in rows}, {"first", "second"})
+        self.assertEqual((summary["gross"], summary["cogs"]), ("300", "90"))
 
     def test_closed_period_rows_keyed_by_platform_name_are_still_filtered_by_it(self):
         frozen = {

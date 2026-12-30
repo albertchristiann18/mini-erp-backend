@@ -135,10 +135,13 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     entities = filter_scoped_entity(company, entities, params.get("entity"))
     start, end = period_bounds(company, params["period"])
     channel = params.get("channel")
-    # Frozen periods may carry a platform name instead of a channel id.
-    platforms = dict(MarketplaceConnection.PLATFORM_CHOICES)
-    if channel and channel not in platforms:
-        channel = str(get_company_channel(company, channel).pk)
+    channel_keys: set[str] | None = None
+    if channel in dict(MarketplaceConnection.PLATFORM_CHOICES):
+        connections = MarketplaceConnection.objects.filter(company=company, platform=channel)
+        # Frozen periods may be keyed by the platform name itself instead of a channel id.
+        channel_keys = {channel, *map(str, connections.values_list("pk", flat=True))}
+    elif channel:
+        channel_keys = {str(get_company_channel(company, channel).pk)}
     keys = (
         "confirmed_gross",
         "confirmed_cogs",
@@ -186,7 +189,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
     ]
     wallet_gross = Decimal(0)
     for channel_id, posting in postings:
-        if not channel or channel_id == str(channel):
+        if channel_keys is None or channel_id in channel_keys:
             for key in keys:
                 if posting.get(key) is not None:
                     totals[key] += Decimal(posting[key])
@@ -228,12 +231,12 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         params,
     )
     rows: list[SalesOrderItem | dict[str, Any]] = [
-        row for row in frozen_rows if not channel or row["channel"] == str(channel)
+        row for row in frozen_rows if channel_keys is None or row["channel"] in channel_keys
     ]
 
     for _, item in counted_sale_items(inputs["items"], live_ids, inputs["opening_ends"]):
         order = item.sales_order
-        if channel and str(order.sales_channel.pk) != channel:
+        if channel_keys is not None and str(order.sales_channel.pk) not in channel_keys:
             continue
         if _matches(item.product_variant.sku_variant_code, order.confirmed_date, params):
             rows.append(item)
@@ -251,7 +254,7 @@ def cogs_sales_listing(company: Company, params: dict[str, Any]) -> dict[str, An
         for line in wallet
     )
     for record in events:
-        if channel and record.channel != channel:
+        if channel_keys is not None and record.channel not in channel_keys:
             continue
         row = _event_row(record)
         if _matches(row["sku"], record.occurred_at, params):
