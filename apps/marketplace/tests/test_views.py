@@ -2,7 +2,11 @@ from django.contrib.auth.models import User
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from apps.marketplace.tests.factories import BrandFactory, MarketplaceConnectionFactory
+from apps.marketplace.tests.factories import (
+    BrandFactory,
+    MarketplaceConnectionFactory,
+    MarketplaceFactory,
+)
 from core.factories import CompanyFactory, UserProfileFactory
 from core.models import UserProfile
 
@@ -82,3 +86,29 @@ class TestChannelPlatformAPI(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.channel.refresh_from_db()
         self.assertEqual(self.channel.display_name, "Renamed")
+
+
+class TestMarketplaceReadOnlyAPI(APITestCase):
+    def setUp(self) -> None:
+        self.marketplace = MarketplaceFactory()
+        profile = UserProfileFactory(role="admin", user__is_staff=True)
+        self.client.force_authenticate(user=profile.user)
+
+    def test_list_still_works(self) -> None:
+        response = self.client.get("/marketplace/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.marketplace.pk), [str(r["id"]) for r in response.data["results"]])
+
+    def test_writes_are_refused(self) -> None:
+        url = f"/marketplace/{self.marketplace.pk}/"
+        responses = [
+            self.client.post("/marketplace/", {"name": "New"}),
+            self.client.put(url, {"name": "New"}),
+            self.client.patch(url, {"name": "New"}),
+            self.client.delete(url),
+        ]
+
+        self.assertEqual([r.status_code for r in responses], [405] * 4)
+        self.marketplace.refresh_from_db()
+        self.assertEqual(self.marketplace.name, "Default Marketplace")

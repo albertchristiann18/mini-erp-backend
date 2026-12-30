@@ -34,8 +34,8 @@ from core.permissions import IsAdminRoleOrReadOnly
 BRAND_NAME_TAKEN = "Brand with this name already exists for this company"
 
 
-class MarketplaceViewSet(viewsets.ModelViewSet):
-    queryset = Marketplace.objects.filter(is_active=True).all()
+class MarketplaceViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Marketplace.objects.filter(is_active=True).order_by("pk")
     serializer_class = MarketplaceSerializer
 
 
@@ -62,7 +62,7 @@ class MarketplaceConnectionViewSet(viewsets.ModelViewSet):
         profile = getattr(self.request.user, "profile", None)
         if profile is None:
             return MarketplaceConnection.objects.none()
-        return MarketplaceConnection.objects.filter(company=profile.company)
+        return MarketplaceConnection.objects.filter(company=profile.company).order_by("pk")
 
     def perform_create(self, serializer: MarketplaceConnectionSerializer) -> None:
         user = self.request.user

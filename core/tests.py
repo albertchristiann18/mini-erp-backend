@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework import serializers
+from rest_framework.test import APITestCase
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
 from apps.inventory.models import Warehouse
@@ -31,7 +32,9 @@ from core.services.migrate_service import (
     step_split_deliveries,
 )
 from core.services.user_service import create_user as run
+from core.test_helpers import local_media_api
 from core.utils import round_money_to_int
+from core.views import CompanyViewSet
 
 User = get_user_model()
 
@@ -756,3 +759,52 @@ class CompanyPrimaryKeyRelatedFieldTest(TestCase):
                 field.bind("warehouse", serializers.Serializer(context=context))
 
                 self.assertFalse(field.get_queryset().exists())
+
+
+class CompanyApiScopeTest(APITestCase):
+    def setUp(self) -> None:
+        # conftest.py switches staff permission off; this restores the real one.
+        self.enterContext(local_media_api(CompanyViewSet))
+        self.own = CompanyFactory(name="Own")
+        self.other = CompanyFactory(name="Other")
+        self.url = f"/company/{self.own.pk}/"
+
+    def _sign_in(self, *, is_staff: bool) -> None:
+        profile = UserProfileFactory(company=self.own, user__is_staff=is_staff)
+        self.client.force_authenticate(user=profile.user)
+
+    def test_only_the_own_company_is_listed_and_readable(self) -> None:
+        self._sign_in(is_staff=False)
+
+        rows = self.client.get("/company/").data["results"]
+
+        self.assertEqual([row["name"] for row in rows], ["Own"])
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_another_company_is_not_found(self) -> None:
+        self._sign_in(is_staff=True)
+        url = f"/company/{self.other.pk}/"
+
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(url, {"name": "X"}).status_code, 404)
+
+    def test_user_without_a_profile_sees_no_company(self) -> None:
+        self.client.force_authenticate(user=UserFactory())
+
+        self.assertEqual(self.client.get("/company/").data["results"], [])
+
+    def test_non_staff_cannot_write(self) -> None:
+        self._sign_in(is_staff=False)
+
+        self.assertEqual(self.client.patch(self.url, {"name": "X"}).status_code, 403)
+        self.assertEqual(self.client.post("/company/", {"name": "X"}).status_code, 403)
+        self.assertEqual(self.client.delete(self.url).status_code, 403)
+
+    def test_staff_edits_but_cannot_create_or_delete(self) -> None:
+        self._sign_in(is_staff=True)
+
+        self.assertEqual(self.client.patch(self.url, {"name": "Renamed"}).status_code, 200)
+        self.assertEqual(self.client.post("/company/", {"name": "X"}).status_code, 405)
+        self.assertEqual(self.client.delete(self.url).status_code, 405)
+        self.own.refresh_from_db()
+        self.assertEqual(self.own.name, "Renamed")
