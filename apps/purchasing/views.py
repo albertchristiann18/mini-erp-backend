@@ -162,7 +162,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             po = services.create_purchase_order(serializer.validated_data)
             return Response({"id": str(po.id)}, status=status.HTTP_201_CREATED)
         except ValidationError as e:
-            return Response({"error": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+            return _validation_error_response(e)
 
     def retrieve(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """Get a Purchase Order with all details"""

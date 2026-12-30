@@ -2,6 +2,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.finance.tests.factories import CashAccountFactory
+from apps.marketplace.models import BusinessEntity, MarketplaceConnection
 from apps.marketplace.tests.factories import (
     BusinessEntityFactory,
     MarketplaceConnectionFactory,
@@ -128,3 +129,59 @@ class TestChannelWalletAccount(APITestCase):
         self.assertIn("cash_account_id", response.data)
         self.channel.refresh_from_db()
         self.assertEqual(self.channel.business_entity_id, self.entity.id)
+
+
+class TestChannelSwitchedOffEntity(APITestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.active = BusinessEntityFactory(company=self.company)
+        self.inactive = BusinessEntityFactory(company=self.company, is_active=False)
+        user = UserFactory()
+        UserProfileFactory(user=user, company=self.company, role="admin")
+        self.client.force_authenticate(user=user)
+
+    def _body(self, entity: BusinessEntity) -> dict[str, str]:
+        return {
+            "platform": "SHOPEE",
+            "display_name": "Shop",
+            "business_entity_id": str(entity.id),
+        }
+
+    def test_new_channel_cannot_use_a_switched_off_entity(self) -> None:
+        response = self.client.post(
+            "/marketplace-connections/", self._body(self.inactive), format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"business_entity_id": ["This business entity is switched off."]}
+        )
+        self.assertFalse(MarketplaceConnection.objects.exists())
+
+    def test_channel_cannot_change_to_a_switched_off_entity(self) -> None:
+        channel = MarketplaceConnectionFactory(company=self.company, business_entity=self.active)
+
+        response = self.client.patch(
+            f"/marketplace-connections/{channel.id}/",
+            {"business_entity_id": str(self.inactive.id)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"business_entity_id": ["This business entity is switched off."]}
+        )
+        channel.refresh_from_db()
+        self.assertEqual(channel.business_entity_id, self.active.id)
+
+    def test_channel_of_a_switched_off_entity_can_still_be_saved(self) -> None:
+        channel = MarketplaceConnectionFactory(company=self.company, business_entity=self.inactive)
+        url = f"/marketplace-connections/{channel.id}/"
+
+        for method in (self.client.patch, self.client.put):
+            response = method(url, self._body(self.inactive), format="json")
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        channel.refresh_from_db()
+        self.assertEqual(channel.display_name, "Shop")
+        self.assertEqual(channel.business_entity_id, self.inactive.id)

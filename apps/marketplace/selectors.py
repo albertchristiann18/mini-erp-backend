@@ -6,6 +6,12 @@ from core.models import Company
 from core.selectors import get_or_not_found
 
 MAX_SEARCH_LENGTH = 255  # the length of an entity name
+ENTITY_SWITCHED_OFF_MESSAGE = "This business entity is switched off."
+
+
+def is_switched_off_choice(entity: BusinessEntity, stored_id: object = None) -> bool:
+    """A switched-off entity may stay where it is already stored, but never be newly chosen."""
+    return not entity.is_active and str(entity.pk) != str(stored_id)
 
 
 def list_business_entities(company: Company, search: str | None) -> QuerySet[BusinessEntity]:

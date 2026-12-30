@@ -23,6 +23,7 @@ from apps.finance.services.purchase_order_finance_service import lock_open_purch
 from apps.inventory.models import ProductCogs, ProductVariantWarehouse, Warehouse
 from apps.inventory.services.inventory_service import InventoryService
 from apps.marketplace.models import BusinessEntity
+from apps.marketplace.selectors import ENTITY_SWITCHED_OFF_MESSAGE, is_switched_off_choice
 from apps.purchasing.models import PurchaseOrder, PurchaseOrderDetail
 from apps.purchasing.services.short_receipt_service import (
     ReceiptResolution,
@@ -217,10 +218,22 @@ class PurchaseOrderService:
         return po
 
     @staticmethod
-    def resolve_buying_entity(company: Company, entity_id: str | None) -> BusinessEntity | None:
+    def resolve_buying_entity(
+        company: Company,
+        entity_id: str | None,
+        stored_id: object = None,
+        *,
+        ordering: bool = False,
+    ) -> BusinessEntity | None:
         options = BusinessEntity.objects.filter(company=company, brand__company=company)
         if entity_id is None:
-            choices = list(options[:2])
+            active = list(options.filter(is_active=True)[:2])
+            if ordering and len(active) > 1:
+                raise ValidationError(
+                    {"buying_entity_id": "Choose a business entity before ordering."}
+                )
+            # A company's only entity stays the buyer even when it is switched off.
+            choices = active or list(options[:2])
             return choices[0] if len(choices) == 1 else None
         try:
             entity = options.filter(pk=entity_id).first()
@@ -230,6 +243,8 @@ class PurchaseOrderService:
             ) from error
         if entity is None:
             raise ValidationError({"buying_entity_id": "Select a company business entity."})
+        if is_switched_off_choice(entity, stored_id):
+            raise ValidationError({"buying_entity_id": ENTITY_SWITCHED_OFF_MESSAGE})
         return entity
 
     @staticmethod
@@ -589,7 +604,9 @@ class PurchaseOrderService:
             requested_buyer = data.pop("buying_entity_id")
             if old_status == PurchaseOrder.POStatus.DRAFT:
                 data["buying_entity"] = (
-                    self.resolve_buying_entity(po.company, requested_buyer)
+                    self.resolve_buying_entity(
+                        po.company, requested_buyer, stored_buyer, ordering=ordering
+                    )
                     if requested_buyer is not None or ordering
                     else None
                 )
@@ -607,7 +624,7 @@ class PurchaseOrderService:
                     {"buying_entity_id": "The buying entity is locked after ordering."}
                 )
         elif ordering and stored_buyer is None:
-            data["buying_entity"] = self.resolve_buying_entity(po.company, None)
+            data["buying_entity"] = self.resolve_buying_entity(po.company, None, ordering=True)
         if "actual_shipping_fee" in data:
             actual_fee_field = PurchaseOrder._meta.get_field("actual_shipping_fee")
             try:

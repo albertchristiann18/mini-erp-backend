@@ -23,7 +23,12 @@ from apps.catalog.services.product_service import (
     SkuClashError,
 )
 from apps.inventory.services.inventory_service import InventoryService
-from apps.marketplace.selectors import get_company_entity
+from apps.marketplace.models import BusinessEntity
+from apps.marketplace.selectors import (
+    ENTITY_SWITCHED_OFF_MESSAGE,
+    get_company_entity,
+    is_switched_off_choice,
+)
 from core.models import Company
 from core.serializers import require_own
 
@@ -126,6 +131,16 @@ def _mirror_link(product: Product) -> dict[str, Any]:
     }
 
 
+def _choosable_entity(
+    serializer: serializers.Serializer, value: str, stored_id: object = None
+) -> BusinessEntity:
+    company = serializer.context["request"].user.profile.company
+    entity = get_company_entity(company, value)
+    if is_switched_off_choice(entity, stored_id):
+        raise serializers.ValidationError(ENTITY_SWITCHED_OFF_MESSAGE)
+    return entity
+
+
 class ProductSerializer(serializers.ModelSerializer):
     company_id = serializers.UUIDField(source="company.id", read_only=True)
     category_id = serializers.UUIDField(source="category.id", read_only=True)
@@ -161,8 +176,8 @@ class ProductSerializer(serializers.ModelSerializer):
     def validate_business_entity(self, value: str | None) -> str | None:
         if value is None:
             return None
-        company = self.context["request"].user.profile.company
-        return str(get_company_entity(company, value).id)
+        stored_id = getattr(self.instance, "business_entity_id", None)
+        return str(_choosable_entity(self, value, stored_id).id)
 
     def update(self, instance: Product, validated_data: dict[str, Any]) -> Product:
         try:
@@ -275,6 +290,9 @@ class SaveVariantsSerializer(serializers.Serializer):
 
 class CreateMirrorSerializer(serializers.Serializer):
     business_entity = serializers.CharField()
+
+    def validate_business_entity(self, value: str) -> Any:
+        return _choosable_entity(self, value).id
 
 
 class UpdateMirrorSerializer(serializers.Serializer):

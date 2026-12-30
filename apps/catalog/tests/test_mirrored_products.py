@@ -247,6 +247,35 @@ class CreateMirrorApiTest(MirroredProductTestCase):
             self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
         self.assertFalse(self.product.mirrors.exists())
 
+    def test_a_switched_off_entity_cannot_also_sell_the_product(self) -> None:
+        self.seller.is_active = False
+        self.seller.save()
+        products = Product.objects.count()
+
+        response = self._create(self.seller.id)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"business_entity": ["This business entity is switched off."]}
+        )
+        self.assertEqual(Product.objects.count(), products)
+
+    def test_product_cannot_swap_with_a_mirror_of_a_switched_off_entity(self) -> None:
+        mirror = self._mirror()
+        self.seller.is_active = False
+        self.seller.save()
+
+        response = self._move(self.product, self.seller.id)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"business_entity": ["This business entity is switched off."]}
+        )
+        self.product.refresh_from_db()
+        mirror.refresh_from_db()
+        self.assertEqual(self.product.business_entity_id, self.owner.id)
+        self.assertEqual(mirror.business_entity_id, self.seller.id)
+
     def test_non_staff_cannot_create_a_mirror(self) -> None:
         profile = UserProfileFactory(company=self.company)
         self.client.force_authenticate(user=profile.user)

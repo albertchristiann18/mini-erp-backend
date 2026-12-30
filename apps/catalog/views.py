@@ -43,7 +43,6 @@ from apps.catalog.services import product_service
 from apps.catalog.services.product_service import PhotoSource
 from apps.inventory.services.inventory_service import InventoryService
 from apps.inventory.services.stock_value_service import assert_no_stock_layers
-from apps.marketplace.selectors import get_company_entity
 from core.permissions import IsStaffOrReadOnly
 from core.private_media import local_file_response
 from core.utils import active_unless_asked
@@ -144,15 +143,14 @@ class ProductViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="mirrors")
     def mirrors(self, request: Request, pk: str | None = None) -> Response:
         product = self.get_object()
-        serializer = CreateMirrorSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        entity = get_company_entity(
-            request.user.profile.company, serializer.validated_data["business_entity"]
+        serializer = CreateMirrorSerializer(
+            data=request.data, context=self.get_serializer_context()
         )
+        serializer.is_valid(raise_exception=True)
         with _refusal_as_400():
             mirror = product_service.ProductService().create_mirror(
                 source_id=str(product.id),
-                business_entity_id=entity.id,
+                business_entity_id=serializer.validated_data["business_entity"],
                 company_id=str(product.company_id),
             )
         data = self.get_serializer(self.get_queryset().get(pk=mirror.pk)).data

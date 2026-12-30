@@ -19,7 +19,11 @@ from apps.finance.models import (
 )
 from apps.finance.services.period_service import MAX_REPORT_MONTHS
 from apps.finance.services.recap_service import RULES
-from apps.marketplace.selectors import get_company_entity
+from apps.marketplace.selectors import (
+    ENTITY_SWITCHED_OFF_MESSAGE,
+    get_company_entity,
+    is_switched_off_choice,
+)
 from core.models import Company
 from core.utils import user_display_name
 
@@ -225,7 +229,10 @@ class CashAccountSerializer(serializers.ModelSerializer):
     def validate_business_entity_id(self, value: str) -> str:
         company = self.context["request"].user.profile.company
         entity = get_company_entity(company, value)
-        if self.instance is not None and entity.id != self.instance.business_entity_id:
+        if self.instance is None:
+            if is_switched_off_choice(entity):
+                raise serializers.ValidationError(ENTITY_SWITCHED_OFF_MESSAGE)
+        elif entity.id != self.instance.business_entity_id:
             raise serializers.ValidationError("An account cannot move to another entity")
         return str(entity.id)
 

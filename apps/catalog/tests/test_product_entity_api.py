@@ -54,6 +54,29 @@ class ProductEntityAssignmentApiTest(APITestCase):
         self._assert_entity(self.new_entity.id)
         self.assertEqual(self.product.name, "Renamed")
 
+    def test_product_cannot_move_to_a_switched_off_entity(self) -> None:
+        self.new_entity.is_active = False
+        self.new_entity.save()
+
+        response = self._patch({"business_entity": str(self.new_entity.id), "name": "Renamed"})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.json(), {"business_entity": ["This business entity is switched off."]}
+        )
+        self._assert_entity(self.old_entity.id)
+        self.assertEqual(self.product.name, "Test Product")
+
+    def test_product_of_a_switched_off_entity_can_still_be_edited(self) -> None:
+        self.old_entity.is_active = False
+        self.old_entity.save()
+
+        response = self._patch({"business_entity": str(self.old_entity.id), "name": "Renamed"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self._assert_entity(self.old_entity.id)
+        self.assertEqual(self.product.name, "Renamed")
+
     def test_omitted_entity_stays_unchanged(self) -> None:
         response = self._patch({"name": "Renamed"})
 

@@ -144,6 +144,14 @@ class CloseAPITest(APITestCase):
             PeriodClose.objects.filter(business_entity=self.entity, period="2020-02").exists()
         )
 
+    def test_month_can_still_be_closed_for_a_switched_off_entity(self) -> None:
+        self.entity.is_active = False
+        self.entity.save()
+
+        response = self.post()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+
     def test_stock_makes_its_event_month_non_empty_not_its_entry_month(self) -> None:
         movement = StockMovementFactory(
             company=self.company,

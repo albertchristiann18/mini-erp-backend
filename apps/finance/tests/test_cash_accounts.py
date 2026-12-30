@@ -78,6 +78,37 @@ class CashAccountAPITest(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_new_account_cannot_belong_to_a_switched_off_entity(self) -> None:
+        self.entity.is_active = False
+        self.entity.save()
+
+        response = self.client.post(
+            "/finance/cash-accounts/",
+            {"name": "BCA Main", "business_entity_id": str(self.entity.id)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.json(), {"business_entity_id": ["This business entity is switched off."]}
+        )
+        self.assertFalse(CashAccount.objects.exists())
+
+    def test_account_of_a_switched_off_entity_can_still_be_edited(self) -> None:
+        account = CashAccountFactory(company=self.company, business_entity=self.entity)
+        self.entity.is_active = False
+        self.entity.save()
+
+        response = self.client.patch(
+            f"/finance/cash-accounts/{account.id}/",
+            {"name": "Renamed", "business_entity_id": str(self.entity.id)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        account.refresh_from_db()
+        self.assertEqual(account.name, "Renamed")
+
     def test_unreferenced_account_can_be_deleted(self) -> None:
         account = CashAccountFactory(company=self.company, business_entity=self.entity)
 

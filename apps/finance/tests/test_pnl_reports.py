@@ -47,6 +47,14 @@ class PnlReportsTest(APITestCase):
             },
         )
 
+    def test_a_switched_off_entitys_report_can_still_be_read(self) -> None:
+        self.entity.is_active = False
+        self.entity.save()
+
+        response = self.report("income-statement")
+
+        self.assertEqual(response.status_code, 200, response.data)
+
     def test_historical_opening_preserves_unknown_values_for_entity_and_company(self):
         PeriodCloseFactory(
             company=self.company,
