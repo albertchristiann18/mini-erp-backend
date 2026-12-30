@@ -402,8 +402,8 @@ class SalesOrderService:
             pvw = pvw_map.get(stock_id)
             if not pvw:
                 raise ValidationError(
-                    f"No stock record found for variant {item.product_variant.pk} "
-                    f"in warehouse {so.warehouse.pk}."
+                    f"No stock record found for variant {item.product_variant.sku_variant_code} "
+                    "in the warehouse."
                 )
             if pvw.available_qty < required[stock_id]:
                 raise ValidationError(
@@ -629,8 +629,7 @@ class SalesReturnService:
 
             if return_qty > max_returnable:
                 raise ValidationError(
-                    f"Return quantity ({return_qty}) exceeds maximum returnable "
-                    f"({max_returnable}) for item {sales_order_item_id}."
+                    f"Return quantity ({return_qty}) exceeds maximum returnable ({max_returnable})."
                 )
 
             return_items.append(

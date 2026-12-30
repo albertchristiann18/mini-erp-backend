@@ -240,11 +240,12 @@ class SyncThenUploadTest(SyncChannelTestCase):
         }
 
         def upload() -> None:
-            upload_orders(
+            result = upload_orders(
                 self.company,
                 str(self.channel.id),
                 self._upload_file(self.sku, "Belum Bayar", ""),
             )
+            self.assertEqual(result["skipped"], [])
 
         upload()
         ShopeeOrderSyncer(self.shop).sync_order_by_sn(ORDER_SN)
@@ -312,6 +313,18 @@ class SyncThenUploadTest(SyncChannelTestCase):
 
         self.assertEqual(SalesOrder.objects.count(), 1)
         self.assertEqual(list(SkippedSyncOrder.objects.all()), [other])
+
+    def test_upload_keeps_the_mark_of_a_skipped_order(self) -> None:
+        mark = SkippedSyncOrderFactory(company=self.company, marketplace_order_id=ORDER_SN)
+
+        result = upload_orders(
+            self.company,
+            str(self.channel.id),
+            self._upload_file(self.sku, "Misterius", ""),
+        )
+
+        self.assertEqual(result["skipped"][0]["order_number"], ORDER_SN)
+        self.assertEqual(list(SkippedSyncOrder.objects.all()), [mark])
 
     def test_upload_keeps_the_mark_of_a_held_order(self) -> None:
         mark = SkippedSyncOrderFactory(company=self.company, marketplace_order_id=ORDER_SN)
