@@ -11,6 +11,7 @@ from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework import status
+from rest_framework.response import Response
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
@@ -481,6 +482,259 @@ class PurchaseOrderAPITest(TestCase):
         )
         layer = ProductCogs.objects.get(reference_number=po.purchase_order_number)
         self.assertEqual(layer.buying_entity_id, buyer.id)
+
+    def _orderable_draft_po(self, **fields: Any) -> PurchaseOrder:
+        po = PurchaseOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            currency="USD",
+            exchange_rate=2200,
+            purchase_order_invoice_file="invoice.pdf",
+            invoice_number="INV-001",
+            invoice_date=date.today(),
+            commission_fee_pct=Decimal("10"),
+            forwarder_name="Forwarder",
+            supplier_name="Supplier",
+            shop_services="Service",
+            delivery_fee=Decimal("0"),
+            **fields,
+        )
+        PurchaseOrderDetailFactory(
+            purchase_order=po,
+            company=self.company,
+            product_variant=self.product_variant,
+            ordered_qty=4,
+        )
+        return po
+
+    def test_ordering_without_a_buyer_is_refused_when_the_company_has_two_entities(self) -> None:
+        BusinessEntityFactory.create_batch(2, company=self.company)
+        for route in ("advance_status", "patch"):
+            with self.subTest(route=route):
+                po = self._orderable_draft_po()
+                url = f"/purchase-order/{po.id}/"
+                data = {"status": PurchaseOrder.POStatus.ORDERED}
+                if route == "patch":
+                    response = self.client.patch(url, data, format="json")
+                else:
+                    response = self._order(po.id)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                self.assertEqual(
+                    response.json(),
+                    {"buying_entity_id": ["Choose a business entity before ordering."]},
+                )
+                read = self.client.get(url)
+                self.assertEqual(read.data["status"], PurchaseOrder.POStatus.DRAFT)
+                self.assertIsNone(read.data["buying_entity_id"])
+
+    def test_buyer_cannot_be_filled_in_after_an_order_was_placed_without_one(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company)
+        po = PurchaseOrderFactory(
+            company=self.company,
+            warehouse=self.warehouse,
+            status=PurchaseOrder.POStatus.ORDERED,
+        )
+        url = f"/purchase-order/{po.id}/"
+
+        response = self.client.patch(url, {"buying_entity_id": str(buyer.id)}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(),
+            {"buying_entity_id": ["The buying entity is locked after ordering."]},
+        )
+        self.assertIsNone(self.client.get(url).data["buying_entity_id"])
+
+    def test_order_can_be_received_after_its_buyer_is_switched_off(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company)
+        BusinessEntityFactory(company=self.company)
+        stock = ProductVariantWarehouseFactory(
+            product_variant=self.product_variant, warehouse=self.warehouse, physical_qty=5
+        )
+        po = self._orderable_draft_po(
+            buying_entity=buyer,
+            delivery_order_number="DO-001",
+            delivery_order_file="do.pdf",
+            shipping_fee_per_cbm=100,
+            cbm=Decimal("1"),
+            weight=Decimal("1"),
+            delivery_order_invoice_file="delivery-invoice.pdf",
+        )
+        detail = po.order_details.get()
+        url = f"/purchase-order/{po.id}/"
+        ordered = self._order(po.id)
+        self.assertEqual(ordered.status_code, status.HTTP_200_OK, ordered.data)
+        buyer.is_active = False
+        buyer.save()
+        shipped = self.client.post(
+            f"{url}advance_status/", {"status": PurchaseOrder.POStatus.SHIPPED}, format="json"
+        )
+        self.assertEqual(shipped.status_code, status.HTTP_200_OK, shipped.data)
+
+        # advance_status ignores order_details, so the received quantity goes through PATCH.
+        delivered = self.client.patch(
+            url,
+            {
+                "status": PurchaseOrder.POStatus.DELIVERED,
+                "order_details": [
+                    {"id": str(detail.id), "received_qty": 4, "received_date": "2026-03-01"}
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(delivered.status_code, status.HTTP_200_OK, delivered.data)
+        stock.refresh_from_db()
+        self.assertEqual(stock.physical_qty, 9)
+        layer = ProductCogs.objects.get(purchase_order_detail=detail)
+        self.assertEqual(layer.buying_entity_id, buyer.id)
+
+    def _new_order_payload(self, **fields: str) -> dict[str, Any]:
+        line = {"product_variant_id": str(self.product_variant.id), "ordered_qty": 4}
+        return {"warehouse_id": str(self.warehouse.id), "order_details": [line], **fields}
+
+    def _order(self, po_id: object) -> Response:
+        return self.client.post(
+            f"/purchase-order/{po_id}/advance_status/",
+            {"status": PurchaseOrder.POStatus.ORDERED},
+            format="json",
+        )
+
+    def _buyer_of(self, po_id: object) -> str | None:
+        return self.client.get(f"/purchase-order/{po_id}/").data["buying_entity_id"]
+
+    def test_switched_off_entity_cannot_buy_a_new_order(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company, is_active=False)
+
+        response = self.client.post(
+            "/purchase-order/",
+            self._new_order_payload(buying_entity_id=str(buyer.id)),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"buying_entity_id": ["This business entity is switched off."]}
+        )
+        self.assertFalse(PurchaseOrder.objects.exists())
+
+    def test_draft_cannot_be_given_a_switched_off_buyer(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company, is_active=False)
+        po = self._orderable_draft_po()
+
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/", {"buying_entity_id": str(buyer.id)}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(), {"buying_entity_id": ["This business entity is switched off."]}
+        )
+        self.assertIsNone(self._buyer_of(po.id))
+
+    def test_draft_keeps_and_orders_with_its_buyer_after_it_is_switched_off(self) -> None:
+        buyer = BusinessEntityFactory(company=self.company, is_active=False)
+        BusinessEntityFactory.create_batch(2, company=self.company)
+        resent = {"buying_entity_id": str(buyer.id)}
+        ordered = {"status": PurchaseOrder.POStatus.ORDERED}
+        for route in ("draft save", "advance_status", "patch"):
+            with self.subTest(route=route):
+                po = self._orderable_draft_po(buying_entity=buyer)
+                url = f"/purchase-order/{po.id}/"
+                if route == "draft save":
+                    response = self.client.patch(url, resent, format="json")
+                elif route == "patch":
+                    response = self.client.patch(url, {**resent, **ordered}, format="json")
+                else:
+                    response = self._order(po.id)
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assertEqual(self._buyer_of(po.id), str(buyer.id))
+
+    def test_ordering_with_the_buyer_cleared_is_refused_with_two_entities(self) -> None:
+        buyer, _ = BusinessEntityFactory.create_batch(2, company=self.company)
+        po = self._orderable_draft_po(buying_entity=buyer)
+
+        response = self.client.patch(
+            f"/purchase-order/{po.id}/",
+            {"status": PurchaseOrder.POStatus.ORDERED, "buying_entity_id": None},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(
+            response.json(),
+            {"buying_entity_id": ["Choose a business entity before ordering."]},
+        )
+        read = self.client.get(f"/purchase-order/{po.id}/")
+        self.assertEqual(read.data["status"], PurchaseOrder.POStatus.DRAFT)
+        self.assertEqual(read.data["buying_entity_id"], str(buyer.id))
+
+    def test_the_only_active_entity_becomes_the_buyer(self) -> None:
+        active = BusinessEntityFactory(company=self.company)
+        BusinessEntityFactory(company=self.company, is_active=False)
+        draft = self._orderable_draft_po()
+
+        created = self.client.post("/purchase-order/", self._new_order_payload(), format="json")
+        ordered = self._order(draft.id)
+
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(ordered.status_code, status.HTTP_200_OK, ordered.data)
+        self.assertEqual(self._buyer_of(created.data["id"]), str(active.id))
+        self.assertEqual(self._buyer_of(draft.id), str(active.id))
+
+    def test_draft_without_a_buyer_still_saves_with_two_entities(self) -> None:
+        BusinessEntityFactory.create_batch(2, company=self.company)
+        po = self._orderable_draft_po()
+
+        created = self.client.post("/purchase-order/", self._new_order_payload(), format="json")
+        updated = self.client.patch(
+            f"/purchase-order/{po.id}/", {"supplier_name": "Other"}, format="json"
+        )
+
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+        self.assertIsNone(self._buyer_of(created.data["id"]))
+        self.assertIsNone(self._buyer_of(po.id))
+
+    def test_a_buyer_is_required_once_the_company_adds_a_second_entity(self) -> None:
+        first = BusinessEntityFactory(company=self.company)
+        before = self._orderable_draft_po()
+        after = self._orderable_draft_po()
+
+        automatic = self._order(before.id)
+        BusinessEntityFactory(company=self.company)
+        refused = self._order(after.id)
+
+        self.assertEqual(automatic.status_code, status.HTTP_200_OK, automatic.data)
+        self.assertEqual(self._buyer_of(before.id), str(first.id))
+        self.assertEqual(refused.status_code, status.HTTP_400_BAD_REQUEST, refused.data)
+        self.assertEqual(
+            refused.json(),
+            {"buying_entity_id": ["Choose a business entity before ordering."]},
+        )
+
+    def test_ordering_without_a_buyer_works_when_no_entity_is_active(self) -> None:
+        BusinessEntityFactory.create_batch(2, company=self.company, is_active=False)
+        po = self._orderable_draft_po()
+
+        response = self._order(po.id)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIsNone(self._buyer_of(po.id))
+
+    def test_the_only_entity_is_still_the_buyer_when_switched_off(self) -> None:
+        entity = BusinessEntityFactory(company=self.company, is_active=False)
+        po = self._orderable_draft_po()
+
+        created = self.client.post("/purchase-order/", self._new_order_payload(), format="json")
+        ordered = self._order(po.id)
+
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(ordered.status_code, status.HTTP_200_OK, ordered.data)
+        self.assertEqual(self._buyer_of(created.data["id"]), str(entity.id))
+        self.assertEqual(self._buyer_of(po.id), str(entity.id))
 
     def test_historical_draft_without_buyer_defaults_on_ordering_when_unambiguous(self) -> None:
         po = PurchaseOrderFactory(company=self.company, warehouse=self.warehouse)

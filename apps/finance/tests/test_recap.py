@@ -418,6 +418,35 @@ class RecapTransferTest(RecapBase):
         self.assertEqual(Decimal(wallet.data["closing"]), Decimal("400000.00"))
 
 
+class RecapSwitchedOffEntityTest(RecapBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.entity.is_active = False
+        self.entity.save()
+
+    def test_a_row_can_still_be_added_and_read(self) -> None:
+        created = self.client.post(URL, self.payload(), format="json")
+        listed = self.client.get(self.list_url())
+
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual([row["id"] for row in listed.data["results"]], [created.data["id"]])
+
+    def test_money_can_still_be_transferred(self) -> None:
+        response = self.client.post(
+            URL,
+            self.payload(
+                category="TRANSFER",
+                subcategory=None,
+                direction=None,
+                to_account=str(self.wallet.id),
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(RecapTransaction.objects.count(), 2)
+
+
 class RecapGateTest(RecapBase):
     def test_write_on_an_entity_without_openings_is_409(self) -> None:
         account = CashAccountFactory(company=self.company)

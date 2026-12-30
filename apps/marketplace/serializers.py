@@ -11,6 +11,7 @@ from apps.marketplace.models import (
     Marketplace,
     MarketplaceConnection,
 )
+from apps.marketplace.selectors import ENTITY_SWITCHED_OFF_MESSAGE, is_switched_off_choice
 from core.serializers import CompanyPrimaryKeyRelatedField
 
 
@@ -31,6 +32,11 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
 
     cash_account_id = serializers.CharField(required=False, allow_null=True)
     default_warehouse_id = serializers.CharField(required=False, allow_null=True)
+
+    def validate_business_entity_id(self, value: BusinessEntity) -> BusinessEntity:
+        if is_switched_off_choice(value, getattr(self.instance, "business_entity_id", None)):
+            raise serializers.ValidationError(ENTITY_SWITCHED_OFF_MESSAGE)
+        return value
 
     def validate_platform(self, value: str) -> str:
         # Order type is read live from the channel, so a change would reclassify past orders.

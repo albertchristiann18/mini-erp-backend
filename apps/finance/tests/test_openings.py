@@ -44,6 +44,14 @@ class OpeningsAPITest(APITestCase):
         self.assertIsNone(response.data["lines"]["sales_receivable"])
         self.assertIsNone(response.data["lines"]["loans"])
 
+    def test_openings_can_still_be_saved_for_a_switched_off_entity(self) -> None:
+        self.entity.is_active = False
+        self.entity.save()
+
+        response = self._post()
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+
     def test_opening_period_must_match_previously_imported_fifo(self) -> None:
         ProductCogsFactory(
             company=self.company,
