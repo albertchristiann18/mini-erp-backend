@@ -1,7 +1,23 @@
+from django.db.models import QuerySet
+
 from apps.marketplace.models import Brand, BusinessEntity, MarketplaceConnection
 from apps.marketplace.tiktok.models import TikTokShop
 from core.models import Company
 from core.selectors import get_or_not_found
+
+MAX_SEARCH_LENGTH = 255  # the length of an entity name
+
+
+def list_business_entities(company: Company, search: str | None) -> QuerySet[BusinessEntity]:
+    """The company's entities by name, optionally filtered by a name fragment."""
+    qs = (
+        BusinessEntity.objects.filter(company=company)
+        .select_related("brand")
+        .order_by("name", "id")
+    )
+    if search:
+        qs = qs.filter(name__icontains=search[:MAX_SEARCH_LENGTH])
+    return qs
 
 
 def get_company_entity(company: Company, entity_id: object) -> BusinessEntity:

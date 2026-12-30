@@ -10,5 +10,6 @@ router.register(
     basename="marketplace-connection",
 )
 router.register(r"business-entities", views.BrandViewSet, basename="business-entity")
+router.register(r"legal-entities", views.BusinessEntityViewSet, basename="legal-entity")
 
 urlpatterns = router.urls

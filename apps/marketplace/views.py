@@ -3,23 +3,35 @@ from typing import Any, Type
 from django.db.models import QuerySet
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import Serializer
 
 from apps.marketplace.models import (
     Brand,
+    BusinessEntity,
     Marketplace,
     MarketplaceConnection,
 )
+from apps.marketplace.selectors import list_business_entities
 from apps.marketplace.serializers import (
     BrandSerializer,
     BrandWriteSerializer,
+    BusinessEntityCreateSerializer,
+    BusinessEntitySerializer,
+    BusinessEntityUpdateSerializer,
     MarketplaceConnectionSerializer,
     MarketplaceSerializer,
 )
+from apps.marketplace.services.business_entity_service import (
+    create_business_entity,
+    update_business_entity,
+)
 from core.models import UserProfile
+from core.permissions import IsAdminRoleOrReadOnly
+
+BRAND_NAME_TAKEN = "Brand with this name already exists for this company"
 
 
 class MarketplaceViewSet(viewsets.ModelViewSet):
@@ -67,7 +79,8 @@ class MarketplaceConnectionViewSet(viewsets.ModelViewSet):
 
 
 class BrandViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRoleOrReadOnly]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_serializer_class(self) -> Type[Serializer]:
         if self.action in ("create", "update", "partial_update"):
@@ -95,7 +108,7 @@ class BrandViewSet(viewsets.ModelViewSet):
             self.perform_create(serializer)
         except IntegrityError:
             return Response(
-                {"error": "Business entity with this name already exists for this company"},
+                {"error": BRAND_NAME_TAKEN},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         read_serializer = BrandSerializer(serializer.instance)
@@ -112,8 +125,35 @@ class BrandViewSet(viewsets.ModelViewSet):
             self.perform_update(serializer)
         except IntegrityError:
             return Response(
-                {"error": "Business entity with this name already exists for this company"},
+                {"error": BRAND_NAME_TAKEN},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         read_serializer = BrandSerializer(serializer.instance)
         return Response(read_serializer.data)
+
+
+class BusinessEntityViewSet(viewsets.ModelViewSet):
+    serializer_class = BusinessEntitySerializer
+    permission_classes = [IsAdminRoleOrReadOnly]
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self) -> QuerySet[BusinessEntity]:
+        return list_business_entities(
+            self.request.user.profile.company, self.request.query_params.get("search")
+        )
+
+    def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        serializer = BusinessEntityCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        entity = create_business_entity(request.user.profile.company, **serializer.validated_data)
+        return Response(BusinessEntitySerializer(entity).data, status=status.HTTP_201_CREATED)
+
+    def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        instance = self.get_object()
+        # Without partial, a form-encoded PATCH that omits is_active reads it as False.
+        serializer = BusinessEntityUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        entity = update_business_entity(
+            request.user.profile.company, instance.pk, serializer.validated_data
+        )
+        return Response(BusinessEntitySerializer(entity).data)
