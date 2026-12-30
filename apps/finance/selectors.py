@@ -36,18 +36,30 @@ MONEY = DecimalField(max_digits=18, decimal_places=2)
 PERIOD_OPEN = "OPEN"  # PeriodClose only stores closed periods; open = no row
 
 
-def list_finance_scopes(company: Company) -> dict[str, list[dict[str, str]]]:
-    brands = Brand.objects.filter(company=company).order_by("name", "id").values_list("id", "name")
+def list_finance_scopes(company: Company) -> dict[str, list[dict[str, str | bool]]]:
+    brands = (
+        Brand.objects.filter(company=company)
+        .order_by("name", "id")
+        .values_list("id", "name", "is_active")
+    )
     entities = (
         BusinessEntity.objects.filter(company=company, brand__company=company)
         .order_by("name", "id")
-        .values_list("id", "name", "brand_id")
+        .values_list("id", "name", "brand_id", "is_active")
     )
     return {
-        "brands": [{"id": str(brand_id), "name": name} for brand_id, name in brands],
+        "brands": [
+            {"id": str(brand_id), "name": name, "is_active": is_active}
+            for brand_id, name, is_active in brands
+        ],
         "entities": [
-            {"id": str(entity_id), "name": name, "brand_id": str(brand_id)}
-            for entity_id, name, brand_id in entities
+            {
+                "id": str(entity_id),
+                "name": name,
+                "brand_id": str(brand_id),
+                "is_active": is_active,
+            }
+            for entity_id, name, brand_id, is_active in entities
         ],
     }
 

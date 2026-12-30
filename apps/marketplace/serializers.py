@@ -107,3 +107,23 @@ class BrandWriteSerializer(serializers.ModelSerializer):
     class Meta:
         model = Brand
         fields = ["name", "is_active"]
+
+
+class BusinessEntitySerializer(serializers.ModelSerializer):
+    brand_id = serializers.CharField(read_only=True)
+    brand_name = serializers.CharField(source="brand.name", read_only=True)
+
+    class Meta:
+        model = BusinessEntity
+        fields = ["id", "name", "brand_id", "brand_name", "is_active", "cdate", "udate"]
+
+
+class BusinessEntityCreateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=255)
+    brand_id = serializers.CharField()
+
+
+class BusinessEntityUpdateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=255, required=False)
+    brand_id = serializers.CharField(required=False)
+    is_active = serializers.BooleanField(required=False)

@@ -37,18 +37,39 @@ class FinanceScopesTest(APITestCase):
             response.data,
             {
                 "brands": [
-                    {"id": str(first_brand.id), "name": "Alpha"},
-                    {"id": str(last_brand.id), "name": "Zulu"},
+                    {"id": str(first_brand.id), "name": "Alpha", "is_active": True},
+                    {"id": str(last_brand.id), "name": "Zulu", "is_active": True},
                 ],
                 "entities": [
                     {
                         "id": str(first_entity.id),
                         "name": "CV Alpha",
                         "brand_id": str(last_brand.id),
+                        "is_active": True,
                     },
-                    {"id": str(last_entity.id), "name": "PT Zulu", "brand_id": str(first_brand.id)},
+                    {
+                        "id": str(last_entity.id),
+                        "name": "PT Zulu",
+                        "brand_id": str(first_brand.id),
+                        "is_active": True,
+                    },
                 ],
             },
+        )
+
+    def test_switched_off_brand_and_entity_stay_listed_as_inactive(self) -> None:
+        brand = BrandFactory(company=self.company, is_active=False)
+        entity = BusinessEntityFactory(company=self.company, brand=brand, is_active=False)
+
+        response = self.client.get(URL)
+
+        self.assertEqual(
+            [(row["id"], row["is_active"]) for row in response.data["brands"]],
+            [(str(brand.id), False)],
+        )
+        self.assertEqual(
+            [(row["id"], row["is_active"]) for row in response.data["entities"]],
+            [(str(entity.id), False)],
         )
 
     def test_company_without_setup_gets_empty_choices(self) -> None:
