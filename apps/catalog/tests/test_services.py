@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Any
 
 from django.test import TestCase
 
@@ -7,6 +8,7 @@ from apps.catalog.services.product_service import (
     EntityClearRefusedError,
     PhotoSource,
     ProductService,
+    SkuClashError,
     select_product_photo,
     select_variant_cover,
 )
@@ -338,3 +340,57 @@ class MoveProductToBusinessEntityTest(TestCase):
 
         self.product.refresh_from_db()
         self.assertIsNone(self.product.business_entity_id)
+
+
+class CreateProductWithLiteralSkusTest(TestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.category = CategoryFactory(company=self.company)
+
+    def _create(self, sku: str, *codes: str) -> Product:
+        data: dict[str, Any] = {
+            "company_id": self.company.pk,
+            "category_id": self.category.pk,
+            "name": "Shirt",
+            "sku_code": sku,
+            "variants": [
+                {"variant_values": {"size": str(i)}, "sku_variant_code": code}
+                for i, code in enumerate(codes)
+            ],
+        }
+        rows = ProductService().create_product_with_variants(data, literal_variant_skus=True)
+        return Product.objects.get(pk=rows[0]["id"])
+
+    def _variant_codes(self, product: Product) -> set[str]:
+        return set(product.variants.values_list("sku_variant_code", flat=True))
+
+    def test_submitted_codes_are_kept(self) -> None:
+        product = self._create("PARENT-001", "PARENT-001-100", "OTHER-110")
+
+        self.assertEqual(product.sku_code, "PARENT-001")
+        self.assertEqual(self._variant_codes(product), {"PARENT-001-100", "OTHER-110"})
+
+    def test_missing_codes_are_generated(self) -> None:
+        product = self._create("", "")
+
+        self.assertTrue(product.sku_code.startswith(self.category.category_code))
+        self.assertEqual(self._variant_codes(product), {f"{product.sku_code}-VAR"})
+
+    def test_a_missing_variant_code_follows_the_submitted_parent(self) -> None:
+        product = self._create("PARENT-002", "")
+
+        self.assertEqual(self._variant_codes(product), {"PARENT-002-VAR"})
+
+    def test_a_used_code_is_refused(self) -> None:
+        self._create("USED", "USED-1")
+
+        for sku, code in [("USED", "NEW-1"), ("NEW", "USED-1")]:
+            with self.subTest(sku=sku, code=code), self.assertRaises(SkuClashError):
+                self._create(sku, code)
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_a_code_used_inside_a_business_entity_is_free_outside_it(self) -> None:
+        entity = BusinessEntityFactory(company=self.company)
+        ProductFactory(company=self.company, business_entity=entity, sku_code="SHARED")
+
+        self.assertEqual(self._create("SHARED", "S-1").sku_code, "SHARED")

@@ -373,7 +373,7 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
         if cdate_before:
             qs = qs.filter(cdate__date__lte=cdate_before)
 
-        return qs
+        return qs.order_by("-cdate", "-pk")
 
 
 class WarehouseViewSet(viewsets.ModelViewSet):
@@ -393,4 +393,4 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             return Warehouse.objects.none()
         return active_unless_asked(
             Warehouse.objects.filter(company=self.request.user.profile.company), self
-        )
+        ).order_by("pk")

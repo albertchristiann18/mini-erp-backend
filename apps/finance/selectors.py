@@ -72,7 +72,7 @@ def list_cash_accounts(company: Company, entity_id: str | None = None) -> QueryS
     qs = CashAccount.objects.filter(company=company)
     if entity_id:
         qs = qs.filter(business_entity=get_company_entity(company, entity_id))
-    return qs
+    return qs.order_by("name", "pk")
 
 
 def get_company_cash_account(

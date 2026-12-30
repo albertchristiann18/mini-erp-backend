@@ -727,6 +727,61 @@ class SalesOrderDateFilterTest(APITestCase):
         self.assertNotIn(str(self.late_order.id), ids)
 
 
+class SalesListPagingTest(APITestCase):
+    def setUp(self) -> None:
+        self.company = CompanyFactory()
+        self.warehouse = WarehouseFactory(company=self.company)
+        profile = UserProfileFactory(company=self.company, user__is_staff=True)
+        self.client.force_authenticate(user=profile.user)
+        # Oldest first, so the unsorted table order is the wrong one.
+        self.orders = [
+            SalesOrderFactory(
+                warehouse=self.warehouse,
+                company=self.company,
+                order_date=dt.datetime(2026, month, 1, tzinfo=dt.UTC),
+            )
+            for month in [1] * 12 + [2] * 12
+        ]
+
+    def _ids_over_all_pages(self, url: str) -> list[str]:
+        ids: list[str] = []
+        page = 1
+        while True:
+            data = self.client.get(url, {"page": page, "page_size": 5}).data
+            ids += [str(row["id"]) for row in data["results"]]
+            if not data["next"]:
+                return ids
+            page += 1
+
+    def test_orders_are_newest_first_and_each_appears_once(self) -> None:
+        expected = sorted(self.orders, key=lambda o: (o.order_date, str(o.pk)), reverse=True)
+
+        self.assertEqual(self._ids_over_all_pages("/sales-orders/"), [str(o.pk) for o in expected])
+
+    def test_returns_are_newest_return_first_and_each_appears_once(self) -> None:
+        received = dt.datetime(2026, 3, 1, tzinfo=dt.UTC)
+        # 22 share one date, so the tie crosses the page boundary.
+        tied = [
+            SalesReturnFactory(sales_order=order, return_date=received) for order in self.orders[2:]
+        ]
+        old = SalesReturnFactory(
+            sales_order=self.orders[-1], return_date=dt.datetime(2026, 2, 1, tzinfo=dt.UTC)
+        )
+        # Not received yet, on the oldest sale: ranked by its creation time.
+        new = SalesReturnFactory(sales_order=self.orders[0])
+        expected = [new, *sorted(tied, key=lambda r: str(r.pk), reverse=True), old]
+
+        # Returns use the default page size of 20 and ignore page_size.
+        self.assertEqual(self._ids_over_all_pages("/sales-returns/"), [str(r.pk) for r in expected])
+
+    def test_sale_detail_shows_the_platform(self) -> None:
+        order = self.orders[0]
+
+        response = self.client.get(f"/sales-orders/{order.pk}/")
+
+        self.assertEqual(response.data["platform"], order.sales_channel.platform)
+
+
 class SalesOrderChannelListTest(APITestCase):
     def setUp(self):
         self.company = CompanyFactory()

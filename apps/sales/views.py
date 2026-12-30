@@ -3,6 +3,7 @@ from typing import Any, Type
 
 from django.core.exceptions import ValidationError
 from django.db.models import QuerySet
+from django.db.models.functions import Coalesce
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
@@ -72,7 +73,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         if channel_id:
             company = self.request.user.profile.company
             qs = qs.filter(sales_channel=get_company_channel(company, channel_id))
-        if self.action == "list":
+        if self.action in ("list", "retrieve"):
             qs = qs.select_related("sales_channel", "warehouse")
         date_from = query.validated_data.get("date_from")
         date_to = query.validated_data.get("date_to")
@@ -86,7 +87,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         return qs  # type: ignore[no-any-return]
 
     def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        queryset = self.filter_queryset(self.get_queryset())
+        queryset = self.filter_queryset(self.get_queryset()).order_by("-order_date", "-pk")
         page = self.paginate_queryset(queryset)
         if page is not None:
             serializer = self.get_serializer(page, many=True)
@@ -183,7 +184,10 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
         return SalesReturnSerializer
 
     def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        queryset = self.filter_queryset(self.get_queryset())
+        # return_date stays empty until receipt, so an open return sorts by its creation.
+        queryset = self.filter_queryset(self.get_queryset()).order_by(
+            Coalesce("return_date", "cdate").desc(), "-pk"
+        )
         page = self.paginate_queryset(queryset)
         if page is not None:
             serializer = SalesReturnSerializer(page, many=True)

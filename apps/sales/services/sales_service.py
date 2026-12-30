@@ -191,7 +191,7 @@ class SalesOrderService:
             raise DuplicateOrderNumber(existing)
         return [
             self.create_sales_order(
-                {**data, "company_id": company_id, "sales_channel_id": channel.pk, "items": group}
+                {**data, "company_id": company_id, "sales_channel": channel, "items": group}
             )
             for channel, group in chosen
         ]

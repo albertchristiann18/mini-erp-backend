@@ -75,6 +75,13 @@ class PurchaseOrderPagination(PageNumberPagination):
     max_page_size = 100
 
 
+class UniqueOrderingFilter(OrderingFilter):
+    """Ends every sort on the primary key, so equal values cannot move between pages."""
+
+    def get_ordering(self, request: Request, queryset: QuerySet, view: Any) -> list[str]:
+        return [*(super().get_ordering(request, queryset, view) or []), "-pk"]
+
+
 class PurchaseOrderViewSet(viewsets.ModelViewSet):
     """
     API endpoints for Purchase Orders.
@@ -88,7 +95,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "put", "patch"]
     permission_classes = [IsStaffOrReadOnly]
     pagination_class = PurchaseOrderPagination
-    filter_backends = [OrderingFilter]
+    filter_backends = [UniqueOrderingFilter]
     ordering_fields = [
         "purchase_order_number",
         "invoice_date",
@@ -643,7 +650,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
         search = self.request.query_params.get("search")
         if search:
             qs = qs.filter(name__icontains=search)
-        return qs.order_by("name")
+        return qs.order_by("name", "pk")
 
 
 class ProductSupplierViewSet(viewsets.ModelViewSet):
@@ -660,4 +667,4 @@ class ProductSupplierViewSet(viewsets.ModelViewSet):
             qs = qs.filter(product__id=product_id)
         if supplier_id:
             qs = qs.filter(supplier__id=supplier_id)
-        return qs
+        return qs.order_by("pk")

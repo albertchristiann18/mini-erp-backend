@@ -26,6 +26,9 @@ from apps.catalog.models import (
 
 logger = logging.getLogger(__name__)
 
+SKU_MAX_LENGTH = 100
+VARIANT_SKU_SUFFIX = "-VAR"
+DEFAULT_SKU_SUFFIX = "-DEFAULT"
 MAX_PRODUCT_PHOTOS = 9
 MAX_CATALOG_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_CATALOG_PHOTO_PIXELS = 25_000_000
@@ -375,7 +378,9 @@ class ProductService:
 
     @_sku_clash_as_error()
     @transaction.atomic
-    def create_product_with_variants(self, validated_data: list | dict) -> list[dict]:
+    def create_product_with_variants(
+        self, validated_data: list | dict, *, literal_variant_skus: bool = False
+    ) -> list[dict]:
         if isinstance(validated_data, dict):
             data_list = [validated_data]
         else:
@@ -392,6 +397,7 @@ class ProductService:
                 company_id=company_id,
                 category_id=data.get("category_id", ""),
                 name=data.get("name", ""),
+                sku_code=data.get("sku_code", ""),
                 description=data.get("description", ""),
                 variant_options=data.get("variant_options", []),
                 specifications=data.get("specifications", {}),
@@ -406,6 +412,13 @@ class ProductService:
             )
             for data in data_list
         ]
+        _check_codes_free(
+            Product.objects.all(),
+            "sku_code",
+            [p.sku_code for p in products if p.sku_code],
+            company_id,
+            None,
+        )
         created_products = Product.objects.bulk_create(products, batch_size=100)
         product_index_map = {i: obj.id for i, obj in enumerate(created_products)}
 
@@ -426,7 +439,7 @@ class ProductService:
                         product_id=product_index_map[i],
                         company_id=company_id,
                         name="Default",
-                        sku_variant_code=f"{sku_code}-DEFAULT",
+                        sku_variant_code=f"{sku_code}{DEFAULT_SKU_SUFFIX}",
                         variant_values={},
                         base_price=0,
                     )
@@ -436,8 +449,13 @@ class ProductService:
                 sku_code = sku_map.get(product_index_map[i], "SKU")
                 for variant_data in variants_data:
                     variant_values = variant_data.get("variant_values", {})
-                    raw_suffix = variant_data.get("sku_variant_code", "")
-                    final_sku = f"{sku_code}-{raw_suffix}" if raw_suffix else f"{sku_code}-VAR"
+                    submitted_code = variant_data.get("sku_variant_code", "")
+                    if not submitted_code:
+                        final_sku = f"{sku_code}{VARIANT_SKU_SUFFIX}"
+                    elif literal_variant_skus:
+                        final_sku = submitted_code
+                    else:
+                        final_sku = f"{sku_code}-{submitted_code}"
                     variants.append(
                         ProductVariant(
                             product_id=product_index_map[i],
