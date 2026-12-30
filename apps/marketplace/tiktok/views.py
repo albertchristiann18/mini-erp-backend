@@ -85,7 +85,7 @@ class TikTokShopViewSet(viewsets.ModelViewSet):
         profile = getattr(self.request.user, "profile", None)
         if not profile:
             return TikTokShop.objects.none()
-        return TikTokShop.objects.filter(company=profile.company)
+        return TikTokShop.objects.filter(company=profile.company).order_by("pk")
 
     @action(detail=True, methods=["post"], url_path="refresh-token")
     def refresh_token(self, request: Request, pk: str | None = None) -> Response:
@@ -108,7 +108,9 @@ class TikTokWebhookLogViewSet(viewsets.ReadOnlyModelViewSet):
         profile = getattr(self.request.user, "profile", None)
         if not profile:
             return TikTokWebhookLog.objects.none()
-        qs = TikTokWebhookLog.objects.filter(shop__company=profile.company).order_by("-cdate")
+        qs = TikTokWebhookLog.objects.filter(shop__company=profile.company).order_by(
+            "-cdate", "-pk"
+        )
         shop_id = self.request.query_params.get("shop_id")
         processed = self.request.query_params.get("processed")
         if shop_id:

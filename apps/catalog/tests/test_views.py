@@ -89,6 +89,73 @@ class InventoryAPITest(APITestCase):
             }
         ]
 
+    def _bulk_create(self, *items: dict[str, Any]) -> Response:
+        return self.client.post("/product/bulk_create/", list(items), format="json")
+
+    def _sku_item(self, sku: str, *codes: str) -> dict[str, Any]:
+        item = dict(self.base_payload[0], variants=[])
+        for size, code in enumerate(codes):
+            item["variants"].append(
+                {"variant_values": {"size": str(size)}, "sku_variant_code": code}
+            )
+        if sku:
+            item["sku"] = sku
+        return item
+
+    def _variant_codes(self, product: Product) -> set[str]:
+        return set(product.variants.values_list("sku_variant_code", flat=True))
+
+    def test_bulk_create_keeps_submitted_skus(self):
+        response = self._bulk_create(self._sku_item("PARENT-001", "PARENT-001-100", "OTHER-110"))
+
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get(sku_code="PARENT-001")
+        self.assertEqual(self._variant_codes(product), {"PARENT-001-100", "OTHER-110"})
+
+    def test_bulk_create_treats_a_null_sku_as_missing(self) -> None:
+        item = self._sku_item("", "")
+        item["sku"] = None
+
+        response = self._bulk_create(item)
+
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get()
+        self.assertTrue(product.sku_code.startswith(self.category.category_code))
+        self.assertEqual(self._variant_codes(product), {f"{product.sku_code}-VAR"})
+
+    def test_bulk_create_refuses_a_used_sku_and_saves_nothing(self):
+        self.assertEqual(self._bulk_create(self._sku_item("USED", "USED-1")).status_code, 201)
+        cases = [
+            ("USED", [self._sku_item("NEW", "NEW-1"), self._sku_item("USED", "NEW-2")]),
+            ("TWICE", [self._sku_item("TWICE", "T-1"), self._sku_item("TWICE", "T-2")]),
+            ("USED-1", [self._sku_item("NEW", "USED-1")]),
+            ("SAME", [self._sku_item("NEW", "SAME", "SAME")]),
+        ]
+        for code, items in cases:
+            with self.subTest(code=code):
+                response = self._bulk_create(*items)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(f"'{code}'", str(response.data["error"]))
+                self.assertEqual(Product.objects.count(), 1)
+
+    def test_bulk_create_refuses_a_sku_that_does_not_fit(self):
+        for item in (
+            self._sku_item("P" * 101, "A"),
+            self._sku_item("P", "V" * 101),
+            self._sku_item("P" * 100, ""),
+            self._sku_item("P" * 100),
+        ):
+            self.assertEqual(self._bulk_create(item).status_code, 400)
+        self.assertFalse(Product.objects.exists())
+
+    def test_single_create_still_generates_skus(self):
+        response = self.client.post("/product/", self._sku_item("PARENT-003", "L"), format="json")
+
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get()
+        self.assertTrue(product.sku_code.startswith(self.category.category_code))
+        self.assertEqual(self._variant_codes(product), {f"{product.sku_code}-L"})
+
     def test_create_product(self):
         response = self.client.post("/product/", self.base_payload, format="json")
         # Verify result

@@ -15,7 +15,10 @@ from apps.catalog.models import (
 )
 from apps.catalog.photos import catalog_photo_url, variant_catalog_photo_url
 from apps.catalog.services.product_service import (
+    DEFAULT_SKU_SUFFIX,
     MAX_PRODUCT_PHOTOS,
+    SKU_MAX_LENGTH,
+    VARIANT_SKU_SUFFIX,
     EntityClearRefusedError,
     MirrorRefusedError,
     PhotoSource,
@@ -362,6 +365,45 @@ class ProductCreateSerializer(serializers.ModelSerializer):
 
     def validate_category_id(self, value: str) -> str:
         return require_own(_own_company(self), Category.objects.all(), value, "Category not found")
+
+
+class BulkVariantItemSerializer(SaveVariantItemSerializer):
+    sku_variant_code = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=SKU_MAX_LENGTH,
+        trim_whitespace=False,
+    )
+
+
+class BulkProductCreateSerializer(ProductCreateSerializer):
+    """Bulk Import only: keeps the submitted SKU codes exactly."""
+
+    sku = serializers.CharField(
+        source="sku_code",
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        write_only=True,
+        max_length=SKU_MAX_LENGTH,
+        trim_whitespace=False,
+    )
+    variants = BulkVariantItemSerializer(many=True, required=False, default=list)
+
+    class Meta(ProductCreateSerializer.Meta):
+        fields = ProductCreateSerializer.Meta.fields + ["sku"]
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        sku = attrs["sku_code"] = attrs.get("sku_code") or ""  # null means missing
+        variants = attrs.get("variants", [])
+        suffix = VARIANT_SKU_SUFFIX if variants else DEFAULT_SKU_SUFFIX
+        if not variants or any(not v["sku_variant_code"] for v in variants):
+            if len(sku) + len(suffix) > SKU_MAX_LENGTH:
+                raise serializers.ValidationError(
+                    {"sku": f"SKU is too long for the generated {suffix} variant SKU."}
+                )
+        return attrs
 
 
 class ProductVariantStockSerializer(serializers.ModelSerializer):

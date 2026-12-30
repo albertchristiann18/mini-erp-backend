@@ -231,6 +231,7 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
     warehouse = serializers.CharField(read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
     sales_channel = serializers.CharField(source="sales_channel_id", read_only=True)
+    platform = serializers.CharField(read_only=True)
 
     class Meta:
         model = SalesOrder
@@ -238,6 +239,7 @@ class SalesOrderDetailSerializer(serializers.ModelSerializer):
             "id",
             "order_number",
             "sales_channel",
+            "platform",
             "marketplace_order_id",
             "marketplace_order_number",
             "status",

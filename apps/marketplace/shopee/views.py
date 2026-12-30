@@ -80,7 +80,7 @@ class ShopeeShopViewSet(viewsets.ModelViewSet):
         profile = getattr(self.request.user, "profile", None)
         if not profile:
             return ShopeeShop.objects.none()
-        return ShopeeShop.objects.filter(company=profile.company)
+        return ShopeeShop.objects.filter(company=profile.company).order_by("pk")
 
     @action(detail=True, methods=["post"], url_path="refresh-token")
     def refresh_token(self, request: Request, pk: str | None = None) -> Response:
@@ -150,7 +150,7 @@ class ShopeeWebhookLogViewSet(viewsets.ReadOnlyModelViewSet):
             shop_id__in=ShopeeShop.objects.filter(company=profile.company).values_list(
                 "shop_id", flat=True
             )
-        ).order_by("-cdate")
+        ).order_by("-cdate", "-pk")
         shop_id = self.request.query_params.get("shop_id")
         processed = self.request.query_params.get("processed")
         if shop_id:
@@ -161,7 +161,7 @@ class ShopeeWebhookLogViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class ShopeeSyncLogViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = ShopeeSyncLog.objects.all().order_by("-started_at")
+    queryset = ShopeeSyncLog.objects.all().order_by("-started_at", "-pk")
     serializer_class = ShopeeSyncLogSerializer
     permission_classes = [IsStaffOrReadOnly]
 

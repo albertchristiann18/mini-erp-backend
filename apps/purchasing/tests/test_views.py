@@ -40,6 +40,7 @@ from apps.purchasing.services.purchasing_service import PurchaseOrderService
 from apps.purchasing.tests.factories import (
     PurchaseOrderDetailFactory,
     PurchaseOrderFactory,
+    SupplierFactory,
 )
 from apps.purchasing.views import PurchaseOrderViewSet
 from core.factories import CompanyFactory, UserProfileFactory, WarehouseFactory
@@ -1955,6 +1956,53 @@ class PaginationOrderingSummaryTest(TestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data["results"]), 5)
+
+    def test_every_order_appears_once_over_all_pages_when_sort_values_tie(self):
+        for day in [date(2026, 12, 1)] * 7 + [None] * 7:
+            PurchaseOrderFactory(
+                warehouse=self.warehouse,
+                company=self.company,
+                delivery_date=day,
+                invoice_date=day,
+            )
+        orders = list(PurchaseOrder.objects.filter(company=self.company))
+
+        for field in ["delivery_date", "invoice_date", "total_ordered_qty", "total_amount"]:
+            with self.subTest(field=field):
+                ids: list[str] = []
+                for page in range(1, 6):
+                    response = self.client.get(
+                        f"/purchase-order/?ordering=-{field}&page_size=3&page={page}"
+                    )
+                    ids += [str(row["id"]) for row in response.data["results"]]
+                # Descending: empty values first, then the primary key settles ties.
+                expected = sorted(
+                    orders,
+                    key=lambda po: (
+                        getattr(po, field) is None,
+                        getattr(po, field) or 0,
+                        str(po.pk),
+                    ),
+                    reverse=True,
+                )
+                self.assertEqual(ids, [str(po.pk) for po in expected])
+
+    def test_equal_names_appear_once_over_all_pages(self) -> None:
+        products = ProductFactory.create_batch(25, company=self.company, name="Same")
+        suppliers = SupplierFactory.create_batch(25, company=self.company, name="Same")
+
+        for url, rows in [
+            ("/product/?ordering=name", products),
+            ("/suppliers/", suppliers),
+        ]:
+            with self.subTest(url=url):
+                ids: list[str] = []
+                next_url: str | None = url
+                while next_url:
+                    data = self.client.get(next_url).data
+                    ids += [str(row["id"]) for row in data["results"]]
+                    next_url = data["next"]
+                self.assertEqual(ids, sorted(str(row.pk) for row in rows))
 
     def test_ordering_by_total_amount_asc(self):
         """create 3 POs with different total_amount, GET ?ordering=total_amount, assert ascending"""

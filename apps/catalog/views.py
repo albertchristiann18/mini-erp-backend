@@ -28,6 +28,7 @@ from apps.catalog.models import (
 )
 from apps.catalog.photos import catalog_photo_url
 from apps.catalog.serializers import (
+    BulkProductCreateSerializer,
     CategorySerializer,
     CreateMirrorSerializer,
     ProductCreateSerializer,
@@ -111,8 +112,8 @@ class ProductViewSet(viewsets.ModelViewSet):
             qs = qs.filter(category_id=category_id)
         ordering = self.request.query_params.get("ordering")
         ALLOWED_ORDERINGS = {"name", "-name", "sku_code", "-sku_code"}
-        if ordering and ordering in ALLOWED_ORDERINGS:
-            qs = qs.order_by(ordering)
+        sort = [ordering] if ordering in ALLOWED_ORDERINGS else []
+        qs = qs.order_by(*sort, "pk")
         return qs.select_related(
             "company", "category", "mirror_of__business_entity"
         ).prefetch_related(
@@ -366,13 +367,15 @@ class ProductViewSet(viewsets.ModelViewSet):
     def bulk_create_products(self, request: Request) -> Response:
         if not isinstance(request.data, list):
             return Response({"error": "Expected JSON array"}, status=400)
-        serializer = ProductCreateSerializer(
+        serializer = BulkProductCreateSerializer(
             data=request.data, many=True, context=self.get_serializer_context()
         )
         serializer.is_valid(raise_exception=True)
         services = product_service.ProductService()
         with _refusal_as_400():
-            services.create_product_with_variants(serializer.validated_data)
+            services.create_product_with_variants(
+                serializer.validated_data, literal_variant_skus=True
+            )
         return Response({"created": len(request.data), "errors": []}, status=201)
 
     @action(
@@ -560,7 +563,7 @@ class ProductVariantStockViewSet(viewsets.ReadOnlyModelViewSet):
         supplier_id = self.request.query_params.get("supplier_id")
         if supplier_id:
             qs = qs.filter(product__product_suppliers__supplier__id=supplier_id).distinct()
-        return qs.order_by("product__name", "name")
+        return qs.order_by("product__name", "name", "pk")
 
 
 class MasterCategoryViewSet(viewsets.ViewSet):

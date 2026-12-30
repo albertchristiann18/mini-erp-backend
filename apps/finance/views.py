@@ -266,9 +266,11 @@ class AccountsPayableViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:
             return AccountsPayable.objects.none()
-        return AccountsPayable.objects.filter(
-            company=self.request.user.profile.company
-        ).select_related("purchase_order__buying_entity")
+        return (
+            AccountsPayable.objects.filter(company=self.request.user.profile.company)
+            .select_related("purchase_order__buying_entity")
+            .order_by("-cdate", "-pk")
+        )
 
     @action(detail=True, methods=["get"], url_path=r"payments/(?P<payment_id>[^/.]+)/proof-file")
     def download_proof_file(
@@ -329,9 +331,11 @@ class AccountsReceivableViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> QuerySet:
         if not self.request.user.is_authenticated:
             return AccountsReceivable.objects.none()
-        return AccountsReceivable.objects.filter(
-            company=self.request.user.profile.company
-        ).select_related("sales_order")
+        return (
+            AccountsReceivable.objects.filter(company=self.request.user.profile.company)
+            .select_related("sales_order")
+            .order_by("-cdate", "-pk")
+        )
 
     @action(detail=True, methods=["post"])
     def settle(self, request: Request, pk: str | None = None) -> Response:
