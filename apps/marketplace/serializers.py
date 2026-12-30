@@ -11,6 +11,7 @@ from apps.marketplace.models import (
     Marketplace,
     MarketplaceConnection,
 )
+from core.serializers import CompanyPrimaryKeyRelatedField
 
 
 class MarketplaceSerializer(serializers.ModelSerializer):
@@ -21,10 +22,11 @@ class MarketplaceSerializer(serializers.ModelSerializer):
 
 class MarketplaceConnectionSerializer(serializers.ModelSerializer):
     company = serializers.CharField(source="company_id", read_only=True)
-    business_entity_id = serializers.PrimaryKeyRelatedField(
+    business_entity_id = CompanyPrimaryKeyRelatedField(
         source="business_entity",
         queryset=BusinessEntity.objects.all(),
         pk_field=serializers.CharField(),
+        error_messages={"does_not_exist": "Business entity not found for your company"},
     )
 
     cash_account_id = serializers.CharField(required=False, allow_null=True)
@@ -43,12 +45,6 @@ class MarketplaceConnectionSerializer(serializers.ModelSerializer):
             )
             if not warehouse.is_active:
                 raise serializers.ValidationError("Warehouse must be active")
-        return value
-
-    def validate_business_entity_id(self, value: BusinessEntity) -> BusinessEntity:
-        profile = getattr(self.context["request"].user, "profile", None)
-        if profile is None or value.company.id != profile.company_id:
-            raise serializers.ValidationError("Business entity not found for your company")
         return value
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:

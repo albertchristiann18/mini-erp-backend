@@ -2,7 +2,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.marketplace.models import MarketplaceConnection
-from apps.marketplace.tests.factories import BusinessEntityFactory
+from apps.marketplace.tests.factories import BusinessEntityFactory, MarketplaceConnectionFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
 
 
@@ -72,5 +72,29 @@ class TestSalesChannel(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("business_entity_id", response.data)
+        self.assertEqual(
+            response.data["business_entity_id"], ["Business entity not found for your company"]
+        )
         self.assertFalse(MarketplaceConnection.objects.filter(display_name="Sneaky").exists())
+
+    def test_channel_web_form_offers_only_own_company_entities(self) -> None:
+        BusinessEntityFactory(company=self.company, name="PT Own")
+        BusinessEntityFactory(name="PT Foreign")
+
+        response = self.client.get("/marketplace-connections/", HTTP_ACCEPT="text/html")
+
+        self.assertContains(response, "PT Own")
+        self.assertNotContains(response, "PT Foreign")
+
+    def test_toggle_active_web_page_offers_only_own_company_entities(self) -> None:
+        own = BusinessEntityFactory(company=self.company, name="PT Own")
+        BusinessEntityFactory(name="PT Foreign")
+        channel = MarketplaceConnectionFactory(company=self.company, business_entity=own)
+
+        response = self.client.post(
+            f"/marketplace-connections/{channel.id}/toggle_active/", HTTP_ACCEPT="text/html"
+        )
+
+        # The entity name only reaches the page through the rendered form dropdown.
+        self.assertContains(response, "PT Own")
+        self.assertNotContains(response, "PT Foreign")

@@ -2,12 +2,15 @@ import io
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from rest_framework import serializers
 
 from apps.catalog.tests.factories import ProductFactory, ProductVariantFactory
+from apps.inventory.models import Warehouse
 from apps.inventory.tests.factories import ProductCogsFactory, WarehouseFactory
 from apps.marketplace.tests.factories import BusinessEntityFactory
 from apps.purchasing.models import PurchaseOrder
@@ -17,7 +20,8 @@ from apps.purchasing.tests.factories import (
     PurchaseOrderFactory,
     SupplierFactory,
 )
-from core.factories import CompanyFactory, UserProfileFactory
+from core.factories import CompanyFactory, UserFactory, UserProfileFactory
+from core.serializers import CompanyPrimaryKeyRelatedField
 from core.services.migrate_service import (
     _parse_po_tracker,
     step_attach_files,
@@ -739,3 +743,16 @@ class RoundMoneyToIntTest(TestCase):
         self.assertEqual(rounded_exact_total, 302)
         self.assertEqual(sum_of_rounded_lines, 303)
         self.assertNotEqual(rounded_exact_total, sum_of_rounded_lines)
+
+
+class CompanyPrimaryKeyRelatedFieldTest(TestCase):
+    def test_no_request_or_no_profile_offers_no_rows(self) -> None:
+        WarehouseFactory()
+        without_profile = {"request": SimpleNamespace(user=UserFactory())}
+
+        for context in ({}, without_profile):
+            with self.subTest(context=context):
+                field = CompanyPrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+                field.bind("warehouse", serializers.Serializer(context=context))
+
+                self.assertFalse(field.get_queryset().exists())

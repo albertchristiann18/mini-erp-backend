@@ -7,6 +7,7 @@ from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
+from apps.marketplace.tests.test_shop_warehouse_scope import ShopWarehouseScopeMixin
 from apps.marketplace.tiktok.models import TikTokWebhookLog
 from apps.marketplace.tiktok.tests.factories import TikTokShopFactory, TikTokWebhookLogFactory
 from core.factories import CompanyFactory, UserFactory, UserProfileFactory
@@ -145,6 +146,12 @@ class TikTokRefreshTokenTest(APITestCase):
         self.shop.refresh_from_db()
         self.assertEqual(self.shop.access_token, "new_access_token")
         self.assertEqual(self.shop.refresh_token, "new_refresh_token")
+
+
+class TikTokShopWarehouseScopeTest(ShopWarehouseScopeMixin, APITestCase):
+    shops_url = "/tiktok/shops/"
+    warehouse_field = "warehouse"
+    shop_factory = TikTokShopFactory
 
 
 class TikTokCompanyScopeTest(APITestCase):
