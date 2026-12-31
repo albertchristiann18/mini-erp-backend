@@ -2,6 +2,8 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
+from django.db.models import Q
+
 from apps.finance.financial_position_sales import financial_position_sales
 from apps.finance.financial_position_selectors import (
     financial_position_adjustments,
@@ -20,6 +22,8 @@ from apps.finance.models import (
 )
 from apps.finance.report_selectors import pnl_report
 from apps.finance.selectors import (
+    _money_sum,
+    _signed,
     closed_entity_period,
     frozen_period_q,
     period_header,
@@ -29,9 +33,65 @@ from apps.finance.services.intercompany_service import (
     IntercompanyPosition,
     intercompany_positions,
 )
-from apps.finance.services.period_service import period_bounds
+from apps.finance.services.period_service import COMPANY_TZ, period_bounds
 from apps.marketplace.models import BusinessEntity
 from core.models import Company
+
+# Older than any record.
+NO_START = datetime(1900, 1, 1, tzinfo=COMPANY_TZ)
+
+
+def _carried(
+    company: Company, entities: list[BusinessEntity], params: dict[str, Any]
+) -> dict[str, tuple[PeriodClose | None, datetime, Decimal]]:
+    """Per entity id: the closed month to start from, the moment its records count from, and the
+    retained earnings made from then until the shown month."""
+    period = params["period"]
+    start = period_bounds(company, period)[0]
+    baselines: dict[str, PeriodClose] = {}
+    opened_later = set()
+    for close in PeriodClose.objects.filter(
+        Q(period__lt=period) | Q(is_opening=True),
+        company=company,
+        business_entity__in=entities,
+        status=PeriodClose.Status.CLOSED,
+    ).order_by("-period"):
+        key = str(getattr(close, "business_entity_id"))
+        if close.period < period:
+            baselines.setdefault(key, close)
+        else:
+            opened_later.add(key)
+    carry_from: dict[str, datetime] = {}
+    gaps: dict[datetime, list[BusinessEntity]] = {}
+    for entity in entities:
+        key = str(entity.pk)
+        baseline = baselines.get(key)
+        # Typed openings at or after the shown month already hold the gap, even past a closed month.
+        if key in opened_later:
+            carry_from[key] = start
+        elif baseline:
+            carry_from[key] = period_bounds(company, baseline.period)[1]
+        else:
+            carry_from[key] = NO_START
+        if carry_from[key] < start:
+            gaps.setdefault(carry_from[key], []).append(entity)
+    earnings = {key: Decimal(0) for key in carry_from}
+    for since, members in gaps.items():
+        profit = pnl_report(
+            company,
+            params,
+            details=False,
+            round_lines=False,
+            _entities=members,
+            _window=(since, start),
+        )
+        for line in profit["lines"]:
+            if line["key"] == "net_profit":
+                for row in line["entities"]:
+                    earnings[row["entity"]] += row["amount"]
+        for adjustment in financial_position_adjustments(company, members, since, start):
+            earnings[adjustment["entity_id"]] += adjustment["amount"]
+    return {key: (baselines.get(key), carry_from[key], earnings[key]) for key in carry_from}
 
 
 def consolidated_position(
@@ -55,14 +115,7 @@ def consolidated_position(
         )
     ]
     start, end = period_bounds(company, params["period"])
-    prior: dict[str, list[PeriodClose]] = {}
-    for close in PeriodClose.objects.filter(
-        company=company,
-        business_entity__in=live,
-        period__lt=params["period"],
-        status=PeriodClose.Status.CLOSED,
-    ).order_by("-period"):
-        prior.setdefault(str(getattr(close, "business_entity_id")), []).append(close)
+    carried = _carried(company, live, params)
     adjustments = financial_position_adjustments(company, live, start, end) if live else []
     live_pnl = (
         pnl_report(company, params, details=False, round_lines=False, _entities=live)
@@ -77,10 +130,8 @@ def consolidated_position(
     positions = intercompany_positions(
         company,
         params["period"],
-        {
-            str(entity.pk): prior[str(entity.pk)][0].period if prior.get(str(entity.pk)) else ""
-            for entity in live
-        },
+        {key: baseline.period if baseline else "" for key, (baseline, _, _) in carried.items()},
+        {key: carry_from for key, (_, carry_from, _) in carried.items()},
     )
     reports = [
         financial_position_report(
@@ -90,15 +141,8 @@ def consolidated_position(
             _entity=entity,
             _close=closes.get(str(entity.pk)),
             _context={
-                "previous": next(
-                    (
-                        close
-                        for close in prior.get(str(entity.pk), [])
-                        if close.period == start.strftime("%Y-%m")
-                    ),
-                    None,
-                ),
-                "baseline": next(iter(prior.get(str(entity.pk), [])), None),
+                # A frozen entity has none, and returns before reading it.
+                "carried": carried.get(str(entity.pk)),
                 "adjustments": [row for row in adjustments if row["entity_id"] == str(entity.pk)],
                 "net_profit": next(
                     (row["amount"] for row in profits if row["entity"] == str(entity.pk)),
@@ -222,6 +266,7 @@ def financial_position_cash(
     previous_close: PeriodClose | None,
     start: datetime,
     end: datetime,
+    gap_start: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     accounts = CashAccount.objects.filter(company=company, business_entity=entity).order_by(
         "name", "pk"
@@ -244,6 +289,19 @@ def financial_position_cash(
         }
         for account in accounts
     }
+    if gap_start is not None and gap_start < start:
+        for movement in (
+            RecapTransaction.objects.filter(
+                company=company,
+                cash_account__company=company,
+                cash_account__business_entity=entity,
+                occurred_at__gt=gap_start,
+                occurred_at__lte=start,
+            )
+            .values("cash_account_id")
+            .annotate(net=_money_sum(_signed()))
+        ):
+            balances[movement["cash_account_id"]]["amount"] += movement["net"]
     rows = []
     transactions = (
         RecapTransaction.objects.filter(
@@ -381,32 +439,12 @@ def financial_position_report(
             **header,
         }
     start, end = period_bounds(company, params["period"])
-    previous = (
-        _context["previous"]
+    baseline, carry_from, carried_earnings = (
+        _context["carried"]
         if _context is not None
-        else PeriodClose.objects.filter(
-            company=company,
-            business_entity=entity,
-            period=start.strftime("%Y-%m"),
-            status=PeriodClose.Status.CLOSED,
-        ).first()
+        else _carried(company, [entity], params)[str(entity.pk)]
     )
-    previous_snapshot = previous.snapshot if previous else {}
-    balance_baseline = (
-        _context["baseline"]
-        if _context is not None
-        else (
-            PeriodClose.objects.filter(
-                company=company,
-                business_entity=entity,
-                period__lt=params["period"],
-                status=PeriodClose.Status.CLOSED,
-            )
-            .order_by("-period")
-            .first()
-        )
-    )
-    cash, cash_rows = financial_position_cash(company, entity, previous, start, end)
+    cash, cash_rows = financial_position_cash(company, entity, baseline, start, end, carry_from)
     stock = (
         _context["stock"]
         if _context is not None
@@ -433,7 +471,8 @@ def financial_position_report(
         else intercompany_positions(
             company,
             params["period"],
-            {str(entity.pk): balance_baseline.period if balance_baseline else ""},
+            {str(entity.pk): baseline.period if baseline else ""},
+            {str(entity.pk): carry_from},
         )[str(entity.pk)]
     )
     adjustment = sum((row["amount"] for row in adjustments), Decimal("0"))
@@ -450,10 +489,11 @@ def financial_position_report(
             )
         )
     )
-    opening_re = Decimal(previous_snapshot.get("retained_earnings", "0"))
+    baseline_snapshot = baseline.snapshot if baseline else {}
+    opening_re = Decimal(baseline_snapshot.get("retained_earnings", "0")) + carried_earnings
     closing_re = opening_re + net_profit + adjustment
     amounts = {
-        key: Decimal(previous_snapshot.get(key, "0"))
+        key: Decimal(baseline_snapshot.get(key, "0"))
         for key in (
             "sales_receivable",
             "equipment",
@@ -462,19 +502,20 @@ def financial_position_report(
             "other_payable",
         )
     }
-    baseline_snapshot = balance_baseline.snapshot if balance_baseline else {}
-    amounts["other_receivable"] = (
-        Decimal(baseline_snapshot.get("other_receivable", "0")) + position.other_receivable
-    )
-    amounts["other_payable"] = (
-        Decimal(baseline_snapshot.get("other_payable", "0")) + position.other_payable
-    )
+    amounts["other_receivable"] += position.other_receivable
+    amounts["other_payable"] += position.other_payable
     amounts["loans_given"] += position.loans_given
     sales_rows = financial_position_sales(company, entity, start, end)
     amounts["sales_receivable"] += sum((row["amount"] for row in sales_rows), Decimal("0"))
+    if carry_from < start:
+        # A second call: rows without a timestamp could not be split out of one wide window.
+        amounts["sales_receivable"] += sum(
+            (row["amount"] for row in financial_position_sales(company, entity, carry_from, start)),
+            Decimal("0"),
+        )
     groups: dict[str, dict[str, dict[str, Any]]] = {"loans": {}, "capital": {}}
     carried = {
-        key: [(row["who"], Decimal(row["amount"])) for row in previous_snapshot.get(key, [])]
+        key: [(row["who"], Decimal(row["amount"])) for row in baseline_snapshot.get(key, [])]
         for key in groups
     }
     carried["loans"].extend(position.loans)
@@ -488,7 +529,7 @@ def financial_position_report(
         company=company,
         cash_account__company=company,
         cash_account__business_entity=entity,
-        occurred_at__gt=start,
+        occurred_at__gt=carry_from,
         occurred_at__lte=end,
         category__in=[RecapCategory.EQUIPMENT, RecapCategory.LOAN, RecapCategory.EQUITY],
     ).select_related("subcategory__company")
@@ -501,6 +542,8 @@ def financial_position_report(
         if transaction.category == RecapCategory.EQUIPMENT:
             if transaction.direction == RecapTransaction.Direction.OUT:
                 amounts["equipment"] -= signed
+                if transaction.occurred_at <= start:
+                    continue
                 equipment_rows.append(
                     {
                         "timestamp": transaction.occurred_at,

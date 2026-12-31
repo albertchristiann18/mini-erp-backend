@@ -46,8 +46,8 @@ class IntercompanyPosition(NamedTuple):
 
     other_receivable: Decimal = ZERO  # change since the baseline close
     other_payable: Decimal = ZERO
-    loans_given: Decimal = ZERO  # change since the period start
-    loans: tuple[tuple[str, Decimal], ...] = ()  # (lender's name, change since the period start)
+    loans_given: Decimal = ZERO  # change since the entity's loan start
+    loans: tuple[tuple[str, Decimal], ...] = ()  # (lender's name, change since the loan start)
 
 
 def _owed_text(net: Decimal) -> str:
@@ -181,14 +181,14 @@ def _positive_change(at_start: Decimal, at_end: Decimal) -> Decimal:
 
 
 def intercompany_positions(
-    company: Company, period: str, baselines: dict[str, str]
+    company: Company, period: str, baselines: dict[str, str], loan_starts: dict[str, datetime]
 ) -> dict[str, IntercompanyPosition]:
     """Per entity in `baselines` (entity id -> latest closed month before `period`, or "").
 
-    Stock changes are counted from the entity's baseline, loan changes from the period start."""
+    Stock changes are counted from the entity's baseline, loan changes from its `loan_starts`."""
     if not baselines:
         return {}
-    start, end = period_bounds(company, period)
+    _, end = period_bounds(company, period)
     # entity -> counterparty -> what the entity owes it: [at window start, at period end]
     stock: dict[str, dict[str, list[Decimal]]] = {key: {} for key in baselines}
     loans: dict[str, dict[str, list[Decimal]]] = {key: {} for key in baselines}
@@ -214,10 +214,13 @@ def intercompany_positions(
             amount = sign * row["total"]
             at_start = amount if month <= baselines[key] else ZERO
             add(stock[key], str(row[f"{other}_id"]), at_start, amount)
-    # One sum per distinct baseline: a transfer's two entities can count from different months.
-    stock_starts = {
-        month: (f"until_{index}", period_bounds(company, month)[1])
-        for index, month in enumerate(set(baselines.values()) - {""})
+    # One sum per distinct start: a transfer's two entities can count from different moments.
+    baseline_ends = {
+        month: period_bounds(company, month)[1] for month in set(baselines.values()) - {""}
+    }
+    aliases = {
+        bound: f"until_{index}"
+        for index, bound in enumerate({*baseline_ends.values(), *loan_starts.values()})
     }
     transfers = (
         _transfers(company)
@@ -234,10 +237,9 @@ def intercompany_positions(
         )
         .annotate(
             total=Sum("amount"),
-            until_start=Sum("amount", filter=Q(occurred_at__lte=start), default=ZERO),
             **{
                 alias: Sum("amount", filter=Q(occurred_at__lte=bound), default=ZERO)
-                for alias, bound in stock_starts.values()
+                for bound, alias in aliases.items()
             },
         )
     )
@@ -249,10 +251,11 @@ def intercompany_positions(
             if key not in baselines:
                 continue
             if row["purpose"] == RecapTransaction.Purpose.LOAN:
-                add(loans[key], other, sign * row["until_start"], sign * row["total"])
+                at_start = row[aliases[loan_starts[key]]]
+                add(loans[key], other, sign * at_start, sign * row["total"])
             else:
                 baseline = baselines[key]
-                at_start = row[stock_starts[baseline][0]] if baseline else ZERO
+                at_start = row[aliases[baseline_ends[baseline]]] if baseline else ZERO
                 add(stock[key], other, sign * at_start, sign * row["total"])
 
     def change(nets: dict[str, list[Decimal]], sign: int) -> Decimal:
